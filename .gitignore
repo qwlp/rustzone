@@ -1,0 +1,7 @@
+/target/
+/downloads/
+*.cookie
+*cookies.txt
+*cookie.txt
+.env
+

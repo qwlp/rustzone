@@ -1,0 +1,430 @@
+use html5ever::{parse_document, tendril::TendrilSink};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use std::collections::HashMap;
+use url::Url;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InlineStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub link: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct Span {
+    pub text: String,
+    pub style: InlineStyle,
+}
+pub type RichText = Vec<Span>;
+
+#[derive(Clone, Debug)]
+pub enum Block {
+    Heading {
+        level: u8,
+        text: RichText,
+    },
+    Paragraph(RichText),
+    Item {
+        marker: String,
+        depth: usize,
+        text: RichText,
+    },
+    Quote(RichText),
+    Code(String),
+    Table(Vec<Vec<Cell>>),
+    Image {
+        url: String,
+        alt: String,
+    },
+    Embed {
+        url: String,
+        title: String,
+    },
+    Rule,
+}
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub text: RichText,
+    pub header: bool,
+    pub columns: usize,
+}
+
+impl Block {
+    pub fn plain(&self) -> String {
+        match self {
+            Self::Heading { text, .. }
+            | Self::Paragraph(text)
+            | Self::Item { text, .. }
+            | Self::Quote(text) => plain(text),
+            Self::Code(text) => text.clone(),
+            Self::Table(rows) => rows
+                .iter()
+                .flatten()
+                .map(|c| plain(&c.text))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Self::Image { alt, .. } => alt.clone(),
+            Self::Embed { title, .. } => title.clone(),
+            Self::Rule => String::new(),
+        }
+    }
+}
+pub fn plain(text: &[Span]) -> String {
+    text.iter().map(|s| s.text.as_str()).collect()
+}
+
+#[derive(Debug)]
+pub struct Document {
+    pub blocks: Vec<Block>,
+    pub outline: Vec<(usize, u8, String)>,
+    pub anchors: HashMap<String, usize>,
+    pub base: Url,
+}
+
+fn tag(node: &Handle) -> &str {
+    match &node.data {
+        NodeData::Element { name, .. } => name.local.as_ref(),
+        _ => "",
+    }
+}
+fn attr(node: &Handle, key: &str) -> Option<String> {
+    match &node.data {
+        NodeData::Element { attrs, .. } => attrs
+            .borrow()
+            .iter()
+            .find(|a| a.name.local.as_ref() == key)
+            .map(|a| a.value.to_string()),
+        _ => None,
+    }
+}
+fn hidden(node: &Handle) -> bool {
+    matches!(
+        tag(node),
+        "head" | "script" | "style" | "noscript" | "nav" | "footer" | "template" | "form"
+    ) || attr(node, "hidden").is_some()
+        || attr(node, "aria-hidden").as_deref() == Some("true")
+        || attr(node, "style")
+            .is_some_and(|s| s.replace(' ', "").to_lowercase().contains("display:none"))
+}
+pub fn resolve(base: &Url, value: &str) -> Option<String> {
+    let url = base.join(value.trim()).ok()?;
+    matches!(url.scheme(), "https" | "http" | "mailto").then(|| url.to_string())
+}
+fn raw_text(node: &Handle) -> String {
+    match &node.data {
+        NodeData::Text { contents } => contents.borrow().to_string(),
+        _ if hidden(node) => String::new(),
+        _ => node.children.borrow().iter().map(raw_text).collect(),
+    }
+}
+fn push(text: &str, style: &InlineStyle, output: &mut RichText) {
+    let mut normalized = String::new();
+    let mut space = output
+        .last()
+        .is_some_and(|s| s.text.ends_with(char::is_whitespace));
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !space {
+                normalized.push(' ');
+            }
+            space = true;
+        } else {
+            normalized.push(c);
+            space = false;
+        }
+    }
+    if normalized.is_empty() {
+        return;
+    }
+    if let Some(previous) = output.last_mut().filter(|s| s.style == *style) {
+        previous.text.push_str(&normalized);
+    } else {
+        output.push(Span {
+            text: normalized,
+            style: style.clone(),
+        });
+    }
+}
+fn clean(text: &mut RichText) {
+    if let Some(first) = text.first_mut() {
+        first.text = first.text.trim_start().to_owned();
+    }
+    if let Some(last) = text.last_mut() {
+        last.text = last.text.trim_end().to_owned();
+    }
+    text.retain(|s| !s.text.is_empty());
+}
+fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText, depth: usize) {
+    if depth > 128 || hidden(node) {
+        return;
+    }
+    if let NodeData::Text { contents } = &node.data {
+        push(&contents.borrow(), parent, output);
+        return;
+    }
+    if matches!(
+        tag(node),
+        "ol" | "ul" | "img" | "iframe" | "video" | "audio"
+    ) {
+        return;
+    }
+    if tag(node) == "br" {
+        output.push(Span {
+            text: "\n".into(),
+            style: parent.clone(),
+        });
+        return;
+    }
+    let mut style = parent.clone();
+    match tag(node) {
+        "b" | "strong" | "th" => style.bold = true,
+        "i" | "em" => style.italic = true,
+        "code" | "kbd" | "samp" => style.code = true,
+        "a" => style.link = attr(node, "href").and_then(|s| resolve(base, &s)),
+        _ => {}
+    }
+    if let Some(css) = attr(node, "style") {
+        let css = css.replace(' ', "").to_lowercase();
+        style.bold |= css.contains("font-weight:bold") || css.contains("font-weight:700");
+        style.italic |= css.contains("font-style:italic");
+    }
+    for child in node.children.borrow().iter() {
+        styled(child, &style, base, output, depth + 1);
+    }
+}
+fn rich(node: &Handle, base: &Url) -> RichText {
+    let mut output = vec![];
+    styled(node, &InlineStyle::default(), base, &mut output, 0);
+    clean(&mut output);
+    output
+}
+
+impl Document {
+    pub fn parse(html: &str, base: Url) -> Self {
+        let dom = parse_document(RcDom::default(), Default::default()).one(html);
+        let mut document = Self {
+            blocks: vec![],
+            outline: vec![],
+            anchors: HashMap::new(),
+            base,
+        };
+        let mut pending = vec![];
+        document.walk(&dom.document, &mut pending, 0);
+        document.flush(&mut pending);
+        document.outline = document
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, b)| {
+                if let Block::Heading { level, text } = b {
+                    Some((ix, *level, plain(text)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        document
+    }
+    fn flush(&mut self, pending: &mut RichText) {
+        clean(pending);
+        if !pending.is_empty() {
+            self.blocks.push(Block::Paragraph(std::mem::take(pending)));
+        }
+    }
+    fn walk(&mut self, node: &Handle, pending: &mut RichText, depth: usize) {
+        if depth > 128 || self.blocks.len() > 10_000 || hidden(node) {
+            return;
+        }
+        if let NodeData::Text { contents } = &node.data {
+            push(&contents.borrow(), &InlineStyle::default(), pending);
+            return;
+        }
+        if let Some(id) = attr(node, "id").or_else(|| {
+            if tag(node) == "a" {
+                attr(node, "name")
+            } else {
+                None
+            }
+        }) {
+            self.anchors.entry(id).or_insert(self.blocks.len());
+        }
+        let name = tag(node);
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.flush(pending);
+                let text = rich(node, &self.base);
+                if !text.is_empty() {
+                    self.blocks.push(Block::Heading {
+                        level: name.as_bytes()[1] - b'0',
+                        text,
+                    });
+                }
+            }
+            "pre" => {
+                self.flush(pending);
+                self.blocks
+                    .push(Block::Code(raw_text(node).trim_matches('\n').to_owned()));
+            }
+            "blockquote" => {
+                self.flush(pending);
+                let text = rich(node, &self.base);
+                if !text.is_empty() {
+                    self.blocks.push(Block::Quote(text));
+                }
+            }
+            "ul" | "ol" => {
+                self.flush(pending);
+                self.list(node, 0);
+            }
+            "table" => {
+                self.flush(pending);
+                let mut rows = vec![];
+                self.table(node, &mut rows);
+                if !rows.is_empty() {
+                    self.blocks.push(Block::Table(rows));
+                }
+            }
+            "img" => {
+                self.flush(pending);
+                if let Some(url) = attr(node, "src").and_then(|s| resolve(&self.base, &s)) {
+                    self.blocks.push(Block::Image {
+                        url,
+                        alt: attr(node, "alt").unwrap_or_default(),
+                    });
+                }
+            }
+            "iframe" | "video" | "audio" | "object" | "embed" => {
+                self.flush(pending);
+                let source = attr(node, "src")
+                    .or_else(|| attr(node, "data"))
+                    .or_else(|| node.children.borrow().iter().find_map(|n| attr(n, "src")));
+                if let Some(url) = source.and_then(|s| resolve(&self.base, &s)) {
+                    self.blocks.push(Block::Embed {
+                        url,
+                        title: attr(node, "title")
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "Embedded resource".into()),
+                    });
+                }
+            }
+            "hr" => {
+                self.flush(pending);
+                self.blocks.push(Block::Rule);
+            }
+            "p" | "div" | "section" | "article" | "main" | "body" | "header" | "details"
+            | "summary" | "figure" | "figcaption" | "dl" | "dt" | "dd" => {
+                self.flush(pending);
+                for child in node.children.borrow().iter() {
+                    self.walk(child, pending, depth + 1);
+                }
+                self.flush(pending);
+            }
+            "html" | "" => {
+                for child in node.children.borrow().iter() {
+                    self.walk(child, pending, depth + 1);
+                }
+            }
+            _ => styled(node, &InlineStyle::default(), &self.base, pending, 0),
+        }
+    }
+    fn list(&mut self, node: &Handle, depth: usize) {
+        if depth > 32 {
+            return;
+        }
+        let ordered = tag(node) == "ol";
+        let mut number = attr(node, "start")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1);
+        for child in node.children.borrow().iter().filter(|n| tag(n) == "li") {
+            number = attr(child, "value")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(number);
+            let text = rich(child, &self.base);
+            if !text.is_empty() {
+                self.blocks.push(Block::Item {
+                    marker: if ordered {
+                        format!("{number}.")
+                    } else {
+                        "•".into()
+                    },
+                    depth,
+                    text,
+                });
+            }
+            for nested in child.children.borrow().iter() {
+                if matches!(tag(nested), "ul" | "ol") {
+                    self.list(nested, depth + 1);
+                }
+            }
+            number = number.saturating_add(1);
+        }
+    }
+    fn table(&self, node: &Handle, rows: &mut Vec<Vec<Cell>>) {
+        if tag(node) == "tr" {
+            let cells = node
+                .children
+                .borrow()
+                .iter()
+                .filter(|n| matches!(tag(n), "td" | "th"))
+                .map(|cell| Cell {
+                    text: rich(cell, &self.base),
+                    header: tag(cell) == "th",
+                    columns: attr(cell, "colspan")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 12),
+                })
+                .collect::<Vec<_>>();
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        } else {
+            for child in node.children.borrow().iter() {
+                self.table(child, rows);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(html: &str) -> Document {
+        Document::parse(
+            html,
+            Url::parse("https://learningzone.dmu.ac.uk/content/enforced/course/week/page.html")
+                .unwrap(),
+        )
+    }
+    #[test]
+    fn preserves_semantics_and_resolves_resource_links() {
+        let doc = parse(
+            "<h2 id='lab'>Lab &amp; practice</h2><p>Use <strong>Java</strong> and <a href='../notes.pdf'>the notes</a>.</p><ol start='3'><li>Compile<ul><li>Run</li></ul></li><li>Review</li></ol><pre>if (x) {\n  run();\n}</pre>",
+        );
+        assert_eq!(doc.outline[0].2, "Lab & practice");
+        assert_eq!(doc.anchors["lab"], 0);
+        let Block::Paragraph(text) = &doc.blocks[1] else {
+            panic!()
+        };
+        assert_eq!(plain(text), "Use Java and the notes.");
+        assert!(text.iter().any(|s| s.style.bold && s.text == "Java"));
+        assert!(text.iter().any(|s| s.style.link.as_deref()
+            == Some("https://learningzone.dmu.ac.uk/content/enforced/course/notes.pdf")));
+        assert!(matches!(&doc.blocks[2],Block::Item{marker,depth:0,..}if marker=="3."));
+        assert!(matches!(&doc.blocks[3], Block::Item { depth: 1, .. }));
+        assert!(matches!(&doc.blocks[5],Block::Code(text)if text.contains("\n  run();")));
+    }
+    #[test]
+    fn omits_scripts_and_unsafe_links_and_preserves_tables_and_embeds() {
+        let doc = parse(
+            "<script>alert('no')</script><p hidden>hidden</p><p><a href='javascript:evil()'>Visible</a></p><table><tr><th>Name</th><th>Value</th></tr><tr><td>A</td><td>1</td></tr></table><iframe src='/tool?a=1&amp;b=2'></iframe>",
+        );
+        assert_eq!(doc.blocks[0].plain(), "Visible");
+        let Block::Paragraph(text) = &doc.blocks[0] else {
+            panic!()
+        };
+        assert!(text[0].style.link.is_none());
+        assert!(matches!(&doc.blocks[1],Block::Table(rows)if rows.len()==2&&rows[0][0].header));
+        assert!(matches!(&doc.blocks[2],Block::Embed{url,..}if url.ends_with("/tool?a=1&b=2")));
+    }
+}

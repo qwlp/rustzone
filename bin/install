@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+bin/build --offline
+install -Dm755 target/release/rustzone "${HOME}/.local/bin/rustzone"
+install -Dm644 packaging/rustzone.svg "${HOME}/.local/share/icons/hicolor/scalable/apps/rustzone.svg"
+mkdir -p "${HOME}/.local/share/applications"
+sed "s|^Exec=rustzone$|Exec=\"${HOME}/.local/bin/rustzone\"|" packaging/rustzone.desktop > "${HOME}/.local/share/applications/rustzone.desktop"
+if command -v update-desktop-database >/dev/null; then
+  update-desktop-database "${HOME}/.local/share/applications"
+fi

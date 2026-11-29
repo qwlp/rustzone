@@ -1,0 +1,32 @@
+[package]
+name = "rustzone"
+version = "0.2.0"
+edition = "2024"
+description = "A native GPUI student client for DMU LearningZone"
+license = "MIT"
+repository = "https://github.com/qwlp/rustzone"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+gpui = "0.2.2"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+url = "2"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+debug = 0
+strip = "debuginfo"
+codegen-units = 16
+
+[patch.crates-io]
+# GPUI's tar dependency still uses xattr 0.2; libc removed its Linux ENOATTR alias.
+xattr = { path = "vendor/xattr" }
+

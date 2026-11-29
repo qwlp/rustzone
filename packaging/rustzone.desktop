@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LearningZone
+Comment=Browse DMU courses and learning resources
+Exec=rustzone
+Icon=rustzone
+Terminal=false
+Categories=Education;
+StartupWMClass=rustzone

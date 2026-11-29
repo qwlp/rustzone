@@ -1,0 +1,181 @@
+use crate::{
+    api::{BASE, Client, Course, Module, Topic},
+    cache, reader,
+};
+use anyhow::Result;
+use std::path::PathBuf;
+
+pub struct CliOptions {
+    pub cookie: PathBuf,
+    pub initial_course: Option<u64>,
+    pub initial_page: Option<u64>,
+    pub benchmark: bool,
+    pub scroll_check: bool,
+}
+
+pub enum CliAction {
+    Exit,
+    RunGui(CliOptions),
+}
+
+pub fn parse_and_maybe_run() -> Result<CliAction> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            r#"RustZone — native LearningZone student client
+
+Usage: rustzone [--cookie PATH] [--course ID] [--page ID]
+
+--cookie PATH       Session header file (default: ~/.local/state/rustzone/cookie
+                    or /tmp/learningzone-cookie.txt)
+--login             Sign in via DMU SSO browser popup and save the session cookie
+--course ID         Open an enrolled course
+--page ID           Open an HTML topic within that course
+--check             Verify live enrollments and current resources
+--download-check    Verify a real document download
+--html-check        Parse actual course HTML pages
+--json              Output the check report as JSON
+--benchmark-frames  Measure redraw pacing for four seconds, then exit
+--scroll-check      Also exercise smooth scrolling and report its movement
+
+Keep the cookie file private. Refresh rereads it when your session changes."#
+        );
+        return Ok(CliAction::Exit);
+    }
+
+    let cookie = args
+        .iter()
+        .position(|a| a == "--cookie")
+        .map(|i| {
+            args.get(i + 1)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("--cookie requires a path"))
+        })
+        .transpose()?
+        .map(PathBuf::from)
+        .unwrap_or_else(cache::default_cookie_path);
+
+    if args.iter().any(|a| a == "--login") {
+        eprintln!("Opening DMU LearningZone sign-in window…");
+        crate::auth::browser_login(&cookie, false)?;
+        println!("Signed in and saved session cookie to {}", cookie.display());
+        return Ok(CliAction::Exit);
+    }
+
+    if args
+        .iter()
+        .any(|a| a == "--check" || a == "--download-check" || a == "--html-check")
+    {
+        run_checks(&args, &cookie)?;
+        return Ok(CliAction::Exit);
+    }
+
+    let initial_course = args
+        .iter()
+        .position(|a| a == "--course")
+        .map(|i| {
+            args.get(i + 1)
+                .ok_or_else(|| anyhow::anyhow!("--course requires an ID"))
+                .and_then(|s| s.parse::<u64>().map_err(Into::into))
+        })
+        .transpose()?;
+
+    let scroll_check = args.iter().any(|a| a == "--scroll-check");
+    let benchmark = args.iter().any(|a| a == "--benchmark-frames") || scroll_check;
+
+    let initial_page = args
+        .iter()
+        .position(|a| a == "--page")
+        .map(|i| {
+            args.get(i + 1)
+                .ok_or_else(|| anyhow::anyhow!("--page requires an ID"))
+                .and_then(|s| s.parse::<u64>().map_err(Into::into))
+        })
+        .transpose()?;
+
+    Ok(CliAction::RunGui(CliOptions {
+        cookie,
+        initial_course,
+        initial_page,
+        benchmark,
+        scroll_check,
+    }))
+}
+
+fn run_checks(args: &[String], cookie: &std::path::Path) -> Result<()> {
+    let client = Client::connect(cookie)?;
+    let courses = client.courses()?;
+    let year = courses.iter().filter_map(Course::year).max();
+    let mut report = vec![];
+    let mut downloaded = false;
+    for course in courses.iter().filter(|c| c.year() == year) {
+        let toc = client.toc(course.id)?;
+        fn topics(mods: &[Module]) -> Vec<&Topic> {
+            mods.iter()
+                .flat_map(|m| m.topics.iter().chain(topics(&m.modules)))
+                .collect()
+        }
+        let resources = topics(&toc.modules);
+        let mut item = serde_json::json!({
+            "id": course.id,
+            "name": course.name,
+            "resources": resources.len(),
+            "thumbnail": client.image(course).is_ok()
+        });
+        if args.iter().any(|a| a == "--html-check") {
+            let mut pages = vec![];
+            for topic in resources
+                .iter()
+                .filter(|t| t.file() && matches!(t.kind().as_str(), "HTML" | "HTM"))
+                .take(3)
+            {
+                let path = client.download(topic)?;
+                let html = std::fs::read_to_string(path)?;
+                let document =
+                    reader::Document::parse(&html, url::Url::parse(BASE)?.join(&topic.url)?);
+                anyhow::ensure!(
+                    !document.blocks.is_empty(),
+                    "HTML resource did not contain readable content"
+                );
+                pages.push(serde_json::json!({
+                    "title": topic.title,
+                    "blocks": document.blocks.len(),
+                    "headings": document.outline.len(),
+                    "characters": document.blocks.iter().map(|b| b.plain().len()).sum::<usize>(),
+                    "embeds": document.blocks.iter().filter(|b| matches!(b, reader::Block::Embed { .. })).count()
+                }));
+            }
+            item["html_pages"] = serde_json::json!(pages);
+        }
+        if !downloaded
+            && args.iter().any(|a| a == "--download-check")
+            && let Some(topic) = resources
+                .iter()
+                .find(|t| t.file() && matches!(t.kind().as_str(), "PDF" | "PPTX"))
+        {
+            let path = client.download(topic)?;
+            let data = std::fs::read(&path)?;
+            anyhow::ensure!(
+                data.starts_with(b"%PDF-") || data.starts_with(b"PK\x03\x04"),
+                "Downloaded document has an unexpected file signature"
+            );
+            item["download"] = serde_json::json!({
+                "title": topic.title,
+                "path": path,
+                "bytes": data.len(),
+                "signature_verified": true
+            });
+            downloaded = true;
+        }
+        report.push(item);
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "connected": true,
+            "enrollments": courses.len(),
+            "courses": report
+        }))?
+    );
+    Ok(())
+}
