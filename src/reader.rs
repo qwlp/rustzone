@@ -73,6 +73,84 @@ pub fn plain(text: &[Span]) -> String {
     text.iter().map(|s| s.text.as_str()).collect()
 }
 
+fn spans_to_markdown(spans: &[Span]) -> String {
+    let mut out = String::new();
+    for s in spans {
+        let mut piece = if s.style.code {
+            format!("`{}`", s.text)
+        } else if s.style.bold && s.style.italic {
+            format!("***{}***", s.text)
+        } else if s.style.bold {
+            format!("**{}**", s.text)
+        } else if s.style.italic {
+            format!("*{}*", s.text)
+        } else {
+            s.text.clone()
+        };
+        if let Some(link) = &s.style.link {
+            piece = format!("[{piece}]({link})");
+        }
+        out.push_str(&piece);
+    }
+    out
+}
+
+impl Document {
+    /// Renders the parsed document cleanly to Markdown for clipboard export or notes.
+    pub fn to_markdown(&self) -> String {
+        let mut parts = Vec::new();
+        for block in &self.blocks {
+            match block {
+                Block::Heading { level, text } => {
+                    let hashes = "#".repeat((*level as usize).clamp(1, 6));
+                    parts.push(format!("{hashes} {}", spans_to_markdown(text)));
+                }
+                Block::Paragraph(text) => {
+                    parts.push(spans_to_markdown(text));
+                }
+                Block::Item {
+                    marker,
+                    depth,
+                    text,
+                } => {
+                    let indent = "  ".repeat(*depth);
+                    let m = if marker == "•" { "-" } else { marker.as_str() };
+                    parts.push(format!("{indent}{m} {}", spans_to_markdown(text)));
+                }
+                Block::Quote(text) => {
+                    parts.push(format!("> {}", spans_to_markdown(text)));
+                }
+                Block::Code(code) => {
+                    parts.push(format!("```\n{code}\n```"));
+                }
+                Block::Table(rows) => {
+                    let mut tbl = Vec::new();
+                    for (ix, row) in rows.iter().enumerate() {
+                        let cells: Vec<String> = row
+                            .iter()
+                            .map(|c| spans_to_markdown(&c.text).replace('|', "\\|"))
+                            .collect();
+                        tbl.push(format!("| {} |", cells.join(" | ")));
+                        if ix == 0 {
+                            let sep = vec!["---"; cells.len().max(1)].join(" | ");
+                            tbl.push(format!("| {sep} |"));
+                        }
+                    }
+                    parts.push(tbl.join("\n"));
+                }
+                Block::Image { url, alt } => {
+                    parts.push(format!("![{alt}]({url})"));
+                }
+                Block::Embed { url, title } => {
+                    parts.push(format!("[{title}]({url})"));
+                }
+                Block::Rule => parts.push("---".into()),
+            }
+        }
+        parts.join("\n\n")
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
     pub blocks: Vec<Block>,
@@ -426,5 +504,17 @@ mod tests {
         assert!(text[0].style.link.is_none());
         assert!(matches!(&doc.blocks[1],Block::Table(rows)if rows.len()==2&&rows[0][0].header));
         assert!(matches!(&doc.blocks[2],Block::Embed{url,..}if url.ends_with("/tool?a=1&b=2")));
+    }
+
+    #[test]
+    fn renders_document_to_clean_markdown() {
+        let doc = parse(
+            "<h1>Lecture 1</h1><p>Read <strong>chapter 2</strong> and <code>main.rs</code>.</p><ul><li>Item A</li></ul><pre>fn hi() {}</pre>",
+        );
+        let md = doc.to_markdown();
+        assert!(md.contains("# Lecture 1"));
+        assert!(md.contains("Read **chapter 2** and `main.rs`."));
+        assert!(md.contains("- Item A"));
+        assert!(md.contains("```\nfn hi() {}\n```"));
     }
 }

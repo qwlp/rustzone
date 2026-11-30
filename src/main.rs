@@ -3,6 +3,8 @@ mod assets;
 mod auth;
 mod cache;
 mod cli;
+mod office;
+mod preview;
 mod reader;
 mod reader_ui;
 mod scroll;
@@ -10,7 +12,10 @@ mod theme;
 mod ui;
 mod views;
 
-use api::{BASE, Client, Course, Deadline, GradeValue, Module, NewsItem, Toc, Topic};
+use api::{
+    ActivityAttachment, ActivityPost, AssignmentDetail, BASE, Client, Course, Deadline, GradeValue,
+    Module, NewsItem, Toc, Topic,
+};
 use gpui::{div, prelude::*, px, rgb, *};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,20 +24,45 @@ use std::{
     time::{Duration, Instant},
 };
 use theme::palette;
-use ui::{button, icon, icon_button, icon_control};
+use ui::{button, fs, icon, icon_control, r_lg, r_md, r_pill, r_sm, tint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Courses,
     Deadlines,
     Announcements,
+    Grades,
     Course,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlineFilter {
+    All,
+    Assignments,
+    Quizzes,
+}
+
+#[derive(Clone, Debug)]
+pub struct NoteEditor {
+    pub course_id: u64,
+    pub topic_id: u64,
+    pub title: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CourseSyncState {
+    pub course_id: u64,
+    pub completed: usize,
+    pub total: usize,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CourseTab {
-    Resources,
-    Announcements,
+    Content,
+    Activity,
+    Files,
     Grades,
 }
 
@@ -80,8 +110,60 @@ enum Load {
     Image(u64, PathBuf),
     Content(u64, Arc<Toc>),
     News(u64, Vec<NewsItem>),
+    Activity(u64, Vec<ActivityPost>),
     Deadlines(u64, Vec<Deadline>),
     Error(String),
+}
+
+pub struct AssignmentView {
+    pub course_id: u64,
+    pub folder_id: u64,
+    pub topic: Option<Arc<Topic>>,
+    pub detail: Option<AssignmentDetail>,
+    pub instructions_doc: Option<Arc<reader::Document>>,
+    pub loading: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+    pub success: Option<String>,
+    pub selected_files: Vec<PathBuf>,
+    pub comment: String,
+    pub editing_comment: bool,
+    pub scroll: ScrollHandle,
+}
+
+pub struct DocPreview {
+    pub topic: Arc<Topic>,
+    pub kind: String,
+    pub local_path: Option<PathBuf>,
+    pub pdf_path: Option<PathBuf>,
+    pub office: Option<office::NativeOfficeDoc>,
+    pub active_sheet: usize,
+    pub text_mode: bool,
+    pub page_images: HashMap<usize, Arc<RenderImage>>,
+    pub loaded_pages: usize,
+    pub total_pages: usize,
+    pub page_texts: Vec<String>,
+    pub page_layouts: Vec<preview::PdfPageLayout>,
+    pub page_bounds: std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pub viewport_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub pdf_selection: Option<(usize, usize, usize)>,
+    pub pdf_dragging: bool,
+    pub selected_blocks: Option<(usize, usize)>,
+    pub zoom: f32,
+    pub rendered_zoom: f32,
+    pub render_gen: u64,
+    pub match_index: usize,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub pdf_scroll: ScrollHandle,
+    pub office_scroll: ScrollHandle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredField {
+    Username,
+    Password,
 }
 
 pub struct RustZone {
@@ -91,6 +173,8 @@ pub struct RustZone {
     pub feed_scroll: ScrollHandle,
     pub visible_courses_cache: Vec<Course>,
     pub reader: Option<reader_ui::Reader>,
+    pub doc_preview: Option<DocPreview>,
+    pub assignment: Option<AssignmentView>,
     pub reader_history: Vec<Arc<Topic>>,
     pub reader_forward: Vec<Arc<Topic>>,
     pub lightbox_image: Option<(PathBuf, String)>,
@@ -107,12 +191,15 @@ pub struct RustZone {
     pub toc: Option<Arc<Toc>>,
     pub content_cache: HashMap<u64, Arc<Toc>>,
     pub news_cache: HashMap<u64, Vec<NewsItem>>,
+    pub activity_cache: HashMap<u64, Vec<ActivityPost>>,
     pub grades_cache: HashMap<u64, Vec<GradeValue>>,
     pub deadlines_cache: HashMap<u64, Vec<Deadline>>,
+    pub module_desc_cache: HashMap<u64, Arc<reader::Document>>,
     pub rows: Vec<ResourceRow>,
     pub resource_scroll: UniformListScrollHandle,
     pub expanded: HashSet<u64>,
     pub downloading: HashSet<u64>,
+    pub cached_topics: HashSet<u64>,
     pub selected_index: usize,
     pub keyboard_nav: bool,
     pub state: cache::AppState,
@@ -125,6 +212,7 @@ pub struct RustZone {
     pub module: Option<u64>,
     pub resource_filter: Option<String>,
     pub available_kinds: Vec<String>,
+    pub hidden_html_count: usize,
     pub query: String,
     pub searching: bool,
     pub palette_open: bool,
@@ -133,20 +221,40 @@ pub struct RustZone {
     pub palette_scroll: UniformListScrollHandle,
     pub cookie_modal: bool,
     pub cookie_modal_error: Option<String>,
+    pub settings_modal: bool,
+    pub settings_scroll: ScrollHandle,
+    pub cache_stats: cache::CacheStats,
+    pub deadline_filter: DeadlineFilter,
+    pub note_editor: Option<NoteEditor>,
+    pub course_sync: Option<CourseSyncState>,
+    pub new_topics: HashSet<u64>,
+    pub new_announcements: HashSet<u64>,
+    pub new_grades: HashSet<(u64, String)>,
+    pub available_themes: Vec<theme::ThemeEntry>,
+    pub has_saved_credentials: bool,
+    pub cred_username: String,
+    pub cred_password: String,
+    pub cred_field: Option<CredField>,
     pub auth_in_progress: bool,
     silent_reauth_tried: bool,
     pub loading: bool,
     pub error: Option<String>,
     pub status: String,
     pub help: bool,
+    pub resizing_sidebar: bool,
+    pub viewport_width: f32,
     pub generation: u64,
     pub focus: FocusHandle,
 }
 
 impl RustZone {
     fn new(options: cli::CliOptions, cx: &mut Context<Self>) -> Self {
-        // Load theme synchronously once, then only reload when Omarchy's theme file actually changes.
-        theme::apply(theme::Theme::load());
+        let state = cache::AppState::load();
+        // Load theme synchronously once (respecting any Settings override), then watch Omarchy's theme file.
+        theme::apply(theme::Theme::load_with_overrides(
+            state.theme_override.as_deref(),
+            state.ui_font_size,
+        ));
         let (tx, rx) = async_channel::unbounded();
         std::thread::spawn(move || {
             let source = theme::theme_source_path();
@@ -159,18 +267,19 @@ impl RustZone {
                 let next_stamp = theme::ThemeStamp::current(&source);
                 if next_stamp != stamp {
                     stamp = next_stamp;
-                    if tx.send_blocking(theme::Theme::load()).is_err() {
+                    if tx.send_blocking(()).is_err() {
                         break;
                     }
                 }
             }
         });
         cx.spawn(async move |this, cx| {
-            while let Ok(next) = rx.recv().await {
+            while rx.recv().await.is_ok() {
                 if this
-                    .update(cx, |_, cx| {
-                        theme::apply(next);
-                        cx.notify();
+                    .update(cx, |this, cx| {
+                        if this.state.theme_override.is_none() {
+                            this.reload_theme(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -186,6 +295,7 @@ impl RustZone {
         let mut images = HashMap::new();
         let mut content_cache = HashMap::new();
         let mut news_cache = HashMap::new();
+        let mut activity_cache = HashMap::new();
         let mut grades_cache = HashMap::new();
         let mut deadlines_cache = HashMap::new();
         for c in &cached_courses {
@@ -197,6 +307,9 @@ impl RustZone {
             }
             if let Some(news) = cache::load_news(c.id) {
                 news_cache.insert(c.id, news);
+            }
+            if let Some(posts) = cache::load_activity_feed(c.id) {
+                activity_cache.insert(c.id, posts);
             }
             if let Some(grades) = cache::load_grades(c.id) {
                 grades_cache.insert(c.id, grades);
@@ -214,6 +327,8 @@ impl RustZone {
             feed_scroll: ScrollHandle::new(),
             visible_courses_cache: Vec::new(),
             reader: None,
+            doc_preview: None,
+            assignment: None,
             reader_history: Vec::new(),
             reader_forward: Vec::new(),
             lightbox_image: None,
@@ -226,19 +341,22 @@ impl RustZone {
             year: cached_year,
             view: View::Courses,
             course: None,
-            course_tab: CourseTab::Resources,
+            course_tab: CourseTab::Content,
             toc: None,
             content_cache,
             news_cache,
+            activity_cache,
             grades_cache,
             deadlines_cache,
+            module_desc_cache: HashMap::new(),
             rows: vec![],
             resource_scroll: UniformListScrollHandle::new(),
             expanded: HashSet::new(),
             downloading: HashSet::new(),
+            cached_topics: HashSet::new(),
             selected_index: 0,
             keyboard_nav: false,
-            state: cache::AppState::load(),
+            state,
             downloads: cache::DownloadManifest::load(),
             navigation: 0,
             initial_course: options.initial_course,
@@ -251,6 +369,7 @@ impl RustZone {
             module: None,
             resource_filter: None,
             available_kinds: Vec::new(),
+            hidden_html_count: 0,
             query: String::new(),
             searching: false,
             palette_open: false,
@@ -259,6 +378,20 @@ impl RustZone {
             palette_scroll: UniformListScrollHandle::new(),
             cookie_modal: false,
             cookie_modal_error: None,
+            settings_modal: false,
+            settings_scroll: ScrollHandle::new(),
+            cache_stats: cache::CacheStats::default(),
+            deadline_filter: DeadlineFilter::All,
+            note_editor: None,
+            course_sync: None,
+            new_topics: HashSet::new(),
+            new_announcements: HashSet::new(),
+            new_grades: HashSet::new(),
+            available_themes: Vec::new(),
+            has_saved_credentials: auth::has_saved_credentials(),
+            cred_username: String::new(),
+            cred_password: String::new(),
+            cred_field: None,
             auth_in_progress: false,
             silent_reauth_tried: false,
             loading: !has_cache,
@@ -269,6 +402,8 @@ impl RustZone {
                 "Connecting…".into()
             },
             help: false,
+            resizing_sidebar: false,
+            viewport_width: 1280.0,
             generation: 0,
             focus: cx.focus_handle(),
         };
@@ -323,6 +458,10 @@ impl RustZone {
                             cache::save_news(course.id, &news);
                             let _ = warm_tx.send_blocking(Load::News(course.id, news));
                         }
+                        if let Ok(posts) = warm_client.activity_feed(course.id) {
+                            cache::save_activity_feed(course.id, &posts);
+                            let _ = warm_tx.send_blocking(Load::Activity(course.id, posts));
+                        }
                         let deadlines = warm_client.deadlines(course.id);
                         cache::save_deadlines(course.id, &deadlines);
                         let _ = warm_tx.send_blocking(Load::Deadlines(course.id, deadlines));
@@ -371,6 +510,37 @@ impl RustZone {
                                 this.images.insert(id, path);
                             }
                             Load::Content(id, toc) => {
+                                let incoming_ids: HashSet<u64> =
+                                    toc.all_topic_ids().into_iter().collect();
+                                if let Some(prev_seen) = this.state.seen_topics.get(&id) {
+                                    let added: Vec<u64> = incoming_ids
+                                        .difference(prev_seen)
+                                        .copied()
+                                        .collect();
+                                    if !added.is_empty() {
+                                        for tid in &added {
+                                            this.new_topics.insert(*tid);
+                                        }
+                                        if this.state.notifications_enabled {
+                                            let course_name = this
+                                                .courses
+                                                .iter()
+                                                .find(|c| c.id == id)
+                                                .map(|c| c.title().to_owned())
+                                                .unwrap_or_else(|| "Course".into());
+                                            cache::send_desktop_notification(
+                                                &format!("New content in {course_name}"),
+                                                &format!(
+                                                    "{} new item{} added",
+                                                    added.len(),
+                                                    if added.len() == 1 { "" } else { "s" }
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                this.state.seen_topics.insert(id, incoming_ids);
+                                this.state.save();
                                 this.content_cache.insert(id, Arc::clone(&toc));
                                 if this.course.as_ref().map(|c| c.id) == Some(id) {
                                     this.toc = Some(toc);
@@ -378,7 +548,37 @@ impl RustZone {
                                 }
                             }
                             Load::News(id, items) => {
+                                let had_seen = !this.state.seen_announcements.is_empty();
+                                let mut newly_added = 0usize;
+                                let mut first_title = String::new();
+                                for item in &items {
+                                    if !this.state.seen_announcements.contains(&item.id) {
+                                        if had_seen {
+                                            this.new_announcements.insert(item.id);
+                                            newly_added += 1;
+                                            if first_title.is_empty() {
+                                                first_title = item.title.clone();
+                                            }
+                                        } else {
+                                            this.state.seen_announcements.insert(item.id);
+                                        }
+                                    }
+                                }
+                                if !had_seen && !items.is_empty() {
+                                    this.state.save();
+                                } else if newly_added > 0 && this.state.notifications_enabled {
+                                    cache::send_desktop_notification(
+                                        &format!(
+                                            "{newly_added} new announcement{}",
+                                            if newly_added == 1 { "" } else { "s" }
+                                        ),
+                                        &first_title,
+                                    );
+                                }
                                 this.news_cache.insert(id, items);
+                            }
+                            Load::Activity(id, items) => {
+                                this.activity_cache.insert(id, items);
                             }
                             Load::Deadlines(id, items) => {
                                 this.deadlines_cache.insert(id, items);
@@ -399,7 +599,7 @@ impl RustZone {
                                 if looks_like_auth
                                     && !this.silent_reauth_tried
                                     && !this.auth_in_progress
-                                    && auth::has_saved_profile()
+                                    && (auth::has_saved_profile() || this.has_saved_credentials)
                                 {
                                     this.silent_reauth_tried = true;
                                     this.error = None;
@@ -446,21 +646,34 @@ impl RustZone {
                 let _ = this.update(cx, |this, cx| {
                     this.auth_in_progress = false;
                     match result {
-                        Ok(true) => {
+                        Ok(auth::LoginOutcome::SignedIn) => {
                             this.cookie_modal = false;
                             this.cookie_modal_error = None;
+                            this.cred_field = None;
+                            this.cred_password.clear();
                             this.error = None;
                             this.status = "Signed in · Loading courses…".into();
                             this.refresh(cx);
                         }
-                        Ok(false) => {
+                        Ok(auth::LoginOutcome::NeedsInteractive) => {
                             if silent {
-                                this.error = Some(
-                                    "Your DMU session needs sign-in. Click Sign in with DMU."
-                                        .into(),
-                                );
-                                this.status = "Session expired — click Sign in with DMU".into();
+                                if this.has_saved_credentials {
+                                    this.status = "MFA approval needed — complete in popup…".into();
+                                    this.start_browser_login(false, cx);
+                                } else {
+                                    this.error = Some(
+                                        "Your DMU session needs sign-in. Click Sign in with DMU."
+                                            .into(),
+                                    );
+                                    this.status = "Session expired — click Sign in with DMU".into();
+                                }
                             }
+                        }
+                        Ok(auth::LoginOutcome::InvalidCredentials) => {
+                            let msg = "Saved DMU username or password was rejected. Update or forget it in Sign in.".to_owned();
+                            this.error = Some(msg.clone());
+                            this.cookie_modal_error = Some(msg);
+                            this.status = "Saved DMU login rejected".into();
                         }
                         Err(err) => {
                             if !silent {
@@ -475,6 +688,78 @@ impl RustZone {
             }
         })
         .detach();
+        cx.notify();
+    }
+
+    pub fn reload_theme(&mut self, cx: &mut Context<Self>) {
+        theme::apply(theme::Theme::load_with_overrides(
+            self.state.theme_override.as_deref(),
+            self.state.ui_font_size,
+        ));
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.available_themes.is_empty() {
+            self.available_themes = theme::available_themes();
+        }
+        self.settings_modal = true;
+        self.refresh_cache_stats();
+        cx.notify();
+    }
+
+    pub fn set_theme_override(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.state.theme_override = name;
+        self.state.save();
+        self.reload_theme(cx);
+    }
+
+    pub fn adjust_ui_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let current = self.state.ui_font_size.unwrap_or_else(|| palette().font_size);
+        let next = (current + delta).clamp(12.0, 22.0);
+        self.state.ui_font_size = Some(next);
+        self.state.save();
+        self.reload_theme(cx);
+    }
+
+    pub fn reset_ui_font_size(&mut self, cx: &mut Context<Self>) {
+        self.state.ui_font_size = None;
+        self.state.save();
+        self.reload_theme(cx);
+    }
+
+    pub fn save_dmu_credentials(&mut self, cx: &mut Context<Self>) {
+        match auth::save_credentials(&self.cred_username, &self.cred_password) {
+            Ok(()) => {
+                self.cred_password.clear();
+                self.cred_field = None;
+                self.has_saved_credentials = true;
+                self.cookie_modal_error = None;
+                self.silent_reauth_tried = false;
+                self.status = "DMU login saved to keyring · Signing in…".into();
+                self.start_browser_login(true, cx);
+            }
+            Err(err) => {
+                self.cookie_modal_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn clear_dmu_credentials(&mut self, cx: &mut Context<Self>) {
+        match auth::clear_credentials() {
+            Ok(()) => {
+                self.cred_username.clear();
+                self.cred_password.clear();
+                self.cred_field = None;
+                self.has_saved_credentials = false;
+                self.cookie_modal_error = None;
+                self.status = "Removed saved DMU login from system keyring".into();
+            }
+            Err(err) => {
+                self.cookie_modal_error = Some(err.to_string());
+            }
+        }
         cx.notify();
     }
 
@@ -502,6 +787,8 @@ impl RustZone {
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
+        self.doc_preview = None;
+        self.assignment = None;
         self.lightbox_image = None;
         self.view = view;
         if view != View::Course {
@@ -509,6 +796,9 @@ impl RustZone {
             self.toc = None;
             self.rows.clear();
             self.module = None;
+        }
+        if view == View::Grades {
+            self.fetch_all_grades(cx);
         }
         self.query.clear();
         self.searching = false;
@@ -527,22 +817,161 @@ impl RustZone {
 
     pub fn set_course_tab(&mut self, tab: CourseTab, cx: &mut Context<Self>) {
         self.course_tab = tab;
+        if tab != CourseTab::Content {
+            self.save_reader_scroll();
+            self.reader = None;
+            self.doc_preview = None;
+            self.assignment = None;
+        }
         self.query.clear();
         self.searching = false;
         self.selected_index = 0;
         if let Some(course) = &self.course {
             let id = course.id;
             match tab {
-                CourseTab::Announcements if !self.news_cache.contains_key(&id) => {
-                    self.fetch_course_news(id, cx);
+                CourseTab::Activity => {
+                    if !self.news_cache.contains_key(&id) {
+                        self.fetch_course_news(id, cx);
+                    }
+                    if !self.activity_cache.contains_key(&id) {
+                        self.fetch_course_activity(id, cx);
+                    }
                 }
                 CourseTab::Grades if !self.grades_cache.contains_key(&id) => {
                     self.fetch_course_grades(id, cx);
+                }
+                CourseTab::Files => {
+                    self.module = None;
+                    self.rebuild_rows();
+                }
+                CourseTab::Content => {
+                    if self.module.is_none()
+                        && let Some(first_id) = self
+                            .toc
+                            .as_ref()
+                            .and_then(|t| t.modules.first())
+                            .map(|m| m.module_id)
+                    {
+                        self.module = Some(first_id);
+                        self.warm_module_description(first_id, cx);
+                    }
                 }
                 _ => {}
             }
         }
         cx.notify();
+    }
+
+    fn fetch_course_activity(&mut self, course_id: u64, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let generation = self.generation;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = client.activity_feed(course_id);
+            if let Ok(ref items) = res {
+                cache::save_activity_feed(course_id, items);
+            }
+            let _ = tx.send_blocking(res.map_err(|e| e.to_string()));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(items)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.activity_cache.insert(course_id, items);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn warm_module_description(&mut self, module_id: u64, cx: &mut Context<Self>) {
+        let Some(toc) = &self.toc else {
+            return;
+        };
+        let Some(module) = toc.modules.iter().find_map(|m| m.find(module_id)) else {
+            return;
+        };
+        let html = module.description.html.trim();
+        if html.is_empty() {
+            return;
+        }
+        let doc = if let Some(existing) = self.module_desc_cache.get(&module_id) {
+            Arc::clone(existing)
+        } else {
+            let base = url::Url::parse(BASE).unwrap();
+            let parsed = Arc::new(reader::Document::parse(html, base));
+            self.module_desc_cache.insert(module_id, Arc::clone(&parsed));
+            parsed
+        };
+        let images: Vec<String> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                reader::Block::Image { url, .. } if !self.page_images.contains_key(url) => {
+                    Some(url.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if images.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::unbounded();
+        for img_url in images {
+            let client = client.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(path) = client.page_image(&img_url) {
+                    let _ = tx.send_blocking((img_url, path));
+                }
+            });
+        }
+        drop(tx);
+        cx.spawn(async move |this, cx| {
+            while let Ok((url, path)) = rx.recv().await {
+                if this
+                    .update(cx, |this, cx| {
+                        this.page_images.insert(url, path);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_activity_attachment(&mut self, att: ActivityAttachment, cx: &mut Context<Self>) {
+        if att.url.starts_with("https://learningzone.dmu.ac.uk/content/") {
+            let topic = Arc::new(Topic {
+                topic_id: {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    att.url.hash(&mut h);
+                    h.finish()
+                },
+                title: att.name,
+                url: att.url,
+                type_identifier: "File".into(),
+                is_locked: false,
+                last_modified_date: None,
+                tool_item_id: None,
+                activity_type: None,
+                unread: None,
+            });
+            self.resource(topic, true, cx);
+        } else {
+            self.open_url(&att.url, cx);
+        }
     }
 
     fn fetch_course_news(&mut self, course_id: u64, cx: &mut Context<Self>) {
@@ -588,6 +1017,34 @@ impl RustZone {
             if let Ok(Ok(items)) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if this.generation == generation {
+                        let incoming: HashSet<String> = items
+                            .iter()
+                            .map(|g| format!("{}:{}", g.grade_object_name, g.display_score()))
+                            .collect();
+                        if let Some(prev) = this.state.seen_grades.get(&course_id) {
+                            let added: Vec<String> = incoming.difference(prev).cloned().collect();
+                            if !added.is_empty() {
+                                for key in &added {
+                                    this.new_grades.insert((course_id, key.clone()));
+                                }
+                                if this.state.notifications_enabled {
+                                    let course_name = this
+                                        .courses
+                                        .iter()
+                                        .find(|c| c.id == course_id)
+                                        .map(|c| c.title().to_owned())
+                                        .unwrap_or_else(|| "Course".into());
+                                    cache::send_desktop_notification(
+                                        &format!("New grade in {course_name}"),
+                                        &added[0],
+                                    );
+                                }
+                            }
+                        }
+                        if !incoming.is_empty() {
+                            this.state.seen_grades.insert(course_id, incoming);
+                            this.state.save();
+                        }
                         this.grades_cache.insert(course_id, items);
                         cx.notify();
                     }
@@ -597,19 +1054,269 @@ impl RustZone {
         .detach();
     }
 
+    pub fn fetch_all_grades(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .courses
+            .iter()
+            .filter(|c| self.year.is_none() || c.year() == self.year)
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            self.fetch_course_grades(id, cx);
+        }
+    }
+
+    pub fn export_deadlines_ics(&mut self, cx: &mut Context<Self>) {
+        let mut all = Vec::new();
+        for course in &self.courses {
+            if let Some(items) = self.deadlines_cache.get(&course.id) {
+                all.extend(items.iter().cloned());
+            }
+        }
+        let ics = api::export_deadlines_ics(&all, &self.courses);
+        let dir = cache::downloads_dir();
+        if let Err(err) = api::private_dir(&dir) {
+            self.error = Some(format!("Could not create downloads folder: {err}"));
+            cx.notify();
+            return;
+        }
+        let target = dir.join("deadlines.ics");
+        match std::fs::write(&target, ics) {
+            Ok(()) => {
+                self.status = format!("Exported deadlines to {}", target.display());
+            }
+            Err(err) => {
+                self.error = Some(format!("Failed to write {}: {err}", target.display()));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_note_editor(
+        &mut self,
+        course_id: u64,
+        topic_id: u64,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let content = cache::load_topic_note(course_id, topic_id);
+        self.note_editor = Some(NoteEditor {
+            course_id,
+            topic_id,
+            title,
+            content,
+        });
+        cx.notify();
+    }
+
+    pub fn save_and_close_note_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.note_editor.take() {
+            match cache::save_topic_note(editor.course_id, editor.topic_id, &editor.content) {
+                Ok(()) => {
+                    self.status = if editor.content.trim().is_empty() {
+                        format!("Cleared note for {}", editor.title)
+                    } else {
+                        format!("Saved note for {}", editor.title)
+                    };
+                }
+                Err(err) => {
+                    self.error = Some(format!("Could not save note: {err}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn jump_next_unread(&mut self, cx: &mut Context<Self>) {
+        let Some(toc) = self.toc.clone() else {
+            return;
+        };
+        fn find_first_unread(
+            modules: &[Module],
+            completed: &HashSet<u64>,
+        ) -> Option<Topic> {
+            for m in modules {
+                for t in &m.topics {
+                    if !t.is_locked && !completed.contains(&t.topic_id) {
+                        return Some(t.clone());
+                    }
+                }
+                if let Some(found) = find_first_unread(&m.modules, completed) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        if let Some(topic) = find_first_unread(&toc.modules, &self.state.completed_topics) {
+            self.resource(Arc::new(topic), true, cx);
+        } else {
+            self.status = "All items in this course are completed!".into();
+            cx.notify();
+        }
+    }
+
+    pub fn start_course_offline_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(course) = self.course.clone() else {
+            return;
+        };
+        let Some(toc) = self.toc.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            self.error = Some("Connect to LearningZone to sync this course offline.".into());
+            cx.notify();
+            return;
+        };
+        if self.course_sync.is_some() {
+            return;
+        }
+        let mut targets: Vec<(String, Topic)> = Vec::new();
+        fn collect_uncached(
+            modules: &[Module],
+            manifest: &cache::DownloadManifest,
+            out: &mut Vec<(String, Topic)>,
+        ) {
+            for m in modules {
+                for t in &m.topics {
+                    if t.file()
+                        && !t.is_locked
+                        && cache::cached_resource_path_with_manifest(t, manifest).is_none()
+                    {
+                        out.push((m.title.clone(), t.clone()));
+                    }
+                }
+                collect_uncached(&m.modules, manifest, out);
+            }
+        }
+        collect_uncached(&toc.modules, &self.downloads, &mut targets);
+        if targets.is_empty() {
+            self.status = "All files in this course are already available offline.".into();
+            cx.notify();
+            return;
+        }
+        let total = targets.len();
+        let course_id = course.id;
+        let course_title = course.title().to_owned();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let manifest_snapshot = self.downloads.clone();
+        self.course_sync = Some(CourseSyncState {
+            course_id,
+            completed: 0,
+            total,
+            cancel,
+        });
+        self.status = format!("Syncing 0/{total} files for offline access…");
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded::<(u64, Option<(PathBuf, String)>)>();
+        std::thread::spawn(move || {
+            let base = cache::downloads_dir();
+            for (module_title, topic) in targets {
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let kind = topic.kind();
+                let res = if kind == "HTML" || kind == "HTM" {
+                    client.download(&topic).ok().map(|p| (p, cache::topic_revision(&topic)))
+                } else if let Some(target) = cache::library_target_path(
+                    &base,
+                    &course_title,
+                    &module_title,
+                    &topic,
+                    &manifest_snapshot,
+                ) {
+                    client
+                        .download_to(&topic, &target, 0o644)
+                        .ok()
+                        .map(|()| (target, cache::topic_revision(&topic)))
+                } else {
+                    client.download(&topic).ok().map(|p| (p, cache::topic_revision(&topic)))
+                };
+                if tx.send_blocking((topic.topic_id, res)).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((topic_id, saved)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some((path, rev)) = saved {
+                        this.downloads.record(topic_id, path, rev);
+                        this.cached_topics.insert(topic_id);
+                    }
+                    if let Some(sync) = &mut this.course_sync {
+                        sync.completed += 1;
+                        this.status = format!(
+                            "Syncing {}/{} files for offline access…",
+                            sync.completed, sync.total
+                        );
+                    }
+                    this.rebuild_rows();
+                    cx.notify();
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(sync) = this.course_sync.take() {
+                    let cancelled = sync.cancel.load(std::sync::atomic::Ordering::Relaxed);
+                    this.status = if cancelled {
+                        format!("Offline sync cancelled ({}/{})", sync.completed, sync.total)
+                    } else {
+                        format!("Synced {} files for offline access", sync.completed)
+                    };
+                    this.rebuild_rows();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_course_offline_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(sync) = &self.course_sync {
+            sync.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.status = "Cancelling offline sync…".into();
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_cache_stats(&mut self) {
+        self.cache_stats = cache::cache_stats();
+    }
+
+    pub fn clear_preview_cache(&mut self, cx: &mut Context<Self>) {
+        match cache::clear_preview_cache() {
+            Ok(freed) => {
+                self.refresh_cache_stats();
+                self.status = format!("Cleared {} of preview cache", cache::format_bytes(freed));
+            }
+            Err(err) => {
+                self.error = Some(format!("Could not clear preview cache: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     pub fn open_course(&mut self, course: Course, cx: &mut Context<Self>) {
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
+        self.doc_preview = None;
+        self.assignment = None;
         self.reader_history.clear();
         self.reader_forward.clear();
         self.lightbox_image = None;
         let id = course.id;
         self.view = View::Course;
         self.course = Some(course);
-        self.course_tab = CourseTab::Resources;
+        self.course_tab = CourseTab::Content;
         self.toc = self.content_cache.get(&id).cloned();
-        self.module = None;
+        self.module = self
+            .toc
+            .as_ref()
+            .and_then(|t| t.modules.first())
+            .map(|m| m.module_id);
         self.resource_filter = None;
         self.query.clear();
         self.searching = false;
@@ -617,9 +1324,15 @@ impl RustZone {
         self.keyboard_nav = false;
         self.navigation += 1;
         self.expanded.clear();
-        if let Some(toc) = &self.toc {
-            self.expanded
-                .extend(toc.modules.iter().map(|m| m.module_id));
+        if let Some(first_id) = self.module {
+            self.expanded.insert(first_id);
+            self.warm_module_description(first_id, cx);
+        }
+        if !self.activity_cache.contains_key(&id) {
+            self.fetch_course_activity(id, cx);
+        }
+        if !self.news_cache.contains_key(&id) {
+            self.fetch_course_news(id, cx);
         }
         self.rebuild_rows();
         self.loading = self.toc.is_none() && self.client.is_some();
@@ -658,10 +1371,17 @@ impl RustZone {
                                 toc.modules.iter().map(Module::count).sum::<usize>()
                             );
                             let toc = Arc::new(toc);
-                            this.expanded
-                                .extend(toc.modules.iter().map(|m| m.module_id));
+                            if this.module.is_none()
+                                && let Some(first_id) = toc.modules.first().map(|m| m.module_id)
+                            {
+                                this.module = Some(first_id);
+                                this.expanded.insert(first_id);
+                            }
                             this.content_cache.insert(id, Arc::clone(&toc));
                             this.toc = Some(toc);
+                            if let Some(mid) = this.module {
+                                this.warm_module_description(mid, cx);
+                            }
                             this.rebuild_rows();
                             this.open_initial_page(cx);
                         }
@@ -814,33 +1534,66 @@ impl RustZone {
         for module in modules {
             collect(module, &query, false, &cache_root, downloads, &mut all_rows);
         }
+        self.cached_topics.clear();
+        for r in &all_rows {
+            if r.is_cached {
+                self.cached_topics.insert(r.topic.topic_id);
+            }
+        }
 
         // Collect distinct kinds present in this module before applying the type filter.
         let mut kinds: Vec<String> = Vec::new();
         let mut has_offline = false;
+        let mut html_count = 0usize;
+        let mut non_html_count = 0usize;
         for row in &all_rows {
             if row.is_cached {
                 has_offline = true;
             }
-            let k = row.kind.to_string();
+            let is_html = matches!(row.kind.as_ref(), "HTML" | "HTM");
+            if is_html {
+                html_count += 1;
+            } else {
+                non_html_count += 1;
+            }
+            let k = if is_html {
+                "HTML".to_owned()
+            } else {
+                row.kind.to_string()
+            };
             if !kinds.contains(&k) {
                 kinds.push(k);
             }
         }
         kinds.sort();
+        // Keep HTML pages at the end of the filter chips so real files come first.
+        if let Some(pos) = kinds.iter().position(|k| k == "HTML") {
+            let html = kinds.remove(pos);
+            kinds.push(html);
+        }
         if has_offline {
             kinds.push("OFFLINE".into());
         }
         self.available_kinds = kinds;
 
         if let Some(filter) = &self.resource_filter {
+            self.hidden_html_count = 0;
             all_rows.retain(|r| {
                 if filter == "OFFLINE" {
                     r.is_cached
+                } else if filter == "HTML" {
+                    matches!(r.kind.as_ref(), "HTML" | "HTM")
                 } else {
                     r.kind.as_ref() == filter.as_str()
                 }
             });
+        } else if query.is_empty() && non_html_count > 0 && html_count > 0 {
+            // Hide boilerplate HTML wrapper pages by default when real files/links exist;
+            // they remain 1 click away via the "Pages (N)" chip or via search (`/`).
+            self.hidden_html_count = html_count;
+            all_rows.retain(|r| !matches!(r.kind.as_ref(), "HTML" | "HTM"));
+        } else {
+            self.hidden_html_count = 0;
         }
 
         let course_id = self.course.as_ref().map(|c| c.id).unwrap_or(0);
@@ -887,10 +1640,13 @@ impl RustZone {
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
-        self.course_tab = CourseTab::Resources;
+        self.doc_preview = None;
+        self.assignment = None;
+        self.course_tab = CourseTab::Content;
         self.module = id;
-        if let Some(id) = id {
-            self.expanded.insert(id);
+        if let Some(mid) = id {
+            self.expanded.insert(mid);
+            self.warm_module_description(mid, cx);
         }
         self.query.clear();
         self.resource_filter = None;
@@ -899,6 +1655,48 @@ impl RustZone {
         self.navigation += 1;
         self.rebuild_rows();
         cx.notify();
+    }
+
+    pub fn step_lesson(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(toc) = &self.toc else {
+            return;
+        };
+        let mut flat: Vec<Topic> = Vec::new();
+        fn collect_all(m: &Module, out: &mut Vec<Topic>) {
+            out.extend(m.topics.iter().cloned());
+            for child in &m.modules {
+                collect_all(child, out);
+            }
+        }
+        for m in &toc.modules {
+            collect_all(m, &mut flat);
+        }
+        if flat.is_empty() {
+            return;
+        }
+        let current_id = self
+            .reader
+            .as_ref()
+            .map(|r| r.topic.topic_id)
+            .or_else(|| self.doc_preview.as_ref().map(|p| p.topic.topic_id))
+            .or_else(|| {
+                self.assignment
+                    .as_ref()
+                    .and_then(|a| a.topic.as_ref())
+                    .map(|t| t.topic_id)
+            });
+        let next_ix = match current_id.and_then(|id| flat.iter().position(|t| t.topic_id == id)) {
+            Some(ix) => {
+                let target = ix as isize + delta;
+                if target < 0 || target >= flat.len() as isize {
+                    return;
+                }
+                target as usize
+            }
+            None => 0,
+        };
+        let topic = Arc::new(flat[next_ix].clone());
+        self.resource(topic, true, cx);
     }
 
     pub fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -932,8 +1730,705 @@ impl RustZone {
             .unwrap_or_else(|| "Resources".into())
     }
 
+    pub fn open_doc_preview(&mut self, topic: Arc<Topic>, cx: &mut Context<Self>) {
+        self.save_reader_scroll();
+        self.scroll_motion.clear();
+        self.reader = None;
+        self.lightbox_image = None;
+        let kind = topic.kind();
+        let topic_id = topic.topic_id;
+        let revision = cache::topic_revision(&topic);
+        if let Some(course) = &self.course {
+            self.state.record_recent(cache::RecentTopic {
+                course_id: course.id,
+                course_title: course.title().to_owned(),
+                topic_id,
+                title: topic.title.clone(),
+                kind: kind.clone(),
+            });
+        }
+        let existing = self
+            .downloads
+            .get_existing(topic_id, &revision)
+            .or_else(|| cache::cached_resource_path_with_manifest(&topic, &self.downloads));
+        let is_office = office::is_native_office(&kind);
+        self.doc_preview = Some(DocPreview {
+            topic: Arc::clone(&topic),
+            kind: kind.clone(),
+            local_path: existing.clone(),
+            pdf_path: None,
+            office: None,
+            active_sheet: 0,
+            text_mode: false,
+            page_images: HashMap::new(),
+            loaded_pages: 0,
+            total_pages: 0,
+            page_texts: Vec::new(),
+            page_layouts: Vec::new(),
+            page_bounds: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            viewport_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            pdf_selection: None,
+            pdf_dragging: false,
+            selected_blocks: None,
+            zoom: 1.0,
+            rendered_zoom: 1.0,
+            render_gen: 1,
+            match_index: 0,
+            loading: true,
+            loading_more: false,
+            error: None,
+            pdf_scroll: ScrollHandle::new(),
+            office_scroll: ScrollHandle::new(),
+        });
+        self.state.mark_topic_completed(topic_id);
+        self.new_topics.remove(&topic_id);
+        self.status = format!("Opening {}…", topic.title);
+        self.navigation += 1;
+        cx.notify();
+
+        enum PreviewMsg {
+            OfficeDone(PathBuf, office::NativeOfficeDoc),
+            PdfMeta(PathBuf, PathBuf, usize, Vec<preview::PdfPageLayout>),
+            PdfPage(usize, Arc<RenderImage>),
+            PdfDone,
+            Error(String),
+        }
+
+        let client = self.client.clone();
+        let generation = self.generation;
+        let cache_limit_mb = self.state.preview_cache_limit_mb;
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let res: anyhow::Result<()> = (|| {
+                let path = if let Some(p) = existing {
+                    p
+                } else {
+                    let c = client.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("Connect to LearningZone to preview this file.")
+                    })?;
+                    c.download(&topic)?
+                };
+                if is_office {
+                    let doc = office::parse_office_file(&path, topic_id, &revision, &kind)?;
+                    let _ = tx.send_blocking(PreviewMsg::OfficeDone(path, doc));
+                    return Ok(());
+                }
+                let pdf_path = preview::ensure_pdf_path(
+                    &path,
+                    topic_id,
+                    &revision,
+                    &kind,
+                    cache_limit_mb,
+                )?;
+                let (total, layouts) = preview::inspect_pdf_layouts(&pdf_path)?;
+                if tx
+                    .send_blocking(PreviewMsg::PdfMeta(
+                        path,
+                        pdf_path.clone(),
+                        total,
+                        layouts,
+                    ))
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let initial_end = total.min(preview::INITIAL_RENDER_PAGES);
+                preview::stream_pdf_pages(&pdf_path, 0, initial_end, 1640.0, |ix, img| {
+                    tx.send_blocking(PreviewMsg::PdfPage(ix, img)).is_ok()
+                })?;
+                let _ = tx.send_blocking(PreviewMsg::PdfDone);
+                Ok(())
+            })();
+            if let Err(err) = res {
+                let _ = tx.send_blocking(PreviewMsg::Error(err.to_string()));
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return false;
+                        }
+                        let Some(prev) = &mut this.doc_preview else {
+                            return false;
+                        };
+                        if prev.topic.topic_id != topic_id {
+                            return false;
+                        }
+                        match msg {
+                            PreviewMsg::OfficeDone(path, doc) => {
+                                prev.loading = false;
+                                prev.local_path = Some(path);
+                                let summary = match &doc {
+                                    office::NativeOfficeDoc::Workbook(sh) => {
+                                        format!("{} sheets", sh.len())
+                                    }
+                                };
+                                prev.office = Some(doc);
+                                prev.error = None;
+                                this.cached_topics.insert(topic_id);
+                                this.status =
+                                    format!("Opened {} ({summary})", prev.topic.title);
+                                cx.notify();
+                                false
+                            }
+                            PreviewMsg::PdfMeta(local_path, pdf_path, total, layouts) => {
+                                prev.local_path = Some(local_path);
+                                prev.pdf_path = Some(pdf_path);
+                                prev.total_pages = total;
+                                prev.loaded_pages = total.min(preview::INITIAL_RENDER_PAGES);
+                                prev.page_texts = layouts
+                                    .iter()
+                                    .map(preview::PdfPageLayout::plain_text)
+                                    .collect();
+                                prev.page_layouts = layouts;
+                                prev.error = None;
+                                this.cached_topics.insert(topic_id);
+                                cx.notify();
+                                true
+                            }
+                            PreviewMsg::PdfPage(ix, img) => {
+                                prev.page_images.insert(ix, img);
+                                if ix == 0 {
+                                    this.status = format!(
+                                        "{} ({} pages)",
+                                        prev.topic.title, prev.total_pages
+                                    );
+                                }
+                                cx.notify();
+                                true
+                            }
+                            PreviewMsg::PdfDone => {
+                                prev.loading = false;
+                                cx.notify();
+                                false
+                            }
+                            PreviewMsg::Error(err) => {
+                                prev.loading = false;
+                                prev.error = Some(err);
+                                this.status = "Preview unavailable".into();
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn selected_preview_text(&self) -> Option<String> {
+        let prev = self.doc_preview.as_ref()?;
+        if let Some((page_ix, a, b)) = prev.pdf_selection {
+            let layout = prev.page_layouts.get(page_ix)?;
+            let lo = a.min(b);
+            let hi = a.max(b).min(layout.words.len().saturating_sub(1));
+            if lo <= hi && !layout.words.is_empty() {
+                let text = layout.words[lo..=hi]
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        if let Some((a, b)) = prev.selected_blocks
+            && let Some(office_doc) = &prev.office
+        {
+            let lo = a.min(b);
+            let hi = a.max(b);
+            let text = match office_doc {
+                office::NativeOfficeDoc::Workbook(sheets) => sheets
+                    .get(prev.active_sheet)
+                    .and_then(|s| s.rows.get(lo..=hi.min(s.rows.len().saturating_sub(1))))
+                    .map(|slice| {
+                        slice
+                            .iter()
+                            .map(|r| r.join("\t"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default(),
+            };
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    pub fn copy_preview_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = self.selected_preview_text() {
+            let word_count = text.split_whitespace().count();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status = format!(
+                "Copied {word_count} word{} to clipboard",
+                if word_count == 1 { "" } else { "s" }
+            );
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn load_more_preview_pages(&mut self, load_all: bool, cx: &mut Context<Self>) {
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        if prev.loading_more || prev.loaded_pages >= prev.total_pages {
+            return;
+        }
+        let Some(pdf_path) = prev.pdf_path.clone() else {
+            return;
+        };
+        let topic_id = prev.topic.topic_id;
+        let from_page = prev.loaded_pages;
+        let to_page = if load_all {
+            prev.total_pages
+        } else {
+            (prev.loaded_pages + preview::PAGE_CHUNK_SIZE).min(prev.total_pages)
+        };
+        let target_w = (820.0 * prev.zoom * 1.8).clamp(1200.0, 3200.0);
+        prev.loaded_pages = to_page;
+        prev.loading_more = true;
+        self.status = format!("Rendering pages {}–{to_page}…", from_page + 1);
+        cx.notify();
+
+        let generation = self.generation;
+        let (tx, rx) = async_channel::unbounded::<Option<(usize, Arc<RenderImage>)>>();
+        std::thread::spawn(move || {
+            let _ = preview::stream_pdf_pages(&pdf_path, from_page, to_page, target_w, |ix, img| {
+                tx.send_blocking(Some((ix, img))).is_ok()
+            });
+            let _ = tx.send_blocking(None);
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return false;
+                        }
+                        let Some(prev) = &mut this.doc_preview else {
+                            return false;
+                        };
+                        if prev.topic.topic_id != topic_id {
+                            return false;
+                        }
+                        match msg {
+                            Some((ix, img)) => {
+                                prev.page_images.insert(ix, img);
+                                cx.notify();
+                                true
+                            }
+                            None => {
+                                prev.loading_more = false;
+                                this.status = format!(
+                                    "Loaded {} of {} pages",
+                                    prev.loaded_pages, prev.total_pages
+                                );
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Re-renders loaded PDF pages in-memory with MuPDF at the new physical pixel resolution
+    /// whenever zoom changes significantly, so zoomed text stays vector-sharp.
+    fn rerender_pdf_for_zoom(&mut self, cx: &mut Context<Self>) {
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        let Some(pdf_path) = prev.pdf_path.clone() else {
+            return;
+        };
+        if prev.loaded_pages == 0 || (prev.zoom - prev.rendered_zoom).abs() < 0.22 {
+            return;
+        }
+        prev.rendered_zoom = prev.zoom;
+        prev.render_gen += 1;
+        let render_gen = prev.render_gen;
+        let topic_id = prev.topic.topic_id;
+        let loaded = prev.loaded_pages;
+        let target_w = (820.0 * prev.zoom * 1.8).clamp(1100.0, 3200.0);
+        let generation = self.generation;
+
+        let page_w = (820.0 * prev.zoom).clamp(480.0, 2050.0);
+        let scroll_y = (-f32::from(prev.pdf_scroll.offset().y)).max(0.0);
+        let mut acc = 16.0f32;
+        let mut center_ix = 0usize;
+        for i in 0..loaded {
+            let aspect = prev.page_layouts.get(i).map(|l| l.aspect).unwrap_or(1.414);
+            acc += page_w * aspect + 20.0;
+            if scroll_y < acc {
+                center_ix = i;
+                break;
+            }
+        }
+        let mut order: Vec<usize> = (0..loaded).collect();
+        order.sort_by_key(|&i| i.abs_diff(center_ix));
+
+        let (tx, rx) = async_channel::unbounded::<(usize, Arc<RenderImage>)>();
+        std::thread::spawn(move || {
+            let Ok(doc) = mupdf::Document::open(pdf_path.as_path()) else {
+                return;
+            };
+            for ix in order {
+                if let Ok(img) = preview::render_page_to_gpu_image(&doc, ix, target_w)
+                    && tx.send_blocking((ix, img)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((ix, img)) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return false;
+                        }
+                        let Some(prev) = &mut this.doc_preview else {
+                            return false;
+                        };
+                        if prev.topic.topic_id != topic_id || prev.render_gen != render_gen {
+                            return false;
+                        }
+                        prev.page_images.insert(ix, img);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn adjust_preview_zoom(
+        &mut self,
+        delta: f32,
+        cursor_window_pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = &mut self.doc_preview {
+            let old_zoom = prev.zoom;
+            let new_zoom = if delta == 0.0 {
+                1.0
+            } else {
+                (old_zoom + delta).clamp(0.5, 2.5)
+            };
+            if (new_zoom - old_zoom).abs() < 1e-4 {
+                return;
+            }
+            let scale = new_zoom / old_zoom;
+            let vp = prev.viewport_bounds.get();
+            let vp_w: f32 = vp.size.width.into();
+            let vp_h: f32 = vp.size.height.into();
+            if vp_w > 1.0 && vp_h > 1.0 && prev.office.is_none() && !prev.text_mode {
+                let (ax, ay) = if let Some(pos) = cursor_window_pos {
+                    let x: f32 = (pos.x - vp.origin.x).into();
+                    let y: f32 = (pos.y - vp.origin.y).into();
+                    (x.clamp(0.0, vp_w), y.clamp(0.0, vp_h))
+                } else {
+                    (vp_w * 0.5, vp_h * 0.5)
+                };
+                let cur_offset = prev.pdf_scroll.offset();
+                let scroll_x = -f32::from(cur_offset.x);
+                let scroll_y = -f32::from(cur_offset.y);
+                let old_page_w = (820.0 * old_zoom).clamp(480.0, 2050.0);
+                let new_page_w = (820.0 * new_zoom).clamp(480.0, 2050.0);
+                let old_content_w = (old_page_w + 48.0).max(vp_w);
+                let new_content_w = (new_page_w + 48.0).max(vp_w);
+                let dx_from_center = (scroll_x + ax) - (old_content_w * 0.5);
+                let new_scroll_x = ((new_content_w * 0.5) + dx_from_center * scale - ax)
+                    .clamp(0.0, (new_content_w - vp_w).max(0.0));
+                let new_scroll_y = ((scroll_y + ay) * scale - ay).max(0.0);
+                prev.pdf_scroll
+                    .set_offset(point(px(-new_scroll_x), px(-new_scroll_y)));
+            }
+            prev.zoom = new_zoom;
+            self.status = format!("Zoom {}%", (prev.zoom * 100.0).round() as u32);
+            self.rerender_pdf_for_zoom(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn preview_matching_pages(&self) -> Vec<usize> {
+        let Some(prev) = &self.doc_preview else {
+            return Vec::new();
+        };
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        prev.page_texts
+            .iter()
+            .enumerate()
+            .filter(|(ix, text)| *ix < prev.loaded_pages && text.to_lowercase().contains(&q))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    pub fn scroll_pdf_to_page(&mut self, page_ix: usize, cx: &mut Context<Self>) {
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        let target = page_ix.min(prev.loaded_pages.saturating_sub(1));
+        let page_w = (820.0 * prev.zoom).clamp(480.0, 2050.0);
+        let mut y = 16.0f32;
+        for i in 0..target {
+            let aspect = prev
+                .page_layouts
+                .get(i)
+                .map(|l| l.aspect)
+                .unwrap_or(1.414);
+            y += page_w * aspect + 20.0;
+        }
+        let cur_x = prev.pdf_scroll.offset().x;
+        prev.pdf_scroll.set_offset(point(cur_x, px(-y)));
+        cx.notify();
+    }
+
+    pub fn jump_preview_match(&mut self, step: isize, cx: &mut Context<Self>) {
+        let matches = self.preview_matching_pages();
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        if matches.is_empty() {
+            self.status = format!("No matches for \"{}\"", self.query.trim());
+            cx.notify();
+            return;
+        }
+        let len = matches.len() as isize;
+        let next = ((prev.match_index as isize + step).rem_euclid(len)) as usize;
+        prev.match_index = next;
+        let page_ix = matches[next];
+        self.scroll_pdf_to_page(page_ix, cx);
+        self.status = format!(
+            "Match {}/{} (page {})",
+            next + 1,
+            matches.len(),
+            page_ix + 1
+        );
+        cx.notify();
+    }
+
+    pub fn close_doc_preview(&mut self, cx: &mut Context<Self>) {
+        self.doc_preview = None;
+        self.lightbox_image = None;
+        cx.notify();
+    }
+
+    pub fn open_assignment(
+        &mut self,
+        course_id: u64,
+        folder_id: u64,
+        topic: Option<Arc<Topic>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_reader_scroll();
+        self.scroll_motion.clear();
+        self.reader = None;
+        self.doc_preview = None;
+        self.lightbox_image = None;
+        self.assignment = Some(AssignmentView {
+            course_id,
+            folder_id,
+            topic,
+            detail: None,
+            instructions_doc: None,
+            loading: true,
+            submitting: false,
+            error: None,
+            success: None,
+            selected_files: Vec::new(),
+            comment: String::new(),
+            editing_comment: false,
+            scroll: ScrollHandle::new(),
+        });
+        self.navigation += 1;
+        cx.notify();
+
+        let Some(client) = self.client.clone() else {
+            if let Some(a) = &mut self.assignment {
+                a.loading = false;
+                a.error = Some("Sign in to LearningZone to view assignment details.".into());
+            }
+            cx.notify();
+            return;
+        };
+        let generation = self.generation;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = client
+                .assignment_detail(course_id, folder_id)
+                .map_err(|e| e.to_string());
+            let _ = tx.send_blocking(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    if let Some(a) = &mut this.assignment
+                        && a.course_id == course_id
+                        && a.folder_id == folder_id
+                    {
+                        a.loading = false;
+                        match result {
+                            Ok(detail) => {
+                                let doc = if !detail.instructions_html.trim().is_empty() {
+                                    let base = url::Url::parse(BASE).unwrap();
+                                    Some(Arc::new(reader::Document::parse(
+                                        &detail.instructions_html,
+                                        base,
+                                    )))
+                                } else {
+                                    None
+                                };
+                                a.instructions_doc = doc;
+                                a.detail = Some(detail);
+                                a.error = None;
+                            }
+                            Err(err) => {
+                                a.error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_assignment(&mut self, cx: &mut Context<Self>) {
+        self.assignment = None;
+        cx.notify();
+    }
+
+    pub fn pick_assignment_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select files to submit".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(a) = &mut this.assignment {
+                        for p in paths {
+                            if !a.selected_files.contains(&p) {
+                                a.selected_files.push(p);
+                            }
+                        }
+                        a.error = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn submit_assignment_work(&mut self, cx: &mut Context<Self>) {
+        let Some(a) = &mut self.assignment else {
+            return;
+        };
+        if a.submitting {
+            return;
+        }
+        if a.selected_files.is_empty() {
+            a.error = Some("Add at least one file before submitting.".into());
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            a.error = Some("Sign in to LearningZone to submit work.".into());
+            cx.notify();
+            return;
+        };
+        a.submitting = true;
+        a.error = None;
+        a.success = None;
+        a.editing_comment = false;
+        let course_id = a.course_id;
+        let folder_id = a.folder_id;
+        let comment = a.comment.clone();
+        let files = a.selected_files.clone();
+        let generation = self.generation;
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<AssignmentDetail> {
+                client.submit_assignment(course_id, folder_id, &comment, &files)?;
+                client.assignment_detail(course_id, folder_id)
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send_blocking(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    if let Some(a) = &mut this.assignment
+                        && a.course_id == course_id
+                        && a.folder_id == folder_id
+                    {
+                        a.submitting = false;
+                        match result {
+                            Ok(detail) => {
+                                a.detail = Some(detail);
+                                a.selected_files.clear();
+                                a.comment.clear();
+                                a.error = None;
+                                a.success = Some("Submitted to LearningZone successfully.".into());
+                            }
+                            Err(err) => {
+                                a.error = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn resource(&mut self, topic: Arc<Topic>, open: bool, cx: &mut Context<Self>) {
         if topic.is_locked || self.downloading.contains(&topic.topic_id) {
+            return;
+        }
+        if open
+            && let Some(folder_id) = topic.dropbox_folder_id()
+            && let Some(course) = &self.course
+        {
+            self.open_assignment(course.id, folder_id, Some(topic), cx);
             return;
         }
         if !topic.file() {
@@ -941,7 +2436,14 @@ impl RustZone {
             return;
         }
         if open && matches!(topic.kind().as_str(), "HTML" | "HTM") {
+            self.doc_preview = None;
+            self.assignment = None;
             self.read_page(topic, cx);
+            return;
+        }
+        if open && preview::is_previewable(&topic.kind()) {
+            self.assignment = None;
+            self.open_doc_preview(topic, cx);
             return;
         }
         let course_title = self
@@ -963,7 +2465,7 @@ impl RustZone {
         let existing = self
             .downloads
             .get_existing(topic.topic_id, &revision)
-            .or_else(|| cache::cached_resource_path(&topic));
+            .or_else(|| cache::cached_resource_path_with_manifest(&topic, &self.downloads));
         // If we already have an up-to-date local copy and user clicked Open, open it instantly!
         if open
             && !revision.is_empty()
@@ -1197,13 +2699,92 @@ impl RustZone {
             }
             return;
         }
+        if self.settings_modal {
+            if key == "escape" {
+                self.settings_modal = false;
+                cx.notify();
+            }
+            return;
+        }
+        if ctrl && key == "," {
+            self.open_settings(cx);
+            return;
+        }
         if self.cookie_modal {
             match key.as_str() {
                 "escape" => {
                     self.cookie_modal = false;
+                    self.cred_field = None;
+                    self.cred_password.clear();
                     cx.notify();
                 }
-                "v" if ctrl => self.paste_cookie_from_clipboard(cx),
+                "tab" => {
+                    self.cred_field = Some(match self.cred_field {
+                        Some(CredField::Username) => CredField::Password,
+                        _ => CredField::Username,
+                    });
+                    cx.notify();
+                }
+                "enter" if self.cred_field.is_some() => {
+                    if self.cred_field == Some(CredField::Username) && self.cred_password.is_empty() {
+                        self.cred_field = Some(CredField::Password);
+                        cx.notify();
+                    } else {
+                        self.save_dmu_credentials(cx);
+                    }
+                }
+                "backspace" if self.cred_field.is_some() => {
+                    match self.cred_field {
+                        Some(CredField::Username) => {
+                            self.cred_username.pop();
+                        }
+                        Some(CredField::Password) => {
+                            self.cred_password.pop();
+                        }
+                        None => {}
+                    }
+                    cx.notify();
+                }
+                "u" | "a" if ctrl && self.cred_field.is_some() => {
+                    match self.cred_field {
+                        Some(CredField::Username) => self.cred_username.clear(),
+                        Some(CredField::Password) => self.cred_password.clear(),
+                        None => {}
+                    }
+                    cx.notify();
+                }
+                "w" if ctrl && self.cred_field.is_some() => {
+                    match self.cred_field {
+                        Some(CredField::Username) => pop_word(&mut self.cred_username),
+                        Some(CredField::Password) => pop_word(&mut self.cred_password),
+                        None => {}
+                    }
+                    cx.notify();
+                }
+                "v" if ctrl => {
+                    if let Some(field) = self.cred_field {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                            let clean = text.trim_matches(['\r', '\n']);
+                            match field {
+                                CredField::Username => self.cred_username.push_str(clean.trim()),
+                                CredField::Password => self.cred_password.push_str(clean),
+                            }
+                            cx.notify();
+                        }
+                    } else {
+                        self.paste_cookie_from_clipboard(cx);
+                    }
+                }
+                _ if !ctrl && !alt && self.cred_field.is_some() => {
+                    if let Some(text) = &event.keystroke.key_char {
+                        match self.cred_field {
+                            Some(CredField::Username) => self.cred_username.push_str(text),
+                            Some(CredField::Password) => self.cred_password.push_str(text),
+                            None => {}
+                        }
+                        cx.notify();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -1286,6 +2867,81 @@ impl RustZone {
             return;
         }
 
+        if self.note_editor.is_some() {
+            match key.as_str() {
+                "escape" => {
+                    self.save_and_close_note_editor(cx);
+                    return;
+                }
+                "s" if ctrl => {
+                    self.save_and_close_note_editor(cx);
+                    return;
+                }
+                "backspace" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.content.pop();
+                    }
+                }
+                "enter" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.content.push('\n');
+                    }
+                }
+                "w" if ctrl => {
+                    if let Some(ed) = &mut self.note_editor {
+                        pop_word(&mut ed.content);
+                    }
+                }
+                "u" if ctrl => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.content.clear();
+                    }
+                }
+                "v" if ctrl => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                        && let Some(ed) = &mut self.note_editor
+                    {
+                        ed.content.push_str(&text);
+                    }
+                }
+                _ if !ctrl && !alt => {
+                    if let Some(text) = &event.keystroke.key_char
+                        && let Some(ed) = &mut self.note_editor
+                    {
+                        ed.content.push_str(text);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        if ctrl && key == "n" {
+            if let Some(course) = &self.course {
+                let target = self
+                    .reader
+                    .as_ref()
+                    .filter(|r| !r.is_announcement)
+                    .map(|r| (r.topic.topic_id, r.topic.title.clone()))
+                    .or_else(|| {
+                        self.doc_preview
+                            .as_ref()
+                            .map(|p| (p.topic.topic_id, p.topic.title.clone()))
+                    });
+                if let Some((tid, title)) = target {
+                    self.open_note_editor(course.id, tid, title, cx);
+                    return;
+                }
+            }
+        }
+
+        if ctrl && key == "b" && self.view == View::Course && self.course_tab == CourseTab::Content {
+            self.state.sidebar_open = !self.state.sidebar_open;
+            self.state.save();
+            cx.notify();
+            return;
+        }
         if ctrl && key == "r" {
             self.refresh(cx);
             return;
@@ -1295,7 +2951,60 @@ impl RustZone {
             cx.notify();
             return;
         }
+        if self.doc_preview.is_some() {
+            if ctrl && key == "c" {
+                if self.copy_preview_selection(cx) {
+                    return;
+                }
+            }
+            if ctrl && key == "a" && !self.searching {
+                if let Some(prev) = &mut self.doc_preview {
+                    if let Some(doc) = &prev.office {
+                        let len = match doc {
+                            office::NativeOfficeDoc::Workbook(sh) => sh
+                                .get(prev.active_sheet)
+                                .map(|s| s.rows.len())
+                                .unwrap_or(0),
+                        };
+                        if len > 0 {
+                            prev.selected_blocks = Some((0, len - 1));
+                            self.status = "Selected all items · Press Ctrl+C to copy".into();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+            if !self.searching && shift && !ctrl && !alt && key == "k" {
+                self.adjust_preview_zoom(0.15, None, cx);
+                return;
+            }
+            if !self.searching && shift && !ctrl && !alt && key == "j" {
+                self.adjust_preview_zoom(-0.15, None, cx);
+                return;
+            }
+            if ctrl && (key == "=" || key == "+") {
+                self.adjust_preview_zoom(0.15, None, cx);
+                return;
+            }
+            if ctrl && key == "-" {
+                self.adjust_preview_zoom(-0.15, None, cx);
+                return;
+            }
+            if ctrl && key == "0" {
+                self.adjust_preview_zoom(0.0, None, cx);
+                return;
+            }
+        }
         if self.reader.is_some() {
+            if !self.searching && shift && !ctrl && !alt && key == "k" {
+                self.adjust_reader_zoom(1.0, cx);
+                return;
+            }
+            if !self.searching && shift && !ctrl && !alt && key == "j" {
+                self.adjust_reader_zoom(-1.0, cx);
+                return;
+            }
             if ctrl && (key == "=" || key == "+") {
                 self.adjust_reader_zoom(1.0, cx);
                 return;
@@ -1316,6 +3025,37 @@ impl RustZone {
                 self.reader_forward(cx);
                 return;
             }
+        }
+
+        if self
+            .assignment
+            .as_ref()
+            .is_some_and(|a| a.editing_comment)
+        {
+            if let Some(a) = &mut self.assignment {
+                match key.as_str() {
+                    "escape" => a.editing_comment = false,
+                    "backspace" => {
+                        a.comment.pop();
+                    }
+                    "enter" => a.comment.push('\n'),
+                    "u" | "a" if ctrl => a.comment.clear(),
+                    "w" if ctrl => pop_word(&mut a.comment),
+                    "v" if ctrl => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                            a.comment.push_str(&text);
+                        }
+                    }
+                    _ if !ctrl && !alt => {
+                        if let Some(text) = &event.keystroke.key_char {
+                            a.comment.push_str(text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cx.notify();
+            return;
         }
 
         let match_step = if key == "enter" && self.searching {
@@ -1352,6 +3092,14 @@ impl RustZone {
             match key.as_str() {
                 "/" => self.searching = true,
                 "escape" if self.help => self.help = false,
+                "escape" if self.assignment.is_some() => {
+                    self.close_assignment(cx);
+                    return;
+                }
+                "escape" if self.doc_preview.is_some() => {
+                    self.close_doc_preview(cx);
+                    return;
+                }
                 "escape" if self.reader.is_some() => {
                     self.close_reader(cx);
                     return;
@@ -1362,19 +3110,36 @@ impl RustZone {
                 "escape" | "h" => self.home(cx),
                 "d" if self.view != View::Course => self.set_view(View::Deadlines, cx),
                 "a" if self.view != View::Course => self.set_view(View::Announcements, cx),
+                "g" if self.view != View::Course => self.set_view(View::Grades, cx),
                 "n" if self.reader.is_some() && !self.query.is_empty() => {
                     self.find_in_page(if shift { -1 } else { 1 }, cx);
                     return;
                 }
+                "n" if self.doc_preview.is_some() && !self.query.is_empty() => {
+                    self.jump_preview_match(if shift { -1 } else { 1 }, cx);
+                    return;
+                }
+                "[" if self.reader.is_some() || self.doc_preview.is_some() => {
+                    self.step_lesson(-1, cx);
+                    return;
+                }
+                "]" if self.reader.is_some() || self.doc_preview.is_some() => {
+                    self.step_lesson(1, cx);
+                    return;
+                }
                 "1" if self.view == View::Course && self.reader.is_none() => {
-                    self.set_course_tab(CourseTab::Resources, cx);
+                    self.set_course_tab(CourseTab::Content, cx);
                     return;
                 }
                 "2" if self.view == View::Course && self.reader.is_none() => {
-                    self.set_course_tab(CourseTab::Announcements, cx);
+                    self.set_course_tab(CourseTab::Activity, cx);
                     return;
                 }
                 "3" if self.view == View::Course && self.reader.is_none() => {
+                    self.set_course_tab(CourseTab::Files, cx);
+                    return;
+                }
+                "4" if self.view == View::Course && self.reader.is_none() => {
                     self.set_course_tab(CourseTab::Grades, cx);
                     return;
                 }
@@ -1387,7 +3152,7 @@ impl RustZone {
                             self.keyboard_nav = true;
                             self.selected_index = 0;
                         }
-                        if self.view == View::Course && self.course_tab == CourseTab::Resources {
+                        if self.view == View::Course && self.course_tab == CourseTab::Files {
                             self.resource_scroll
                                 .scroll_to_item(self.selected_index, ScrollStrategy::Center);
                         }
@@ -1397,14 +3162,14 @@ impl RustZone {
                     self.keyboard_nav = true;
                     if self.selected_index > 0 {
                         self.selected_index -= 1;
-                        if self.view == View::Course && self.course_tab == CourseTab::Resources {
+                        if self.view == View::Course && self.course_tab == CourseTab::Files {
                             self.resource_scroll
                                 .scroll_to_item(self.selected_index, ScrollStrategy::Center);
                         }
                     }
                 }
                 "d" if self.view == View::Course
-                    && self.course_tab == CourseTab::Resources
+                    && self.course_tab == CourseTab::Files
                     && self.reader.is_none() =>
                 {
                     if let Some(row) = self.rows.get(self.selected_index) {
@@ -1421,7 +3186,7 @@ impl RustZone {
                             self.rebuild_visible_courses();
                         }
                     } else if self.view == View::Course
-                        && self.course_tab == CourseTab::Resources
+                        && self.course_tab == CourseTab::Files
                         && let Some(course) = &self.course
                         && let Some(row) = self.rows.get(self.selected_index)
                     {
@@ -1440,7 +3205,7 @@ impl RustZone {
                 }
                 "enter"
                     if self.view == View::Course
-                        && self.course_tab == CourseTab::Resources
+                        && self.course_tab == CourseTab::Files
                         && self.reader.is_none() =>
                 {
                     if let Some(row) = self.rows.get(self.selected_index) {
@@ -1454,7 +3219,11 @@ impl RustZone {
                 _ => {}
             }
         }
-        if self.reader.is_none() {
+        if self.doc_preview.is_some() {
+            if match_step != 0 && !self.query.trim().is_empty() {
+                self.jump_preview_match(match_step as isize, cx);
+            }
+        } else if self.reader.is_none() {
             if self.view == View::Course {
                 self.rebuild_rows();
             } else if self.view == View::Courses {
@@ -1470,94 +3239,9 @@ impl RustZone {
     fn navigable_len(&self) -> usize {
         match self.view {
             View::Courses => self.visible_courses_cache.len(),
-            View::Course if self.course_tab == CourseTab::Resources => self.rows.len(),
+            View::Course if self.course_tab == CourseTab::Files => self.rows.len(),
             _ => 0,
         }
-    }
-
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on_courses = matches!(self.view, View::Courses | View::Course);
-        let on_deadlines = self.view == View::Deadlines;
-        let on_news = self.view == View::Announcements;
-        div()
-            .w(px(64.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(palette().sidebar))
-            .border_r_1()
-            .border_color(rgb(palette().border))
-            .flex()
-            .flex_col()
-            .items_center()
-            .py_5()
-            .gap_3()
-            .child(
-                div()
-                    .mb_5()
-                    .child(icon("cap").size(px(28.)).text_color(rgb(palette().accent))),
-            )
-            .child(
-                icon_button("home", "grid", "Courses · H")
-                    .when(on_courses, |s| s.bg(rgb(palette().selection)))
-                    .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
-            )
-            .child(
-                icon_button("deadlines", "calendar", "Deadlines & Assessments · D")
-                    .when(on_deadlines, |s| s.bg(rgb(palette().selection)))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Deadlines, cx))),
-            )
-            .child(
-                icon_button("announcements", "bell", "Announcements · A")
-                    .when(on_news, |s| s.bg(rgb(palette().selection)))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Announcements, cx))),
-            )
-            .child(
-                icon_button("command-palette", "search", "Quick Jump · Ctrl+K").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.palette_open = true;
-                        this.palette_query.clear();
-                        this.palette_selected = 0;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(div().w(px(28.)).h(px(1.)).bg(rgb(palette().border)).my_1())
-            .child(
-                icon_button("learningzone", "external", "LearningZone online")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_url("/d2l/home", cx))),
-            )
-            .child(
-                icon_button("downloads", "folder", "Downloaded resources (~/Downloads/LearningZone)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let path = cache::downloads_dir();
-                        let result = std::fs::create_dir_all(&path).and_then(|_| {
-                            std::process::Command::new("xdg-open").arg(&path).spawn()?;
-                            Ok(())
-                        });
-                        if let Err(error) = result {
-                            this.error = Some(format!("Could not open downloads: {error}"));
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                icon_button("cookie-settings", "key", "Update session cookie").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.cookie_modal = true;
-                        this.cookie_modal_error = None;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                icon_button("help", "help", "Keyboard shortcuts · ?").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.help = !this.help;
-                        cx.notify();
-                    },
-                )),
-            )
     }
 }
 
@@ -1573,6 +3257,7 @@ fn pop_word(text: &mut String) {
 impl Render for RustZone {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
+        self.viewport_width = f32::from(window.viewport_size().width);
         self.tick_scroll(window);
         let mut root = div()
             .relative()
@@ -1583,19 +3268,39 @@ impl Render for RustZone {
             .font_family(palette().font.clone())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(self.sidebar(cx));
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    let w = f32::from(event.position.x).clamp(180., 520.);
+                    if (this.state.sidebar_width - w).abs() >= 1.0 {
+                        this.state.sidebar_width = w;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resizing_sidebar {
+                        this.resizing_sidebar = false;
+                        this.state.save();
+                        cx.notify();
+                    }
+                }),
+            );
 
         let search_label = if self.query.is_empty() {
             if self.searching {
-                "Search…".into()
+                "Filter view…".into()
             } else {
-                "Search   /".into()
+                "Filter…".into()
             }
         } else {
             format!("{}{}", self.query, if self.searching { "│" } else { "" })
         };
         let refresh_icon = if self.loading || self.reader.as_ref().is_some_and(|r| r.loading) {
             icon("refresh")
+                .size(px(15.))
+                .text_color(rgb(palette().accent))
                 .with_animation(
                     "refresh-spin",
                     Animation::new(Duration::from_millis(850)).repeat(),
@@ -1603,125 +3308,293 @@ impl Render for RustZone {
                 )
                 .into_any_element()
         } else {
-            icon("refresh").into_any_element()
+            icon("refresh")
+                .size(px(15.))
+                .text_color(tint(palette().foreground, 0xc8))
+                .into_any_element()
         };
-        let (header_icon, header_title) = match self.view {
-            View::Courses => ("grid", "LearningZone"),
-            View::Deadlines => ("calendar", "Deadlines & Assessments"),
-            View::Announcements => ("bell", "Announcements"),
-            View::Course => match self.course_tab {
-                CourseTab::Resources => ("layers", "Course Resources"),
-                CourseTab::Announcements => ("bell", "Course Announcements"),
-                CourseTab::Grades => ("award", "Course Grades"),
-            },
+        let nav_link = |id: &'static str, ico: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py(px(6.))
+                .rounded(r_sm())
+                .bg(if active {
+                    tint(palette().accent, 0x20)
+                } else {
+                    tint(palette().foreground, 0x00)
+                })
+                .text_size(fs(12.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if active {
+                    palette().accent
+                } else {
+                    palette().muted
+                }))
+                .cursor_pointer()
+                .hover(|s| {
+                    if active {
+                        s.bg(tint(palette().accent, 0x2a))
+                    } else {
+                        s.bg(tint(palette().foreground, 0x0d))
+                            .text_color(rgb(palette().foreground))
+                    }
+                })
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(ico).size(px(14.)).text_color(rgb(if active {
+                    palette().accent
+                } else {
+                    palette().muted
+                })))
+                .child(label)
         };
+        let course_title = self
+            .course
+            .as_ref()
+            .map(|c| c.title().to_owned())
+            .unwrap_or_else(|| "Course".to_owned());
+        let header_left: AnyElement = if self.view == View::Course {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .when(self.course_tab == CourseTab::Content, |s| {
+                    s.child(
+                        icon_control(
+                            "toggle-sidebar",
+                            if self.state.sidebar_open {
+                                "Hide sidebar · Ctrl+B"
+                            } else {
+                                "Show sidebar · Ctrl+B"
+                            },
+                            icon("sidebar").size(px(15.)).text_color(rgb(
+                                if self.state.sidebar_open {
+                                    palette().accent
+                                } else {
+                                    palette().muted
+                                },
+                            )),
+                        )
+                        .size(px(32.))
+                        .rounded(r_md())
+                        .when(self.state.sidebar_open, |s| {
+                            s.bg(tint(palette().accent, 0x1a))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.sidebar_open = !this.state.sidebar_open;
+                            this.state.save();
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    div()
+                        .id("breadcrumb-courses")
+                        .px_2()
+                        .py(px(5.))
+                        .rounded(r_sm())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(fs(12.))
+                        .text_color(rgb(palette().muted))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(tint(palette().foreground, 0x0d))
+                                .text_color(rgb(palette().foreground))
+                        })
+                        .child(icon("back").size(px(14.)).text_color(rgb(palette().muted)))
+                        .child("Courses")
+                        .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
+                )
+                .child(
+                    icon("chevron")
+                        .size(px(12.))
+                        .text_color(rgb(palette().muted)),
+                )
+                .child(
+                    div()
+                        .text_size(fs(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().foreground))
+                        .truncate()
+                        .child(course_title),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id("brand-home")
+                        .mr_2()
+                        .size(px(32.))
+                        .rounded(r_sm())
+                        .bg(tint(palette().accent, 0x1e))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(tint(palette().accent, 0x2a)))
+                        .child(icon("cap").size(px(17.)).text_color(rgb(palette().accent)))
+                        .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
+                )
+                .child(
+                    nav_link("nav-courses", "grid", "Courses", self.view == View::Courses)
+                        .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
+                )
+                .child(
+                    nav_link(
+                        "nav-deadlines",
+                        "calendar",
+                        "Deadlines",
+                        self.view == View::Deadlines,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Deadlines, cx))),
+                )
+                .child(
+                    nav_link(
+                        "nav-announcements",
+                        "bell",
+                        if self.new_announcements.is_empty() {
+                            "Announcements"
+                        } else {
+                            "Announcements •"
+                        },
+                        self.view == View::Announcements,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.set_view(View::Announcements, cx)),
+                    ),
+                )
+                .child(
+                    nav_link("nav-grades", "award", "Grades", self.view == View::Grades)
+                        .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Grades, cx))),
+                )
+                .into_any_element()
+        };
+        let active_downloads = self.downloading.len();
+        let is_offline = self.client.is_none() && !self.loading;
         let mut main = div().flex().flex_col().flex_1().min_w_0().h_full().child(
             div()
-                .h(px(64.))
+                .h(px(52.))
                 .flex_shrink_0()
-                .px_7()
+                .px_5()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_4()
                 .bg(rgb(palette().panel))
                 .border_b_1()
-                .border_color(rgb(palette().border))
+                .border_color(tint(palette().foreground, 0x10))
+                .child(header_left)
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            icon(header_icon)
-                                .size(px(16.))
-                                .text_color(rgb(palette().accent)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette().foreground))
-                                .child(header_title),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .id("palette-trigger")
-                                .px_3()
-                                .py(px(6.))
-                                .rounded(px(palette().radius.min(6.)))
-                                .border_1()
-                                .border_color(rgb(palette().border))
-                                .bg(rgb(palette().raised))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(px(11.))
-                                .text_color(rgb(palette().muted))
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.border_color(rgb(palette().accent))
-                                        .text_color(rgb(palette().foreground))
-                                })
-                                .child(icon("search").size(px(13.)).text_color(rgb(palette().accent)))
-                                .child("Quick Jump")
-                                .child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(rgb(palette().panel))
-                                        .text_size(px(10.))
-                                        .child("Ctrl+K"),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.palette_open = true;
-                                    this.palette_query.clear();
-                                    this.palette_selected = 0;
-                                    cx.notify();
-                                })),
-                        )
+                        .when(active_downloads > 0, |s| {
+                            s.child(
+                                div()
+                                    .px_2()
+                                    .py(px(4.))
+                                    .rounded(r_sm())
+                                    .bg(tint(palette().accent, 0x1c))
+                                    .text_size(fs(11.))
+                                    .text_color(rgb(palette().accent))
+                                    .child(format!("Saving {active_downloads}…")),
+                            )
+                        })
+                        .when(is_offline, |s| {
+                            s.child(
+                                div()
+                                    .id("offline-signin-trigger")
+                                    .px_2()
+                                    .py(px(4.))
+                                    .rounded(r_sm())
+                                    .bg(tint(palette().red, 0x1a))
+                                    .text_size(fs(11.))
+                                    .text_color(rgb(palette().red))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(tint(palette().red, 0x28)))
+                                    .child("Offline · Sign in")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cookie_modal = true;
+                                        this.cookie_modal_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .id("search")
-                                .w(px(240.))
+                                .w(px(200.))
+                                .h(px(32.))
                                 .px_3()
-                                .py(px(6.))
-                                .rounded(px(palette().radius.min(6.)))
+                                .rounded(r_md())
                                 .border_1()
-                                .border_color(rgb(if self.searching {
-                                    palette().accent
+                                .border_color(if self.searching {
+                                    tint(palette().accent, 0xcc)
                                 } else {
-                                    palette().border
-                                }))
-                                .bg(rgb(palette().background))
+                                    tint(palette().foreground, 0x12)
+                                })
+                                .bg(rgb(palette().raised))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .text_size(px(12.))
+                                .text_size(fs(12.))
                                 .text_color(rgb(if self.query.is_empty() {
                                     palette().muted
                                 } else {
                                     palette().foreground
                                 }))
                                 .cursor_text()
-                                .child(icon("search").size(px(13.)).text_color(rgb(palette().muted)))
+                                .child(
+                                    icon("search")
+                                        .size(px(13.))
+                                        .text_color(rgb(if self.searching {
+                                            palette().accent
+                                        } else {
+                                            palette().muted
+                                        })),
+                                )
                                 .child(div().flex_1().min_w_0().truncate().child(search_label))
+                                .when(self.query.is_empty() && !self.searching, |s| {
+                                    s.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(r_sm())
+                                            .bg(tint(palette().foreground, 0x10))
+                                            .text_size(fs(10.))
+                                            .text_color(rgb(palette().muted))
+                                            .child("/"),
+                                    )
+                                })
                                 .when(!self.query.is_empty(), |s| {
                                     s.child(
                                         div()
                                             .id("clear-search")
+                                            .size(px(18.))
+                                            .rounded(r_sm())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(tint(palette().foreground, 0x18)))
                                             .cursor_pointer()
                                             .child(
                                                 icon("close")
-                                                    .size(px(13.))
+                                                    .size(px(12.))
                                                     .text_color(rgb(palette().muted)),
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1744,19 +3617,128 @@ impl Render for RustZone {
                                 })),
                         )
                         .child(
+                            div()
+                                .id("palette-trigger")
+                                .h(px(32.))
+                                .px(px(10.))
+                                .rounded(r_md())
+                                .bg(tint(palette().foreground, 0x0e))
+                                .border_1()
+                                .border_color(tint(palette().foreground, 0x16))
+                                .flex()
+                                .items_center()
+                                .font_family(palette().font.clone())
+                                .text_size(fs(11.))
+                                .text_color(tint(palette().foreground, 0xc8))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(tint(palette().accent, 0x22))
+                                        .border_color(tint(palette().accent, 0x55))
+                                        .text_color(rgb(palette().accent))
+                                })
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| ui::Hint("Quick Jump · Ctrl+K".into())).into()
+                                })
+                                .child("Ctrl+K")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.palette_open = true;
+                                    this.palette_query.clear();
+                                    this.palette_selected = 0;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            icon_control(
+                                "downloads",
+                                "Downloads (~/Downloads/LearningZone)",
+                                icon("folder")
+                                    .size(px(15.))
+                                    .text_color(tint(palette().foreground, 0xc8)),
+                            )
+                            .size(px(32.))
+                            .rounded(r_md())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let path = cache::downloads_dir();
+                                let result = std::fs::create_dir_all(&path).and_then(|_| {
+                                    std::process::Command::new("xdg-open").arg(&path).spawn()?;
+                                    Ok(())
+                                });
+                                if let Err(error) = result {
+                                    this.error = Some(format!("Could not open downloads: {error}"));
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                        .child(
+                            icon_control(
+                                "settings-btn",
+                                "Settings · Ctrl+,",
+                                icon("settings").size(px(15.)).text_color(
+                                    if self.settings_modal {
+                                        rgb(palette().accent).into()
+                                    } else {
+                                        tint(palette().foreground, 0xc8)
+                                    },
+                                ),
+                            )
+                            .size(px(32.))
+                            .rounded(r_md())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                        )
+                        .child(
+                            icon_control(
+                                "cookie-settings",
+                                "DMU Sign-in & Auto Sign-In",
+                                icon("key").size(px(15.)).text_color(if self.cookie_modal {
+                                    rgb(palette().accent).into()
+                                } else {
+                                    tint(palette().foreground, 0xc8)
+                                }),
+                            )
+                            .size(px(32.))
+                            .rounded(r_md())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cookie_modal = true;
+                                this.cookie_modal_error = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
                             icon_control("refresh", "Refresh · Ctrl+R", refresh_icon)
+                                .size(px(32.))
+                                .rounded(r_md())
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        )
+                        .child(
+                            icon_control(
+                                "help",
+                                "Keyboard shortcuts · ?",
+                                icon("help").size(px(15.)).text_color(if self.help {
+                                    rgb(palette().accent).into()
+                                } else {
+                                    tint(palette().foreground, 0xc8)
+                                }),
+                            )
+                            .size(px(32.))
+                            .rounded(r_md())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.help = !this.help;
+                                cx.notify();
+                            })),
                         ),
                 ),
         );
         if let Some(error) = &self.error {
             main = main.child(
                 div()
-                    .mx_7()
+                    .mx_6()
                     .mt_4()
-                    .p_4()
-                    .rounded(px(palette().radius.min(6.)))
-                    .bg(rgb(palette().raised))
+                    .px_4()
+                    .py_3()
+                    .rounded(r_lg())
+                    .bg(tint(palette().red, 0x18))
+                    .border_1()
+                    .border_color(tint(palette().red, 0x44))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1766,7 +3748,8 @@ impl Render for RustZone {
                             .flex_1()
                             .min_w_0()
                             .text_color(rgb(palette().red))
-                            .text_size(px(13.))
+                            .text_size(fs(13.))
+                            .font_weight(FontWeight::MEDIUM)
                             .child(error.clone()),
                     )
                     .child(
@@ -1783,9 +3766,10 @@ impl Render for RustZone {
                                         "Sign in with DMU"
                                     },
                                 )
-                                .py_1()
+                                .py(px(6.))
                                 .px_3()
-                                .text_size(px(11.))
+                                .rounded(r_pill())
+                                .text_size(fs(12.))
                                 .bg(rgb(palette().accent))
                                 .text_color(rgb(palette().background))
                                 .border_color(rgb(palette().accent))
@@ -1794,10 +3778,11 @@ impl Render for RustZone {
                                 })),
                             )
                             .child(
-                                button("banner-cookie", "Paste Cookie")
-                                    .py_1()
+                                button("banner-cookie", "Sign-in Settings")
+                                    .py(px(6.))
                                     .px_3()
-                                    .text_size(px(11.))
+                                    .rounded(r_pill())
+                                    .text_size(fs(12.))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cookie_modal = true;
                                         this.cookie_modal_error = None;
@@ -1810,16 +3795,21 @@ impl Render for RustZone {
         if self.help {
             main = main.child(
                 div()
-                    .mx_7()
+                    .mx_6()
                     .mt_4()
-                    .p_4()
-                    .rounded(px(palette().radius.min(6.)))
-                    .bg(rgb(palette().selection))
-                    .text_size(px(12.))
-                    .line_height(px(20.))
+                    .px_4()
+                    .py_3()
+                    .rounded(r_lg())
+                    .bg(rgb(palette().raised))
+                    .border_1()
+                    .border_color(tint(palette().foreground, 0x14))
+                    .font_family(palette().font.clone())
+                    .text_size(fs(11.))
+                    .line_height(fs(20.))
+                    .text_color(rgb(palette().muted))
                     .child(
-                        "Ctrl+K  Quick Jump     / or Ctrl+F  Search     j/k or ↑/↓  Navigate     Enter  Open     d  Download     p  Pin\n\
-                         H  Courses     D  Deadlines     A  Announcements     1/2/3  Course tabs     Ctrl+±/0  Reader zoom     Alt+←/→  Reader history     Ctrl+R  Refresh     Q  Quit",
+                        "Ctrl+K  Quick Jump     / or Ctrl+F  Filter/Find     j/k or ↑/↓  Navigate     Enter  Open     d  Download     p  Pin     Ctrl+N  Study Note\n\
+                         H  Courses     D  Deadlines     A  Announcements     G  Grades     1-4  Course tabs     [/]  Prev/Next item     Ctrl+±/0  Zoom     Ctrl+R  Refresh     Q  Quit",
                     ),
             );
         }
@@ -1827,66 +3817,21 @@ impl Render for RustZone {
             View::Courses => self.dashboard(cx),
             View::Deadlines => self.deadlines_view(cx),
             View::Announcements => self.announcements_view(cx),
+            View::Grades => self.all_grades_view(cx),
             View::Course if self.course.is_some() => self.course_view(cx),
             View::Course => self.dashboard(cx),
         };
-        let active_downloads = self.downloading.len();
-        main = main.child(content).child(
-            div()
-                .h(px(34.))
-                .flex_shrink_0()
-                .px_5()
-                .flex()
-                .items_center()
-                .justify_between()
-                .border_t_1()
-                .border_color(rgb(palette().border))
-                .bg(rgb(palette().panel))
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(rgb(if active_downloads > 0 {
-                            palette().accent
-                        } else {
-                            palette().muted
-                        }))
-                        .child(self.status.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .rounded(px(99.))
-                                .bg(rgb(if self.client.is_some() {
-                                    palette().green
-                                } else {
-                                    palette().muted
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgb(if self.client.is_some() {
-                                    palette().green
-                                } else {
-                                    palette().muted
-                                }))
-                                .child(if self.client.is_some() {
-                                    "Online"
-                                } else {
-                                    "Offline"
-                                }),
-                        ),
-                ),
-        );
+        main = main.child(content);
         root = root.child(main);
 
         if self.palette_open {
             root = root.child(self.palette_modal(cx));
+        }
+        if self.note_editor.is_some() {
+            root = root.child(self.note_modal(cx));
+        }
+        if self.settings_modal {
+            root = root.child(self.settings_modal(cx));
         }
         if self.cookie_modal {
             root = root.child(self.cookie_modal(cx));
@@ -2003,6 +3948,7 @@ fn main() -> anyhow::Result<()> {
         .run(move |cx: &mut App| {
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
+                    auth::cleanup_stale_auth_browsers(&auth::auth_profile_dir());
                     cx.quit();
                 }
             })

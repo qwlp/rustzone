@@ -1,19 +1,17 @@
 # RustZone
 
 A native Rust/GPUI student client for DMU LearningZone. All course cards,
-thumbnails, modules, resources, deadlines, announcements and grades come from
-your signed-in LearningZone account. There is no sample data.
+thumbnails, modules, resources, deadlines, announcements, activity feeds,
+assignments, and grades come from your signed-in LearningZone account. There is
+no sample data.
 
 The interface follows the active Omarchy palette, system monospace and prose
-fonts, and Hyprland corner radius. It watches Omarchy's theme file for changes
-without spawning idle background processes or modifying desktop configuration.
+fonts, and Hyprland corner radius, with a built-in Settings modal for theme
+overrides, UI font scaling, notification toggles, and storage management. It
+watches Omarchy's theme file for live updates without spawning idle background
+processes or modifying desktop configuration.
 
-Navigation and resource actions use SVG icons with hover labels.
-Course navigation keeps a fixed header and a collapsible folder tree.
-Mouse-wheel scrolling eases at the display's frame rate across courses, folders,
-resources, feeds and HTML pages. Precise trackpad input keeps its native movement.
-
-## Run
+## Run & Install
 
 ```sh
 bin/build
@@ -21,68 +19,97 @@ bin/run
 ```
 
 The scripts build and run the optimized **release** profile. For development,
-`cargo run` uses Rust's slower debug profile.
+`cargo run` uses Rust's debug profile.
 
-`bin/install` builds and installs the binary, icon and **LearningZone** launcher
-entry under `~/.local`. Run it again after updating the source.
+- `bin/install` builds and installs the binary, icon and **LearningZone**
+  launcher entry under `~/.local`.
+- On Arch Linux / Omarchy, you can also install via the included
+  `packaging/PKGBUILD`:
+  ```sh
+  cd packaging && makepkg -si
+  ```
 
-### Sign-in & session cookie
+### Sign-in & Session Cookie
 
 RustZone supports **1-click DMU SSO login** (NetIQ Access Manager + Microsoft
 Entra ID + MFA):
-- Click **Sign in with DMU** (from the key icon in the sidebar, any session
-  error banner, or `Ctrl+K`), or run `bin/run --login`.
-- RustZone opens a dedicated Chromium popup window backed by a private profile
-  (`~/.local/state/rustzone/auth-profile`, `0700`), automatically captures the
-  live LearningZone session cookies once MFA completes, saves them atomically
-  to `$XDG_STATE_HOME/rustzone/cookie` (`0600`), and closes the popup.
-- Checking **"Stay signed in"** in Microsoft lets RustZone renew expired
-  Brightspace sessions **silently in the background** without popping up a window.
+- Click **Sign in with DMU** (from the key icon in the header, any session error
+  banner, or `Ctrl+K`), or run `bin/run --login`.
+- RustZone opens a dedicated Chromium popup backed by a private profile
+  (`~/.local/state/rustzone/auth-profile`, `0700`), automatically captures live
+  LearningZone session cookies once MFA completes, saves them atomically to
+  `$XDG_STATE_HOME/rustzone/cookie` (`0600`), and closes the popup.
+- Optionally save your DMU credentials in the system Secret Service keyring
+  (`secret-tool`) for automatic form fill and silent background session renewal.
 
 Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
 `/tmp/learningzone-cookie.txt`) remain supported as fallbacks.
 
 ## Features
 
-- **Organized Downloads & Offline Mode**: Course documents (`PDF`, `PPTX`, `ZIP`, etc.) save cleanly to `~/Downloads/LearningZone/<Course>/<Module>/<filename>`, tracked via `~/.local/state/rustzone/downloads.json`. Thumbnails, HTML reader pages, and API metadata stay in `$XDG_CACHE_HOME/rustzone` for instant startup and offline browsing.
-- **Deadlines & Assessments (`D`)**: Unified view of assignments and quizzes
-  across active courses with due dates and one-click links.
-- **Announcements (`A`)**: Global announcements feed and per-course Announcements
-  tab; clicking any post opens its full HTML body in the native reader.
-- **Grades (`3` inside a course)**: Read-only course grade overview with
-  color-coded scores and instructor comments.
-- **Global Quick Jump (`Ctrl+K`)**: Command palette to search across all courses,
-  cached resources and actions from anywhere.
-- **Pinning & Recent items**: Star courses or resources to pin them to the top;
-  recently opened items appear in a "Continue where you left off" strip on the
-  dashboard.
-- **Concurrent & bulk downloads**: Download multiple files in parallel, save an
-  entire module with **Download all**, and see `OFFLINE` badges on cached files.
-- **Native HTML reader**:
+- **Native Document & Office Viewer (No LibreOffice Required)**:
+  - **Pure-Rust Office rendering**: `DOCX` (via `docx-rs`), `PPTX` (native slide
+    cards with embedded images & speaker notes), and `XLSX`/`XLS`/`ODS` (tabbed
+    spreadsheets via `calamine`) open instantaneously with selectable, copyable
+    text (`Click` / `Shift+Click` / `Ctrl+A` / `Ctrl+C`) and in-document search.
+  - **Interactive Selectable PDF Viewer**: crisp streaming page rendering with
+    click-and-drag text selection right on the page (`pdftotext -bbox-layout`),
+    on-demand page loading beyond 40 pages, **Text View** toggle, zoom controls
+    (`Ctrl+±`/`0`), and yellow in-page search highlights (`/` or `Ctrl+F`,
+    `Enter`/`n`/`N`).
+- **Native HTML Reader**:
   - Toggle between prose sans-serif and monospace fonts, plus zoom (`Ctrl+±`/`0`).
-  - Highlighted in-page search with next/previous match (`Enter`/`Shift+Enter`, `n`/`N`).
-  - One-click **Copy** button on code blocks.
-  - Parallel image fetching and click-to-zoom lightbox.
-  - Back/Forward link history (`Alt+←`/`Alt+→`) and per-page scroll memory.
-  - Collapsible contents outline (`book` icon).
+  - Highlighted in-page search (`Enter`/`Shift+Enter`, `n`/`N`), one-click
+    **Copy** on code blocks, **Copy page as Markdown**, parallel image fetching,
+    Back/Forward history (`Alt+←`/`Alt+→`), per-page scroll memory, and a
+    collapsible contents outline.
+- **Course Progress & Study Notes**:
+  - Automatic and toggleable completion checkmarks per topic with a course
+    progress bar and **Next unread** jump button.
+  - Attach local Markdown **Study Notes** (`Ctrl+N`) to any topic, saved under
+    `~/.local/state/rustzone/notes/` and searchable from `Ctrl+K`.
+- **Native Assignment Viewer & Submission**:
+  - View assignment instructions, due dates, and past submissions, attach files,
+    write a comment, and submit directly to LearningZone.
+- **Deadlines & Calendar Export (`D`)**:
+  - Grouped by urgency (**Overdue**, **Due within 48h**, **This week**,
+    **Upcoming**, **No due date**) with **All / Assignments / Quizzes** filters
+    and one-click **Export .ics** to `~/Downloads/LearningZone/deadlines.ics`.
+- **Announcements (`A`), Activity Feed (`2`), & All Grades (`G`)**:
+  - Global announcements feed with **NEW** badges and "Mark as read", per-course
+    Activity Feed, per-course Grade Summary bar, and a cross-course **All Grades**
+    view with overall average.
+  - Optional desktop notifications (`notify-send`) when new slides, grades, or
+    announcements arrive.
+- **Organized Downloads, Offline Course Sync & Cache Manager**:
+  - Course documents save cleanly to
+    `~/Downloads/LearningZone/<Course>/<Module>/<filename>`, tracked in
+    `~/.local/state/rustzone/downloads.json`.
+  - One-click **Sync Offline** per course (with live progress & cancel) and a
+    **Storage & Cache** manager in Settings with automatic LRU preview cache
+    eviction and one-click preview cache clearing.
+- **Global Quick Jump (`Ctrl+K`)**:
+  - Search across all courses, cached resources, saved study notes, and actions.
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+K` | Global Quick Jump command palette |
-| `/` or `Ctrl+F` | Search current view / find in page |
+| `/` or `Ctrl+F` | Search current view / find in HTML reader or PDF preview |
 | `j` / `k` or `↓` / `↑` | Navigate courses or resources |
-| `Enter` | Open selected course or resource; next search match in reader |
-| `Shift+Enter` / `n` / `N` | Previous / next search match in reader |
-| `d` (in resources) | Download selected resource |
+| `Enter` | Open selected course or resource; next search match in reader/preview |
+| `Shift+Enter` / `n` / `N` | Previous / next search match in reader or PDF preview |
+| `[` / `]` | Previous / next item in course (reader & document preview) |
+| `Ctrl+N` | Open / edit Study Note for current topic |
+| `d` (in files) | Download selected resource |
 | `p` | Pin / unpin selected course or resource |
-| `1` / `2` / `3` (in course) | Switch Resources / Announcements / Grades tabs |
-| `H` / `D` / `A` | Courses / Deadlines / Announcements |
-| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Reader zoom in / out / reset |
+| `1` / `2` / `3` / `4` (in course) | Switch Content / Activity Feed / All Files / Grades tabs |
+| `H` / `D` / `A` / `G` | Courses / Deadlines / Announcements / All Grades |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Reader & PDF preview zoom in / out / reset |
 | `Alt+←` / `Alt+→` | Reader back / forward link history |
-| `Esc` | Close modal/lightbox/reader, clear search, or return home |
-| `Ctrl+W` / `Ctrl+U` / `Ctrl+V` | Delete word / clear / paste in search |
+| `Esc` | Close modal/lightbox/reader/preview, clear search, or return home |
+| `Ctrl+W` / `Ctrl+U` / `Ctrl+V` | Delete word / clear / paste in search & notes |
 | `Ctrl+R` | Reload session and live data |
 | `?` | Toggle shortcuts |
 | `Q` | Quit |
@@ -98,7 +125,7 @@ bin/run --course COURSE_ID --benchmark-frames
 bin/run --course COURSE_ID --page TOPIC_ID --scroll-check
 ```
 
-## Dependency compatibility
+## Dependency Compatibility
 
 `vendor/xattr` preserves xattr 0.2.3 and its upstream licenses with a small Linux
 compatibility patch: use `ENODATA` instead of the removed libc `ENOATTR` alias.

@@ -4,7 +4,7 @@ use crate::{
     cache,
     reader::{Block, Document, Span},
     theme::palette,
-    ui::{Hint, caption, icon, icon_button},
+    ui::{Hint, caption, icon, icon_button, r_lg, r_md, r_sm, tint},
 };
 use gpui::{div, img, prelude::*, px, rgb, *};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -69,6 +69,9 @@ impl RustZone {
             type_identifier: "Announcement".into(),
             is_locked: false,
             last_modified_date: None,
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
         });
         let images: Vec<String> = document
             .blocks
@@ -132,6 +135,8 @@ impl RustZone {
                 title: topic.title.clone(),
                 kind: topic.kind(),
             });
+            self.state.mark_topic_completed(topic.topic_id);
+            self.new_topics.remove(&topic.topic_id);
         }
         let key = format!(
             "{}:{}",
@@ -172,7 +177,7 @@ impl RustZone {
             cx.notify();
             return;
         }
-        let offline_path = cache::cached_resource_path(&topic);
+        let offline_path = cache::cached_resource_path_with_manifest(&topic, &self.downloads);
         let client = self.client.clone();
         if client.is_none() && offline_path.is_none() {
             if let Some(reader) = &mut self.reader {
@@ -491,6 +496,9 @@ impl RustZone {
                     type_identifier: "File".into(),
                     is_locked: false,
                     last_modified_date: None,
+                    tool_item_id: None,
+                    activity_type: None,
+                    unread: None,
                 };
                 self.resource(Arc::new(topic), true, cx);
                 return;
@@ -572,20 +580,25 @@ impl RustZone {
             .is_some_and(|r| r.copied_block == Some(index));
         let content = match block {
             Block::Heading { level, text } => div()
-                .pt_5()
+                .pt_6()
                 .pb_3()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .text_size(px(match level {
-                    1 => base_size * 1.9,
+                    1 => base_size * 2.05,
                     2 => base_size * 1.55,
                     3 => base_size * 1.3,
                     _ => base_size * 1.12,
                 }))
                 .line_height(px(match level {
-                    1 => base_size * 2.5,
-                    2 => base_size * 2.15,
-                    _ => base_size * 1.8,
+                    1 => base_size * 2.6,
+                    2 => base_size * 2.1,
+                    _ => base_size * 1.75,
                 }))
+                .when(*level == 1, |s| {
+                    s.mb_3()
+                        .border_b_1()
+                        .border_color(tint(palette().foreground, 0x12))
+                })
                 .child(self.rich_text(("heading", index).into(), text, cx))
                 .into_any_element(),
             Block::Paragraph(text) => div()
@@ -600,12 +613,12 @@ impl RustZone {
                 .flex()
                 .gap_3()
                 .pb_2()
-                .pl(px(*depth as f32 * 20.))
+                .pl(px(8. + *depth as f32 * 20.))
                 .child(
                     div()
-                        .w(px(26.))
+                        .w(px(22.))
                         .flex_shrink_0()
-                        .text_color(rgb(palette().accent))
+                        .text_color(rgb(palette().muted))
                         .child(marker.clone()),
                 )
                 .child(div().flex_1().min_w_0().child(self.rich_text(
@@ -615,19 +628,20 @@ impl RustZone {
                 )))
                 .into_any_element(),
             Block::Quote(text) => div()
-                .border_l_2()
-                .border_color(rgb(palette().accent))
+                .rounded(r_md())
+                .border_1()
+                .border_color(tint(palette().foreground, 0x14))
                 .px_5()
-                .py_3()
-                .mb_4()
-                .bg(rgb(palette().sidebar))
+                .py_4()
+                .mb_5()
+                .bg(rgb(palette().raised))
                 .child(self.rich_text(("quote", index).into(), text, cx))
                 .into_any_element(),
             Block::Code(text) => {
                 let code_to_copy = text.clone();
                 div()
                     .mb_4()
-                    .rounded(px(palette().radius.min(6.)))
+                    .rounded(r_md())
                     .border_1()
                     .border_color(rgb(palette().border))
                     .bg(rgb(palette().raised))
@@ -647,7 +661,7 @@ impl RustZone {
                                     .id(("copy-code", index))
                                     .px_2()
                                     .py(px(2.))
-                                    .rounded(px(palette().radius.min(4.)))
+                                    .rounded(r_sm())
                                     .flex()
                                     .items_center()
                                     .gap_1()
@@ -698,7 +712,7 @@ impl RustZone {
             Block::Rule => div()
                 .h(px(1.))
                 .my_5()
-                .bg(rgb(palette().border))
+                .bg(tint(palette().foreground, 0x12))
                 .into_any_element(),
             Block::Table(rows) => {
                 let mut table = div()
@@ -707,13 +721,15 @@ impl RustZone {
                     ))
                     .flex()
                     .flex_col()
+                    .rounded(r_md())
+                    .overflow_hidden()
                     .border_1()
-                    .border_color(rgb(palette().border));
+                    .border_color(tint(palette().foreground, 0x14));
                 for (row_ix, cells) in rows.iter().enumerate() {
                     let mut row = div()
                         .flex()
                         .border_b_1()
-                        .border_color(rgb(palette().border));
+                        .border_color(tint(palette().foreground, 0x10));
                     for (cell_ix, cell) in cells.iter().enumerate() {
                         row = row.child(
                             div()
@@ -725,7 +741,7 @@ impl RustZone {
                                 .min_w_0()
                                 .p_3()
                                 .border_r_1()
-                                .border_color(rgb(palette().border))
+                                .border_color(tint(palette().foreground, 0x10))
                                 .when(cell.header, |s| {
                                     s.bg(rgb(palette().raised))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -755,11 +771,11 @@ impl RustZone {
                         div()
                             .id(("image-zoom", index))
                             .cursor_pointer()
-                            .rounded(px(palette().radius.min(6.)))
+                            .rounded(r_md())
                             .overflow_hidden()
                             .border_1()
-                            .border_color(rgb(palette().border))
-                            .hover(|s| s.border_color(rgb(palette().accent)))
+                            .border_color(tint(palette().foreground, 0x14))
+                            .hover(|s| s.border_color(tint(palette().accent, 0xaa)))
                             .tooltip(|_, cx| cx.new(|_| Hint("Click to zoom".into())).into())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.lightbox_image = Some((zoom_path.clone(), zoom_alt.clone()));
@@ -768,7 +784,7 @@ impl RustZone {
                             .child(
                                 img(Arc::<std::path::Path>::from(path.as_path()))
                                     .w_full()
-                                    .h(px(340.))
+                                    .max_h(px(460.))
                                     .object_fit(ObjectFit::Contain),
                             ),
                     );
@@ -778,6 +794,7 @@ impl RustZone {
                         div()
                             .id(("image", index))
                             .h(px(160.))
+                            .rounded(r_md())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -793,21 +810,80 @@ impl RustZone {
             }
             Block::Embed { url, title } => {
                 let link = url.clone();
+                let host = Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToOwned::to_owned))
+                    .unwrap_or_default();
+                let is_video = host.contains("youtube")
+                    || host.contains("youtu.be")
+                    || host.contains("panopto")
+                    || host.contains("vimeo")
+                    || title.to_lowercase().contains("video");
+                let (ico, col) = if is_video {
+                    ("video", palette().purple)
+                } else {
+                    ("external", palette().blue)
+                };
                 div()
                     .id(("embed", index))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_4()
-                    .p_5()
+                    .p_4()
                     .mb_5()
+                    .rounded(r_lg())
                     .border_1()
-                    .border_color(rgb(palette().border))
-                    .bg(rgb(palette().sidebar))
+                    .border_color(tint(palette().foreground, 0x14))
+                    .bg(rgb(palette().raised))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(rgb(palette().accent)))
-                    .child(icon("external").text_color(rgb(palette().accent)))
-                    .child(div().flex_1().min_w_0().child(title.clone()))
-                    .child(caption("Open ↗"))
+                    .hover(|s| s.border_color(tint(palette().accent, 0xaa)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(40.))
+                                    .flex_shrink_0()
+                                    .rounded(r_md())
+                                    .bg(tint(col, 0x22))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(ico).size(px(18.)).text_color(rgb(col))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(title.clone()),
+                                    )
+                                    .when(!host.is_empty(), |s| s.child(caption(host))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py(px(6.))
+                            .rounded(r_md())
+                            .bg(tint(palette().accent, 0x20))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette().accent))
+                            .child("Open ↗"),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.open_url(&link, cx)))
                     .into_any_element()
             }
@@ -821,12 +897,12 @@ impl RustZone {
             .w_full()
             .flex()
             .justify_center()
-            .px_6()
+            .px_10()
             .font_family(font)
             .child(
                 div()
                     .w_full()
-                    .max_w(px(760.))
+                    .max_w(px(1040.))
                     .text_size(px(base_size))
                     .line_height(px(line_height))
                     .child(content),
@@ -897,7 +973,7 @@ impl RustZone {
                     .id("reader-font-toggle")
                     .px_2()
                     .py_1()
-                    .rounded(px(palette().radius.min(4.)))
+                    .rounded(r_sm())
                     .border_1()
                     .border_color(rgb(palette().border))
                     .text_size(px(11.))
@@ -923,7 +999,7 @@ impl RustZone {
                     .id("reader-zoom-out")
                     .px_2()
                     .py_1()
-                    .rounded(px(palette().radius.min(4.)))
+                    .rounded(r_sm())
                     .text_size(px(12.))
                     .text_color(rgb(palette().muted))
                     .cursor_pointer()
@@ -940,7 +1016,7 @@ impl RustZone {
                     .id("reader-zoom-in")
                     .px_2()
                     .py_1()
-                    .rounded(px(palette().radius.min(4.)))
+                    .rounded(r_sm())
                     .text_size(px(12.))
                     .text_color(rgb(palette().muted))
                     .cursor_pointer()
@@ -988,6 +1064,39 @@ impl RustZone {
                         }
                         cx.notify();
                     })),
+            );
+        }
+        if !reader.is_announcement
+            && let Some(course) = &self.course
+        {
+            let cid = course.id;
+            let tid = reader.topic.topic_id;
+            let title = reader.topic.title.clone();
+            let has_note = !cache::load_topic_note(cid, tid).trim().is_empty();
+            toolbar = toolbar.child(
+                icon_button("reader-note", "file_text", "Study note · Ctrl+N")
+                    .when(has_note, |s| s.bg(tint(palette().accent, 0x26)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_note_editor(cid, tid, title.clone(), cx);
+                    })),
+            );
+        }
+        if reader.document.is_some() {
+            toolbar = toolbar.child(
+                icon_button("copy-page-md", "copy", "Copy page as Markdown").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(md) = this
+                            .reader
+                            .as_ref()
+                            .and_then(|r| r.document.as_ref())
+                            .map(|d| d.to_markdown())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(md));
+                            this.status = "Copied page as Markdown".into();
+                            cx.notify();
+                        }
+                    }),
+                ),
             );
         }
         if !reader.is_announcement {

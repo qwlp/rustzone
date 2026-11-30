@@ -1,5 +1,35 @@
 use crate::theme::palette;
-use gpui::{div, prelude::*, px, rgb, *};
+use gpui::{div, prelude::*, px, rgb, rgba, *};
+
+/// Tasteful, crisp corner radii that scale gently with Hyprland rounding
+/// without looking overly bubbly or falling back to harsh 0px boxes.
+pub fn r_sm() -> Pixels {
+    px(palette().radius.max(4.))
+}
+
+pub fn r_md() -> Pixels {
+    px(palette().radius.max(6.))
+}
+
+pub fn r_lg() -> Pixels {
+    px(palette().radius.max(8.))
+}
+
+pub fn r_pill() -> Pixels {
+    px(palette().radius.max(5.))
+}
+
+/// Returns a soft translucent tint of a 24-bit RGB theme color (`alpha` in `0x00..=0xff`).
+pub fn tint(color: u32, alpha: u8) -> Rgba {
+    rgba((color << 8) | u32::from(alpha))
+}
+
+/// Scales a design-time pixel font size proportionally to the active base font size
+/// (Omarchy's detected font size by default, or the user's Settings override).
+pub fn fs(base_px: f32) -> Pixels {
+    let scale = (palette().font_size / 13.0).clamp(0.85, 1.85);
+    px((base_px * scale).round())
+}
 
 pub struct Hint(pub SharedString);
 
@@ -7,12 +37,15 @@ impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_3()
-            .py_2()
-            .text_size(px(12.))
+            .py(px(6.))
+            .rounded(r_sm())
+            .text_size(fs(12.))
+            .font_family(palette().font.clone())
             .bg(rgb(palette().raised))
             .text_color(rgb(palette().foreground))
             .border_1()
-            .border_color(rgb(palette().border))
+            .border_color(tint(palette().foreground, 0x1a))
+            .shadow_md()
             .child(self.0.clone())
     }
 }
@@ -20,7 +53,7 @@ impl Render for Hint {
 pub fn icon(name: &'static str) -> Svg {
     svg()
         .path(format!("icons/{name}.svg"))
-        .size(px(19.))
+        .size(px(18.))
         .flex_shrink_0()
         .text_color(rgb(palette().foreground))
 }
@@ -45,16 +78,16 @@ pub fn icon_control(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .rounded(px(palette().radius.min(4.)))
+        .rounded(r_md())
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(palette().raised)))
+        .hover(|s| s.bg(tint(palette().foreground, 0x12)))
         .tooltip(move |_, cx| cx.new(|_| Hint(hint.into())).into())
         .child(child)
 }
 
 pub fn caption(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.))
+        .text_size(fs(12.))
         .text_color(rgb(palette().muted))
         .child(text.into())
 }
@@ -63,24 +96,27 @@ pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Statef
     div()
         .id(id)
         .px_4()
-        .py_2()
-        .rounded(px(palette().radius.min(4.)))
+        .py(px(8.))
+        .rounded(r_md())
         .border_1()
-        .border_color(rgb(palette().border))
-        .bg(rgb(palette().panel))
-        .text_size(px(13.))
+        .border_color(tint(palette().foreground, 0x16))
+        .bg(rgb(palette().raised))
+        .text_size(fs(13.))
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(palette().raised)))
+        .hover(|s| s.bg(tint(palette().foreground, 0x18)))
         .child(text.into())
 }
 
 pub fn pill(text: impl Into<SharedString>, color: u32) -> Div {
     div()
-        .px_2()
+        .px(px(8.))
         .py(px(2.))
-        .rounded(px(palette().radius.min(4.)))
-        .bg(rgb(palette().raised))
-        .text_size(px(10.))
+        .rounded(r_pill())
+        .bg(tint(color, 0x22))
+        .font_family(palette().font.clone())
+        .text_size(fs(10.))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(color))
         .child(text.into())
 }

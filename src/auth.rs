@@ -1,6 +1,6 @@
 use crate::{api::BASE, cache};
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -9,6 +9,25 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+
+const KEYRING_APP: &str = "rustzone";
+const KEYRING_KIND: &str = "dmu-credentials";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginOutcome {
+    /// Captured fresh verified LearningZone session cookies.
+    SignedIn,
+    /// Silent re-auth needed interactive user input (e.g. MFA or no saved credentials).
+    NeedsInteractive,
+    /// Saved DMU credentials were rejected by `idpedir.dmu.ac.uk`.
+    InvalidCredentials,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedCredentials {
+    pub username: String,
+    pub password: String,
+}
 
 pub fn auth_profile_dir() -> PathBuf {
     cache::state_dir().join("auth-profile")
@@ -19,10 +38,101 @@ pub fn has_saved_profile() -> bool {
 }
 
 pub fn clear_saved_profile() -> Result<()> {
+    cleanup_stale_auth_browsers(&auth_profile_dir());
     let dir = auth_profile_dir();
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
     }
+    Ok(())
+}
+
+pub fn find_secret_tool() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("secret-tool");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let fixed = PathBuf::from("/usr/bin/secret-tool");
+    fixed.is_file().then_some(fixed)
+}
+
+pub fn keyring_available() -> bool {
+    find_secret_tool().is_some()
+}
+
+/// Stores DMU credentials in the system Secret Service keyring (e.g. gnome-keyring-daemon)
+/// via `secret-tool`. The secret is passed on stdin and never appears on the command line.
+pub fn save_credentials(username: &str, password: &str) -> Result<()> {
+    let username = username.trim();
+    ensure!(!username.is_empty(), "DMU username cannot be empty.");
+    ensure!(!password.is_empty(), "DMU password cannot be empty.");
+    let tool = find_secret_tool()
+        .context("`secret-tool` is not installed; cannot access the system keyring.")?;
+    let payload = serde_json::to_string(&SavedCredentials {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    })?;
+    let mut child = Command::new(tool)
+        .args([
+            "store",
+            "--label=RustZone DMU LearningZone",
+            "app",
+            KEYRING_APP,
+            "kind",
+            KEYRING_KIND,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to run secret-tool")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Failed to save credentials to system keyring: {}",
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn load_credentials() -> Option<SavedCredentials> {
+    let tool = find_secret_tool()?;
+    let output = Command::new(tool)
+        .args(["lookup", "app", KEYRING_APP, "kind", KEYRING_KIND])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let creds: SavedCredentials = serde_json::from_slice(&output.stdout).ok()?;
+    (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
+}
+
+pub fn has_saved_credentials() -> bool {
+    load_credentials().is_some()
+}
+
+pub fn clear_credentials() -> Result<()> {
+    let Some(tool) = find_secret_tool() else {
+        return Ok(());
+    };
+    let _ = Command::new(tool)
+        .args(["clear", "app", KEYRING_APP, "kind", KEYRING_KIND])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     Ok(())
 }
 
@@ -58,23 +168,112 @@ pub fn find_chromium() -> Option<PathBuf> {
     None
 }
 
+/// Terminates any orphaned Chromium processes still holding `auth-profile` (which otherwise
+/// keep `SingletonLock` locked and break all subsequent silent or interactive logins), and
+/// clears dangling Singleton lock files.
+pub fn cleanup_stale_auth_browsers(profile: &Path) {
+    let needle = format!("--user-data-dir={}", profile.display());
+    let my_pid = std::process::id();
+    let mut pids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let matches = cmdline
+                .split(|&b| b == 0)
+                .any(|arg| arg == needle.as_bytes());
+            if matches {
+                pids.push(pid);
+            }
+        }
+    }
+
+    if !pids.is_empty() {
+        for &pid in &pids {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if pids
+                .iter()
+                .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for &pid in &pids {
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let path = profile.join(lock);
+        if path.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+struct BrowserGuard {
+    child: Child,
+    port: u16,
+    profile: PathBuf,
+}
+
+impl Drop for BrowserGuard {
+    fn drop(&mut self) {
+        shutdown_browser(&mut self.child, self.port);
+        cleanup_stale_auth_browsers(&self.profile);
+    }
+}
+
 /// Launches Chromium against LearningZone SSO (`idpedir.dmu.ac.uk` + Microsoft Entra ID + MFA),
 /// watches localhost CDP for live Brightspace session cookies, validates them, saves them atomically
 /// to `cookie_file` (`0600`), and cleanly closes the Chromium window so Microsoft "Stay signed in"
 /// persists in `auth-profile`.
 ///
-/// When `silent` is true, runs `--headless=new` for up to 12 seconds to attempt automatic token
-/// renewal without showing a window. Returns `Ok(true)` if fresh cookies were captured, `Ok(false)`
-/// if silent re-auth needed interactive login.
-pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<bool> {
+/// If DMU credentials are stored in the system keyring (`secret-tool`), automatically fills
+/// `idpedir.dmu.ac.uk` (at most once per attempt to avoid account lockouts) and accepts
+/// Microsoft's "Stay signed in?" prompt.
+///
+/// When `silent` is true, runs `--headless=new` without showing a window and fails fast if
+/// interactive input (e.g. MFA) is required.
+pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
     let browser = find_chromium().context(
         "No Chromium-based browser found (chromium, google-chrome, brave). Use Paste Cookie instead.",
     )?;
     let profile = auth_profile_dir();
-    if silent && !profile.is_dir() {
-        return Ok(false);
+    let creds = load_credentials();
+    if silent && !profile.is_dir() && creds.is_none() {
+        return Ok(LoginOutcome::NeedsInteractive);
     }
     crate::api::private_dir(&profile)?;
+    cleanup_stale_auth_browsers(&profile);
 
     let port = pick_free_port()?;
     let login_url = format!("{BASE}/d2l/home");
@@ -86,6 +285,7 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<bool> {
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-default-apps")
+        .arg("--disable-extensions")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -100,13 +300,16 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<bool> {
             .arg("--class=rustzone-auth");
     }
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .with_context(|| format!("Failed to launch {}", browser.display()))?;
+    let mut guard = BrowserGuard {
+        child,
+        port,
+        profile,
+    };
 
-    let result = monitor_cdp_for_cookies(&mut child, port, cookie_file, silent);
-    shutdown_browser(&mut child, port);
-    result
+    monitor_cdp_for_cookies(&mut guard.child, port, cookie_file, silent, creds.as_ref())
 }
 
 fn pick_free_port() -> Result<u16> {
@@ -121,10 +324,34 @@ struct CdpVersion {
 }
 
 #[derive(Deserialize)]
+struct CdpTarget {
+    #[serde(rename = "type")]
+    target_type: String,
+    url: String,
+    #[serde(rename = "webSocketDebuggerUrl")]
+    ws_url: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CdpCookie {
     name: String,
     value: String,
     domain: String,
+}
+
+#[derive(Default)]
+struct AutofillState {
+    submitted_idp: bool,
+    submitted_at: Option<Instant>,
+    clicked_kmsi: bool,
+    clicked_account_tile: bool,
+    idp_seen_without_creds_at: Option<Instant>,
+}
+
+enum PageAction {
+    Continue,
+    NeedsInteractive,
+    InvalidCredentials,
 }
 
 fn monitor_cdp_for_cookies(
@@ -132,7 +359,8 @@ fn monitor_cdp_for_cookies(
     port: u16,
     cookie_file: &Path,
     silent: bool,
-) -> Result<bool> {
+    creds: Option<&SavedCredentials>,
+) -> Result<LoginOutcome> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
         .http_status_as_error(false)
@@ -140,17 +368,18 @@ fn monitor_cdp_for_cookies(
         .into();
 
     let version_url = format!("http://127.0.0.1:{port}/json/version");
+    let list_url = format!("http://127.0.0.1:{port}/json/list");
     let start = Instant::now();
     let ws_url = loop {
         if let Some(status) = child.try_wait()? {
             if silent {
-                return Ok(false);
+                return Ok(LoginOutcome::NeedsInteractive);
             }
             bail!("Sign-in window closed before login completed (exit {status}).");
         }
         if start.elapsed() > Duration::from_secs(12) {
             if silent {
-                return Ok(false);
+                return Ok(LoginOutcome::NeedsInteractive);
             }
             bail!("Timed out waiting for the sign-in browser to start.");
         }
@@ -165,24 +394,25 @@ fn monitor_cdp_for_cookies(
 
     let mut ws = CdpSocket::connect(&ws_url)?;
     let timeout = if silent {
-        Duration::from_secs(18)
+        Duration::from_secs(25)
     } else {
         Duration::from_secs(300)
     };
     let poll_start = Instant::now();
     let mut req_id = 1u64;
     let mut last_tested_cookie = String::new();
+    let mut autofill = AutofillState::default();
 
     loop {
         if child.try_wait()?.is_some() {
             if silent {
-                return Ok(false);
+                return Ok(LoginOutcome::NeedsInteractive);
             }
             bail!("Sign-in window was closed before login finished.");
         }
         if poll_start.elapsed() > timeout {
             if silent {
-                return Ok(false);
+                return Ok(LoginOutcome::NeedsInteractive);
             }
             bail!("Sign-in timed out after 5 minutes.");
         }
@@ -195,18 +425,188 @@ fn monitor_cdp_for_cookies(
                 if verify_cookie_live(&header) {
                     cache::save_cookie_atomic(cookie_file, &header)?;
                     let _ = ws.close_browser(&mut req_id);
-                    return Ok(true);
+                    return Ok(LoginOutcome::SignedIn);
                 }
             }
-        } else {
-            // Reconnect once if socket hiccuped; if child exited, next loop catches it.
-            if let Ok(reconnected) = CdpSocket::connect(&ws_url) {
-                ws = reconnected;
+        } else if let Ok(reconnected) = CdpSocket::connect(&ws_url) {
+            ws = reconnected;
+        }
+
+        // Inspect active page for DMU IdP autofill, Microsoft KMSI, or fast-fail on MFA.
+        if let Ok(mut resp) = agent.get(&list_url).call()
+            && resp.status().as_u16() == 200
+            && let Ok(targets) = resp.body_mut().read_json::<Vec<CdpTarget>>()
+            && let Some(page) = targets
+                .into_iter()
+                .find(|t| t.target_type == "page" && t.ws_url.is_some())
+            && let Some(page_ws_url) = page.ws_url
+        {
+            match handle_page_step(&page.url, &page_ws_url, silent, creds, &mut autofill) {
+                PageAction::Continue => {}
+                PageAction::NeedsInteractive => {
+                    let _ = ws.close_browser(&mut req_id);
+                    return Ok(LoginOutcome::NeedsInteractive);
+                }
+                PageAction::InvalidCredentials => {
+                    let _ = ws.close_browser(&mut req_id);
+                    return Ok(LoginOutcome::InvalidCredentials);
+                }
             }
         }
 
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(450));
     }
+}
+
+fn handle_page_step(
+    page_url: &str,
+    page_ws_url: &str,
+    silent: bool,
+    creds: Option<&SavedCredentials>,
+    state: &mut AutofillState,
+) -> PageAction {
+    let Ok(parsed) = Url::parse(page_url) else {
+        return PageAction::Continue;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+
+    if host == "idpedir.dmu.ac.uk" {
+        let Ok(mut page_ws) = CdpSocket::connect(page_ws_url) else {
+            return PageAction::Continue;
+        };
+        let mut id = 100u64;
+
+        let Some(creds) = creds else {
+            if silent {
+                let first = state.idp_seen_without_creds_at.get_or_insert_with(Instant::now);
+                if first.elapsed() > Duration::from_millis(1200) {
+                    return PageAction::NeedsInteractive;
+                }
+            }
+            return PageAction::Continue;
+        };
+
+        if !state.submitted_idp {
+            let Ok(user_json) = serde_json::to_string(&creds.username) else {
+                return PageAction::Continue;
+            };
+            let Ok(pass_json) = serde_json::to_string(&creds.password) else {
+                return PageAction::Continue;
+            };
+            let js = format!(
+                r#"(() => {{
+                    if (document.readyState === 'loading') return 'loading';
+                    const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
+                    const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
+                    if (!u || !p) return 'no-form';
+                    u.focus();
+                    u.value = {user_json};
+                    u.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    u.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    p.focus();
+                    p.value = {pass_json};
+                    p.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    p.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    const btn = document.querySelector('input[type="submit"], button[type="submit"], #loginButton2, .btn-primary');
+                    if (btn) {{ btn.click(); return 'submitted'; }}
+                    const form = u.form || document.querySelector('#IDPLogin') || document.forms[0];
+                    if (form) {{ form.submit(); return 'submitted'; }}
+                    return 'no-submit';
+                }})()"#
+            );
+            if let Ok(val) = page_ws.eval_js(&mut id, &js)
+                && val.as_str() == Some("submitted")
+            {
+                state.submitted_idp = true;
+                state.submitted_at = Some(Instant::now());
+            }
+        } else if let Some(at) = state.submitted_at
+            && at.elapsed() > Duration::from_secs(3)
+        {
+            // Still on idpedir.dmu.ac.uk after submitting: check if it reloaded with an error
+            // (wrong password). Never resubmit to avoid locking out the user's DMU account.
+            let js = r#"(() => {
+                const text = (document.body && document.body.innerText || '').toLowerCase();
+                const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied');
+                const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
+                if (hasError && p) return 'invalid';
+                if (p && p.value === '') return 'invalid';
+                return 'waiting';
+            })()"#;
+            if silent
+                && let Ok(val) = page_ws.eval_js(&mut id, js)
+                && val.as_str() == Some("invalid")
+            {
+                return PageAction::InvalidCredentials;
+            }
+        }
+        return PageAction::Continue;
+    }
+
+    if host == "login.microsoftonline.com" {
+        let Ok(mut page_ws) = CdpSocket::connect(page_ws_url) else {
+            return PageAction::Continue;
+        };
+        let mut id = 200u64;
+
+        let click_kmsi = !state.clicked_kmsi;
+        let click_tile = !state.clicked_account_tile;
+        let user_hint = creds
+            .map(|c| serde_json::to_string(&c.username).unwrap_or_else(|_| "\"\"".into()))
+            .unwrap_or_else(|| "\"\"".into());
+
+        let js = format!(
+            r#"(() => {{
+                if (document.readyState === 'loading') return 'loading';
+                const text = (document.body && document.body.innerText || '');
+                const lower = text.toLowerCase();
+
+                // 1. "Stay signed in?" (KMSI) prompt — always accept so MFA stays remembered.
+                const kmsiBox = document.querySelector('#KmsiCheckboxField');
+                const yesBtn = document.querySelector('#idSIButton9');
+                if ({click_kmsi} && yesBtn && (kmsiBox || lower.includes('stay signed in'))) {{
+                    if (kmsiBox && !kmsiBox.checked) kmsiBox.click();
+                    yesBtn.click();
+                    return 'kmsi-clicked';
+                }}
+
+                // 2. MFA / Authenticator / OTP prompt — requires human approval.
+                const mfaEl = document.querySelector('#idDiv_SAOTCAS_Title, #idRichContext_DisplaySign, #idTxtBx_SAOTCC_OTC, #idDiv_SAOTCS_Title');
+                if (mfaEl || lower.includes('approve sign in request') || lower.includes('enter code') || lower.includes('verify your identity')) {{
+                    return 'mfa';
+                }}
+
+                // 3. Account picker tile (if shown).
+                if ({click_tile}) {{
+                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id]'));
+                    const hint = ({user_hint}).toLowerCase();
+                    if (hint) {{
+                        const match = tiles.find(t => (t.innerText || '').toLowerCase().includes(hint));
+                        if (match) {{ match.click(); return 'tile-clicked'; }}
+                    }}
+                }}
+
+                return 'waiting';
+            }})()"#
+        );
+
+        if let Ok(val) = page_ws.eval_js(&mut id, &js) {
+            match val.as_str() {
+                Some("kmsi-clicked") => {
+                    state.clicked_kmsi = true;
+                }
+                Some("tile-clicked") => {
+                    state.clicked_account_tile = true;
+                }
+                Some("mfa") if silent => {
+                    return PageAction::NeedsInteractive;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    PageAction::Continue
 }
 
 fn shutdown_browser(child: &mut Child, port: u16) {
@@ -442,10 +842,18 @@ impl CdpSocket {
         }
     }
 
-    fn call(&mut self, req_id: &mut u64, method: &str) -> Result<serde_json::Value> {
+    fn call_with_params(
+        &mut self,
+        req_id: &mut u64,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
         let id = *req_id;
         *req_id += 1;
-        let payload = serde_json::json!({"id": id, "method": method}).to_string();
+        let payload = match params {
+            Some(p) => serde_json::json!({"id": id, "method": method, "params": p}).to_string(),
+            None => serde_json::json!({"id": id, "method": method}).to_string(),
+        };
         self.send_frame(0x1, payload.as_bytes())?;
         for _ in 0..32 {
             let text = self.recv_text()?;
@@ -455,6 +863,27 @@ impl CdpSocket {
             }
         }
         bail!("No CDP response for {method}")
+    }
+
+    fn call(&mut self, req_id: &mut u64, method: &str) -> Result<serde_json::Value> {
+        self.call_with_params(req_id, method, None)
+    }
+
+    fn eval_js(&mut self, req_id: &mut u64, expression: &str) -> Result<serde_json::Value> {
+        let val = self.call_with_params(
+            req_id,
+            "Runtime.evaluate",
+            Some(serde_json::json!({
+                "expression": expression,
+                "returnByValue": true
+            })),
+        )?;
+        Ok(val
+            .get("result")
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
     }
 
     fn get_cookies(&mut self, req_id: &mut u64) -> Result<Vec<CdpCookie>> {
@@ -508,5 +937,17 @@ mod tests {
             domain: "learningzone.dmu.ac.uk".into(),
         }];
         assert!(build_learningzone_cookie_header(&cookies).is_none());
+    }
+
+    #[test]
+    fn credentials_round_trip_json() {
+        let creds = SavedCredentials {
+            username: "p1234567".into(),
+            password: "s\"ecret\\pass".into(),
+        };
+        let raw = serde_json::to_string(&creds).unwrap();
+        let parsed: SavedCredentials = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.username, "p1234567");
+        assert_eq!(parsed.password, "s\"ecret\\pass");
     }
 }

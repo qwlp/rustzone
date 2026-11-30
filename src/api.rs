@@ -75,6 +75,8 @@ pub struct Module {
     #[serde(default)]
     pub is_locked: bool,
     #[serde(default)]
+    pub description: RichTextField,
+    #[serde(default)]
     pub modules: Vec<Module>,
     #[serde(default)]
     pub topics: Vec<Topic>,
@@ -90,6 +92,23 @@ impl Module {
             self.modules.iter().find_map(|m| m.find(id))
         }
     }
+    pub fn collect_topic_ids(&self, out: &mut Vec<u64>) {
+        for t in &self.topics {
+            out.push(t.topic_id);
+        }
+        for sub in &self.modules {
+            sub.collect_topic_ids(out);
+        }
+    }
+}
+impl Toc {
+    pub fn all_topic_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for m in &self.modules {
+            m.collect_topic_ids(&mut ids);
+        }
+        ids
+    }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -104,8 +123,21 @@ pub struct Topic {
     pub is_locked: bool,
     #[serde(default)]
     pub last_modified_date: Option<String>,
+    #[serde(default)]
+    pub tool_item_id: Option<u64>,
+    #[serde(default)]
+    pub activity_type: Option<u32>,
+    #[serde(default)]
+    pub unread: Option<bool>,
 }
 impl Topic {
+    pub fn dropbox_folder_id(&self) -> Option<u64> {
+        if self.activity_type == Some(3) || self.url.contains("type=dropbox") {
+            self.tool_item_id
+        } else {
+            None
+        }
+    }
     pub fn file(&self) -> bool {
         self.type_identifier == "File"
             && (self.url.starts_with("/content/")
@@ -114,6 +146,9 @@ impl Topic {
                     .starts_with("https://learningzone.dmu.ac.uk/content/"))
     }
     pub fn kind(&self) -> String {
+        if self.dropbox_folder_id().is_some() {
+            return "ASSIGNMENT".into();
+        }
         if !self.file() {
             return "LINK".into();
         }
@@ -149,6 +184,56 @@ pub struct NewsItem {
     pub is_published: bool,
     #[serde(default)]
     pub is_hidden: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ActivityAttachment {
+    pub name: String,
+    pub url: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ActivityPost {
+    pub id: String,
+    pub author: String,
+    pub published: Option<String>,
+    pub html: String,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<ActivityAttachment>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SubmissionFile {
+    pub file_id: u64,
+    pub file_name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SubmissionRecord {
+    pub id: u64,
+    pub submission_date: Option<String>,
+    pub comment_text: String,
+    pub files: Vec<SubmissionFile>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct AssignmentDetail {
+    pub id: u64,
+    pub course_id: u64,
+    pub name: String,
+    pub due_date: Option<String>,
+    pub instructions_html: String,
+    pub instructions_text: String,
+    pub submission_type: String,
+    pub allowed_files: String,
+    pub submissions_rule: String,
+    pub submitted: bool,
+    pub score: Option<String>,
+    pub feedback_text: Option<String>,
+    pub submissions: Vec<SubmissionRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -263,6 +348,146 @@ struct QuizPage {
     objects: Vec<QuizItem>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeadlineUrgency {
+    Overdue,
+    DueSoon,
+    ThisWeek,
+    Later,
+    NoDueDate,
+}
+
+impl DeadlineUrgency {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overdue => "Overdue",
+            Self::DueSoon => "Due within 48h",
+            Self::ThisWeek => "This week",
+            Self::Later => "Upcoming",
+            Self::NoDueDate => "No due date",
+        }
+    }
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS...` or `YYYY-MM-DD`) into Unix seconds.
+pub fn parse_iso_unix(iso: &str) -> Option<i64> {
+    let s = iso.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, min, sec) = if s.len() >= 16 && s.as_bytes().get(10) == Some(&b'T') {
+        let h: i64 = s.get(11..13)?.parse().ok()?;
+        let m: i64 = s.get(14..16)?.parse().ok()?;
+        let sc: i64 = s.get(17..19).and_then(|v| v.parse().ok()).unwrap_or(0);
+        (h, m, sc)
+    } else {
+        (23, 59, 0)
+    };
+    // Howard Hinnant's days_from_civil algorithm.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Deadline {
+    pub fn urgency(&self, now_secs: i64) -> DeadlineUrgency {
+        let Some(iso) = self.due_date.as_deref() else {
+            return DeadlineUrgency::NoDueDate;
+        };
+        let Some(due) = parse_iso_unix(iso) else {
+            return DeadlineUrgency::Later;
+        };
+        let diff = due - now_secs;
+        if diff < 0 {
+            DeadlineUrgency::Overdue
+        } else if diff <= 48 * 3600 {
+            DeadlineUrgency::DueSoon
+        } else if diff <= 7 * 86_400 {
+            DeadlineUrgency::ThisWeek
+        } else {
+            DeadlineUrgency::Later
+        }
+    }
+}
+
+fn ics_escape(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\r', "")
+        .replace('\n', "\\n")
+}
+
+fn iso_to_ics_utc(iso: &str) -> Option<String> {
+    let s = iso.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let y = s.get(0..4)?;
+    let mo = s.get(5..7)?;
+    let d = s.get(8..10)?;
+    if s.len() >= 16 && s.as_bytes().get(10) == Some(&b'T') {
+        let h = s.get(11..13)?;
+        let mi = s.get(14..16)?;
+        let sc = s.get(17..19).unwrap_or("00");
+        Some(format!("{y}{mo}{d}T{h}{mi}{sc}Z"))
+    } else {
+        Some(format!("{y}{mo}{d}T235900Z"))
+    }
+}
+
+/// Generates an RFC 5545 `.ics` calendar containing all deadlines with due dates.
+pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> String {
+    let mut out = String::from(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//RustZone//DMU LearningZone//EN\r\nCALSCALE:GREGORIAN\r\nX-WR-CALNAME:LearningZone Deadlines\r\n",
+    );
+    for d in deadlines {
+        let Some(due) = d.due_date.as_deref().and_then(iso_to_ics_utc) else {
+            continue;
+        };
+        let course_name = courses
+            .iter()
+            .find(|c| c.id == d.course_id)
+            .map(|c| c.title())
+            .unwrap_or("LearningZone");
+        let summary = format!("[{}] {} — {}", d.kind.label(), d.title, course_name);
+        out.push_str("BEGIN:VEVENT\r\n");
+        out.push_str(&format!(
+            "UID:rustzone-{}-{}-{}@learningzone.dmu.ac.uk\r\n",
+            d.course_id,
+            d.kind.label().to_lowercase(),
+            d.id
+        ));
+        out.push_str(&format!("DTSTART:{due}\r\n"));
+        out.push_str(&format!("DTEND:{due}\r\n"));
+        out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&summary)));
+        out.push_str(&format!("URL:{}\r\n", ics_escape(&d.url)));
+        out.push_str("BEGIN:VALARM\r\nTRIGGER:-PT24H\r\nACTION:DISPLAY\r\nDESCRIPTION:Deadline due in 24 hours\r\nEND:VALARM\r\n");
+        out.push_str("END:VEVENT\r\n");
+    }
+    out.push_str("END:VCALENDAR\r\n");
+    out
+}
+
 /// Formats an ISO-8601 timestamp (e.g. `2026-11-30T23:59:00.000Z`) as `2026-11-30 23:59`.
 pub fn format_iso_short(iso: &str) -> String {
     let trimmed = iso.trim();
@@ -273,6 +498,45 @@ pub fn format_iso_short(iso: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+pub fn strip_html_plain(html: &str) -> String {
+    // Preserve paragraph and line breaks so Activity Feed posts read naturally.
+    let normalized = html
+        .replace("</p>", "\n\n")
+        .replace("</P>", "\n\n")
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<BR>", "\n")
+        .replace("</div>", "\n")
+        .replace("</li>", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace('\u{00a0}', " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let mut paragraphs = Vec::new();
+    for para in decoded.split("\n\n") {
+        let cleaned = para.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
+    }
+    paragraphs.join("\n\n")
 }
 
 #[derive(Clone)]
@@ -356,18 +620,44 @@ impl Client {
                     && url.port_or_known_default() == Some(443),
                 "Refusing to send session cookies outside LearningZone."
             );
-            let response = self
-                .agent
-                .get(url.as_str())
-                .header("Cookie", &self.cookie)
-                .header("User-Agent", "RustZone/0.2 (student desktop client)")
-                .header("Referer", &format!("{BASE}/d2l/home"))
-                .call()
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Could not connect to LearningZone. Check your connection and try Refresh."
-                    )
-                })?;
+            let mut last_err = None;
+            let mut response = None;
+            for attempt in 0..3u32 {
+                match self
+                    .agent
+                    .get(url.as_str())
+                    .header("Cookie", &self.cookie)
+                    .header("User-Agent", "RustZone/0.2 (student desktop client)")
+                    .header("Referer", &format!("{BASE}/d2l/home"))
+                    .call()
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+                            continue;
+                        }
+                        response = Some(resp);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+                            continue;
+                        }
+                    }
+                }
+            }
+            let response = match response {
+                Some(r) => r,
+                None => {
+                    let detail = last_err.unwrap_or_else(|| "network error".into());
+                    bail!(
+                        "Could not connect to LearningZone ({detail}). Check your connection and try Refresh."
+                    );
+                }
+            };
             match response.status().as_u16() {
                 200..=299 => return Ok(response),
                 301..=399 => {
@@ -451,11 +741,422 @@ impl Client {
         Ok(items)
     }
 
+    fn oauth_token(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct XsrfTokens {
+            #[serde(rename = "referrerToken")]
+            referrer_token: String,
+        }
+        #[derive(Deserialize)]
+        struct OAuthToken {
+            access_token: String,
+        }
+        let xsrf: XsrfTokens = self.json("/d2l/lp/auth/xsrf-tokens")?;
+        let mut resp = self
+            .agent
+            .post(&format!("{BASE}/d2l/lp/auth/oauth2/token"))
+            .header("Cookie", &self.cookie)
+            .header("User-Agent", "RustZone/0.2 (student desktop client)")
+            .header("Referer", &format!("{BASE}/d2l/home"))
+            .header("Origin", BASE)
+            .header("X-Csrf-Token", &xsrf.referrer_token)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send("scope=*:*:*")
+            .context("Failed to request Brightspace OAuth token")?;
+        ensure!(
+            resp.status().as_u16() == 200,
+            "Brightspace OAuth token request returned HTTP {}",
+            resp.status().as_u16()
+        );
+        let token: OAuthToken = resp.body_mut().read_json()?;
+        Ok(token.access_token)
+    }
+
+    /// Fetches Brightspace's Course Activity Feed (`prd.activityfeed.eu-west-1.brightspace.com`),
+    /// resolving author display names and extracting downloadable attachments.
+    pub fn activity_feed(&self, course_id: u64) -> Result<Vec<ActivityPost>> {
+        let token = self.oauth_token()?;
+        let auth = format!("Bearer {token}");
+        let url = format!(
+            "https://prd.activityfeed.eu-west-1.brightspace.com/api/v1/d2l:orgUnit:{course_id}/article"
+        );
+        let mut resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/activity+json, application/json")
+            .header("User-Agent", "RustZone/0.2 (student desktop client)")
+            .call()
+            .context("Failed to fetch Brightspace Activity Feed")?;
+        if resp.status().as_u16() != 200 {
+            return Ok(Vec::new());
+        }
+        let val: serde_json::Value = resp.body_mut().read_json()?;
+        let Some(items) = val.get("orderedItems").and_then(|v| v.as_array()) else {
+            return Ok(Vec::new());
+        };
+
+        let mut actor_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut posts = Vec::new();
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let published = item
+                .get("published")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let actor_url = item.get("actor").and_then(|v| v.as_str()).unwrap_or("");
+            let author = if !actor_url.is_empty() {
+                if let Some(cached) = actor_names.get(actor_url) {
+                    cached.clone()
+                } else {
+                    let resolved = self
+                        .resolve_actor_name(actor_url, &auth)
+                        .unwrap_or_else(|| "Course Update".into());
+                    actor_names.insert(actor_url.to_owned(), resolved.clone());
+                    resolved
+                }
+            } else {
+                "Course Update".into()
+            };
+
+            let obj = item.get("object");
+            let html = obj
+                .and_then(|o| o.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let text = strip_html_plain(&html);
+
+            let mut attachments = Vec::new();
+            if let Some(atts) = obj.and_then(|o| o.get("attachment")).and_then(|v| v.as_array()) {
+                for att in atts {
+                    let name = att
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Attachment")
+                        .to_owned();
+                    let links = att.get("url").and_then(|v| v.as_array());
+                    let chosen_url = links
+                        .and_then(|arr| {
+                            arr.iter()
+                                .filter_map(|l| l.get("href").and_then(|h| h.as_str()))
+                                .find(|h| h.starts_with("https://learningzone.dmu.ac.uk/content/"))
+                                .or_else(|| {
+                                    arr.iter()
+                                        .filter_map(|l| l.get("href").and_then(|h| h.as_str()))
+                                        .find(|h| h.starts_with("https://"))
+                                })
+                        })
+                        .map(ToOwned::to_owned);
+                    if let Some(att_url) = chosen_url {
+                        let kind = name
+                            .rsplit('.')
+                            .next()
+                            .filter(|s| s.len() <= 6 && *s != name)
+                            .unwrap_or("LINK")
+                            .to_uppercase();
+                        attachments.push(ActivityAttachment {
+                            name,
+                            url: att_url,
+                            kind,
+                        });
+                    }
+                }
+            }
+
+            if !text.is_empty() || !attachments.is_empty() {
+                posts.push(ActivityPost {
+                    id,
+                    author,
+                    published,
+                    html,
+                    text,
+                    attachments,
+                });
+            }
+        }
+        posts.sort_by(|a, b| b.published.cmp(&a.published));
+        Ok(posts)
+    }
+
+    fn resolve_actor_name(&self, actor_url: &str, auth: &str) -> Option<String> {
+        let parsed = Url::parse(actor_url).ok()?;
+        let host = parsed.host_str()?;
+        if parsed.scheme() != "https" || !host.ends_with(".brightspace.com") {
+            return None;
+        }
+        let mut resp = self
+            .agent
+            .get(actor_url)
+            .header("Authorization", auth)
+            .header("Accept", "application/vnd.siren+json, application/json")
+            .header("User-Agent", "RustZone/0.2 (student desktop client)")
+            .call()
+            .ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
+        }
+        let val: serde_json::Value = resp.body_mut().read_json().ok()?;
+        let entities = val.get("entities")?.as_array()?;
+        for ent in entities {
+            let is_display = ent
+                .get("rel")
+                .and_then(|r| r.as_array())
+                .is_some_and(|rels| {
+                    rels.iter()
+                        .any(|r| r.as_str() == Some("https://api.brightspace.com/rels/display-name"))
+                });
+            if is_display
+                && let Some(name) = ent
+                    .get("properties")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|n| n.as_str())
+                && !name.trim().is_empty()
+            {
+                return Some(name.trim().to_owned());
+            }
+        }
+        None
+    }
+
     pub fn grades(&self, course_id: u64) -> Result<Vec<GradeValue>> {
         self.json(&format!(
             "/d2l/api/le/{}/{course_id}/grades/values/myGradeValues/",
             self.le
         ))
+    }
+
+    /// Fetches full Brightspace Dropbox/Assignment details + the student's own submission history.
+    pub fn assignment_detail(&self, course_id: u64, folder_id: u64) -> Result<AssignmentDetail> {
+        let folder: serde_json::Value = self.json(&format!(
+            "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}",
+            self.le
+        ))?;
+        let name = folder
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Assignment")
+            .to_owned();
+        let due_date = folder
+            .get("DueDate")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let instructions_html = folder
+            .get("CustomInstructions")
+            .and_then(|c| c.get("Html"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let instructions_text = folder
+            .get("CustomInstructions")
+            .and_then(|c| c.get("Text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let submission_type = match folder.get("SubmissionType").and_then(|v| v.as_u64()) {
+            Some(0) => "File submission".into(),
+            Some(1) => "Text submission".into(),
+            Some(2) => "On paper".into(),
+            Some(3) => "Observed in person".into(),
+            _ => "File submission".into(),
+        };
+        let allowed_files = match folder.get("AllowableFileType").and_then(|v| v.as_u64()) {
+            Some(0) => "No restrictions".into(),
+            Some(1) => "PDF only".into(),
+            Some(2) => "Annotatable files".into(),
+            Some(3) => "Files that can be previewed".into(),
+            Some(4) => "Images and videos".into(),
+            Some(5) => folder
+                .get("CustomAllowableFileTypes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Custom file types".into()),
+            _ => "No restrictions".into(),
+        };
+        let submissions_rule = match folder.get("SubmissionsRule").and_then(|v| v.as_str()) {
+            Some("keepall") => "All submissions are kept".into(),
+            Some("overwrite") => "Only the most recent submission is kept".into(),
+            Some("onlyone") => "Only one submission allowed".into(),
+            Some(other) => other.to_owned(),
+            None => "All submissions are kept".into(),
+        };
+
+        let mut submitted = false;
+        let mut score = None;
+        let mut feedback_text = None;
+        let mut submissions = Vec::new();
+        if let Ok(subs_json) = self.json::<Vec<serde_json::Value>>(&format!(
+            "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
+            self.le
+        )) && let Some(entry) = subs_json.first()
+        {
+            if let Some(fb) = entry.get("Feedback").filter(|v| !v.is_null()) {
+                if let Some(s) = fb.get("Score").and_then(|v| v.as_f64()) {
+                    score = Some(format!("{s:.1}"));
+                }
+                let fb_txt = fb
+                    .get("Feedback")
+                    .and_then(|f| f.get("Text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if !fb_txt.is_empty() {
+                    feedback_text = Some(fb_txt);
+                }
+            }
+            if let Some(arr) = entry.get("Submissions").and_then(|v| v.as_array()) {
+                for s in arr {
+                    let id = s.get("Id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let submission_date = s
+                        .get("SubmissionDate")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let comment_text = s
+                        .get("Comment")
+                        .and_then(|c| c.get("Text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let mut files = Vec::new();
+                    if let Some(farr) = s.get("Files").and_then(|v| v.as_array()) {
+                        for f in farr {
+                            if f.get("IsDeleted").and_then(|v| v.as_bool()) == Some(true) {
+                                continue;
+                            }
+                            files.push(SubmissionFile {
+                                file_id: f.get("FileId").and_then(|v| v.as_u64()).unwrap_or(0),
+                                file_name: f
+                                    .get("FileName")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("file")
+                                    .to_owned(),
+                                size: f.get("Size").and_then(|v| v.as_u64()).unwrap_or(0),
+                            });
+                        }
+                    }
+                    submissions.push(SubmissionRecord {
+                        id,
+                        submission_date,
+                        comment_text,
+                        files,
+                    });
+                }
+            }
+            submitted = !submissions.is_empty()
+                || entry.get("Status").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+        }
+
+        Ok(AssignmentDetail {
+            id: folder_id,
+            course_id,
+            name,
+            due_date,
+            instructions_html,
+            instructions_text,
+            submission_type,
+            allowed_files,
+            submissions_rule,
+            submitted,
+            score,
+            feedback_text,
+            submissions,
+        })
+    }
+
+    /// Submits one or more files (plus an optional comment) to a Brightspace Dropbox folder
+    /// using the official `multipart/mixed` LE endpoint.
+    pub fn submit_assignment(
+        &self,
+        course_id: u64,
+        folder_id: u64,
+        comment: &str,
+        files: &[PathBuf],
+    ) -> Result<()> {
+        ensure!(!files.is_empty(), "Select at least one file to submit.");
+        #[derive(Deserialize)]
+        struct XsrfTokens {
+            #[serde(rename = "referrerToken")]
+            referrer_token: String,
+        }
+        let xsrf: XsrfTokens = self.json("/d2l/lp/auth/xsrf-tokens")?;
+        let boundary = format!(
+            "RustZoneSubmitBoundary{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        );
+        let mut body: Vec<u8> = Vec::new();
+        // Part 1: RichTextInput JSON comment
+        let comment_json = serde_json::json!({
+            "Text": comment,
+            "Html": serde_json::Value::Null
+        })
+        .to_string();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
+        body.extend_from_slice(comment_json.as_bytes());
+        body.extend_from_slice(b"\r\n");
+
+        // Parts 2..N: attached files
+        for path in files {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("submission.bin")
+                .replace(['"', '\r', '\n'], "_");
+            let data = fs::read(path)
+                .with_context(|| format!("Could not read file {}", path.display()))?;
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"\"; filename=\"{file_name}\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let url = format!(
+            "{BASE}/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
+            self.le
+        );
+        let resp = self
+            .agent
+            .post(&url)
+            .header("Cookie", &self.cookie)
+            .header("User-Agent", "RustZone/0.2 (student desktop client)")
+            .header("Referer", &format!("{BASE}/d2l/home/{course_id}"))
+            .header("Origin", BASE)
+            .header("X-Csrf-Token", &xsrf.referrer_token)
+            .header(
+                "Content-Type",
+                &format!("multipart/mixed; boundary={boundary}"),
+            )
+            .send(&body[..])
+            .context("Failed to upload assignment submission")?;
+        let status = resp.status().as_u16();
+        ensure!(
+            (200..=299).contains(&status),
+            "LearningZone rejected the submission (HTTP {status})."
+        );
+        Ok(())
     }
 
     pub fn deadlines(&self, course_id: u64) -> Vec<Deadline> {
@@ -682,5 +1383,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quizzes.objects[0].quiz_id, 88);
+    }
+
+    #[test]
+    fn parses_iso_unix_classifies_urgency_and_exports_ics() {
+        let now = parse_iso_unix("2026-11-30T12:00:00Z").unwrap();
+        let make = |id: u64, title: &str, due: Option<&str>| Deadline {
+            id,
+            course_id: 1,
+            kind: DeadlineKind::Assignment,
+            title: title.into(),
+            due_date: due.map(str::to_owned),
+            url: "https://learningzone.dmu.ac.uk/d2l/lms/dropbox/1".into(),
+        };
+        let overdue = make(1, "Past Lab", Some("2026-11-29T23:59:00Z"));
+        let soon = make(2, "Essay, Part 1", Some("2026-12-01T18:00:00Z"));
+        let week = make(3, "Weekly Quiz", Some("2026-12-05T12:00:00Z"));
+        let later = make(4, "Final Project", Some("2027-01-15T23:59:00Z"));
+        let undated = make(5, "Open Exercise", None);
+
+        assert_eq!(overdue.urgency(now), DeadlineUrgency::Overdue);
+        assert_eq!(soon.urgency(now), DeadlineUrgency::DueSoon);
+        assert_eq!(week.urgency(now), DeadlineUrgency::ThisWeek);
+        assert_eq!(later.urgency(now), DeadlineUrgency::Later);
+        assert_eq!(undated.urgency(now), DeadlineUrgency::NoDueDate);
+
+        let courses = vec![Course {
+            id: 1,
+            name: "Algorithms - CTEC2711".into(),
+            code: "CTEC2711".into(),
+            image_url: String::new(),
+        }];
+        let ics = export_deadlines_ics(&[soon, undated], &courses);
+        assert!(ics.contains("BEGIN:VCALENDAR"));
+        assert!(ics.contains("DTSTART:20261201T180000Z"));
+        assert!(ics.contains("SUMMARY:[ASSIGNMENT] Essay\\, Part 1 — Algorithms"));
+        assert!(ics.contains("TRIGGER:-PT24H"));
+        assert!(!ics.contains("Open Exercise"));
     }
 }

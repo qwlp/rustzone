@@ -1,12 +1,14 @@
-use crate::api::{Course, Deadline, GradeValue, NewsItem, Toc, Topic, private_dir};
+use crate::api::{ActivityPost, Course, Deadline, GradeValue, NewsItem, Toc, Topic, private_dir};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::SystemTime,
 };
 
 pub fn cache_dir() -> PathBuf {
@@ -133,6 +135,23 @@ pub fn save_news(course_id: u64, news: &[NewsItem]) {
             .join("meta")
             .join(format!("news-{course_id}.json")),
         &news,
+    );
+}
+
+pub fn load_activity_feed(course_id: u64) -> Option<Vec<ActivityPost>> {
+    read_json(
+        &cache_dir()
+            .join("meta")
+            .join(format!("activity-{course_id}.json")),
+    )
+}
+
+pub fn save_activity_feed(course_id: u64, items: &[ActivityPost]) {
+    let _ = write_json_atomic(
+        &cache_dir()
+            .join("meta")
+            .join(format!("activity-{course_id}.json")),
+        &items,
     );
 }
 
@@ -372,14 +391,189 @@ pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf>
     )
 }
 
-pub fn cached_resource_path(topic: &Topic) -> Option<PathBuf> {
-    let manifest = DownloadManifest::load();
+pub fn cached_resource_path_with_manifest(
+    topic: &Topic,
+    manifest: &DownloadManifest,
+) -> Option<PathBuf> {
     let rev = topic_revision(topic);
     if let Some(path) = manifest.get_existing(topic.topic_id, &rev) {
         return Some(path);
     }
     let path = resource_target_path(&cache_dir(), topic)?;
     path.is_file().then_some(path)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CacheStats {
+    pub previews_bytes: u64,
+    pub previews_count: usize,
+    pub resources_bytes: u64,
+    pub downloads_bytes: u64,
+    pub downloads_count: usize,
+}
+
+fn dir_size(path: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let Ok(entries) = fs::read_dir(path) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                let (b, f) = dir_size(&p);
+                bytes += b;
+                files += f;
+            } else {
+                bytes += meta.len();
+                files += 1;
+            }
+        }
+    }
+    (bytes, files)
+}
+
+pub fn cache_stats() -> CacheStats {
+    let previews_dir = cache_dir().join("previews");
+    let (previews_bytes, _) = dir_size(&previews_dir);
+    let previews_count = fs::read_dir(&previews_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.metadata().is_ok_and(|m| m.is_dir()))
+        .count();
+    let (resources_bytes, _) = dir_size(&cache_dir().join("resources"));
+    let (downloads_bytes, downloads_count) = dir_size(&downloads_dir());
+    CacheStats {
+        previews_bytes,
+        previews_count,
+        resources_bytes,
+        downloads_bytes,
+        downloads_count,
+    }
+}
+
+pub fn clear_preview_cache() -> Result<u64> {
+    let previews_dir = cache_dir().join("previews");
+    let (bytes, _) = dir_size(&previews_dir);
+    if previews_dir.is_dir() {
+        fs::remove_dir_all(&previews_dir)?;
+    }
+    Ok(bytes)
+}
+
+/// Enforces an LRU byte limit on `$XDG_CACHE_HOME/rustzone/previews/` by evicting oldest directories first.
+pub fn enforce_preview_cache_limit(limit_bytes: u64) -> u64 {
+    if limit_bytes == 0 {
+        return 0;
+    }
+    let previews_dir = cache_dir().join("previews");
+    let Ok(entries) = fs::read_dir(&previews_dir) else {
+        return 0;
+    };
+    let mut dirs: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata()
+            && meta.is_dir()
+        {
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let (sz, _) = dir_size(&path);
+            total += sz;
+            dirs.push((mtime, sz, path));
+        }
+    }
+    if total <= limit_bytes {
+        return 0;
+    }
+    dirs.sort_by_key(|(t, _, _)| *t);
+    let mut freed = 0u64;
+    for (_, sz, path) in dirs {
+        if total.saturating_sub(freed) <= limit_bytes {
+            break;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            freed += sz;
+        }
+    }
+    freed
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn notes_dir() -> PathBuf {
+    state_dir().join("notes")
+}
+
+fn note_path(course_id: u64, topic_id: u64) -> PathBuf {
+    notes_dir().join(format!("{course_id}-{topic_id}.md"))
+}
+
+pub fn load_topic_note(course_id: u64, topic_id: u64) -> String {
+    fs::read_to_string(note_path(course_id, topic_id)).unwrap_or_default()
+}
+
+pub fn save_topic_note(course_id: u64, topic_id: u64, content: &str) -> Result<()> {
+    let path = note_path(course_id, topic_id);
+    if content.trim().is_empty() {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    private_dir(&notes_dir())?;
+    fs::write(path, content)?;
+    Ok(())
+}
+
+pub fn list_notes() -> Vec<(u64, u64, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(notes_dir()) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((c, t)) = stem.split_once('-') else {
+            continue;
+        };
+        if let (Ok(cid), Ok(tid)) = (c.parse::<u64>(), t.parse::<u64>())
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push((cid, tid, trimmed.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+pub fn send_desktop_notification(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-a", "RustZone", "-i", "rustzone", title, body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -472,6 +666,16 @@ pub struct AppState {
     pub course_sort: CourseSort,
     pub resource_view_mode: ResourceViewMode,
     pub resource_sort: ResourceSort,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub theme_override: Option<String>,
+    pub ui_font_size: Option<f32>,
+    pub completed_topics: HashSet<u64>,
+    pub seen_announcements: HashSet<u64>,
+    pub seen_topics: HashMap<u64, HashSet<u64>>,
+    pub seen_grades: HashMap<u64, HashSet<String>>,
+    pub notifications_enabled: bool,
+    pub preview_cache_limit_mb: u64,
 }
 
 impl Default for AppState {
@@ -480,13 +684,23 @@ impl Default for AppState {
             pinned_courses: Vec::new(),
             pinned_topics: Vec::new(),
             recent_topics: Vec::new(),
-            reader_font_size: 15.0,
+            reader_font_size: 16.0,
             reader_prose_font: true,
             page_scroll: HashMap::new(),
             course_view_mode: CourseViewMode::Grid,
             course_sort: CourseSort::Year,
             resource_view_mode: ResourceViewMode::List,
             resource_sort: ResourceSort::CourseOrder,
+            sidebar_open: true,
+            sidebar_width: 272.0,
+            theme_override: None,
+            ui_font_size: None,
+            completed_topics: HashSet::new(),
+            seen_announcements: HashSet::new(),
+            seen_topics: HashMap::new(),
+            seen_grades: HashMap::new(),
+            notifications_enabled: true,
+            preview_cache_limit_mb: 500,
         }
     }
 }
@@ -525,6 +739,28 @@ impl AppState {
 
     pub fn is_topic_pinned(&self, course_id: u64, topic_id: u64) -> bool {
         self.pinned_topics.contains(&(course_id, topic_id))
+    }
+
+    pub fn is_topic_completed(&self, topic_id: u64) -> bool {
+        self.completed_topics.contains(&topic_id)
+    }
+
+    pub fn mark_topic_completed(&mut self, topic_id: u64) {
+        if self.completed_topics.insert(topic_id) {
+            self.save();
+        }
+    }
+
+    pub fn toggle_topic_completed(&mut self, topic_id: u64) -> bool {
+        let now_done = if self.completed_topics.contains(&topic_id) {
+            self.completed_topics.remove(&topic_id);
+            false
+        } else {
+            self.completed_topics.insert(topic_id);
+            true
+        };
+        self.save();
+        now_done
     }
 
     pub fn record_recent(&mut self, item: RecentTopic) {
@@ -576,7 +812,7 @@ mod tests {
         assert_eq!(restored.pinned_courses, vec![42]);
         assert_eq!(restored.recent_topics.len(), 1);
         assert!(restored.reader_prose_font);
-        assert_eq!(restored.reader_font_size, 15.0);
+        assert_eq!(restored.reader_font_size, 16.0);
     }
 
     #[test]
@@ -592,6 +828,9 @@ mod tests {
             type_identifier: "File".into(),
             is_locked: false,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
         };
         let mut manifest = DownloadManifest::default();
         let path = library_target_path(
@@ -641,11 +880,26 @@ mod tests {
             type_identifier: "File".into(),
             is_locked: false,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
         };
         let path = resource_target_path(Path::new("/tmp/test-cache"), &topic).unwrap();
         assert_eq!(
             path,
             PathBuf::from("/tmp/test-cache/resources/99-20261001T120000Z-slides.pdf")
         );
+    }
+
+    #[test]
+    fn formats_bytes_and_tracks_completed_topics() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+
+        let mut state = AppState::default();
+        assert!(!state.is_topic_completed(101));
+        state.completed_topics.insert(101);
+        assert!(state.is_topic_completed(101));
     }
 }

@@ -29,6 +29,8 @@ Usage: rustzone [--cookie PATH] [--course ID] [--page ID]
 --cookie PATH       Session header file (default: ~/.local/state/rustzone/cookie
                     or /tmp/learningzone-cookie.txt)
 --login             Sign in via DMU SSO browser popup and save the session cookie
+--save-login        Save DMU username & password to the system keyring for auto sign-in
+--clear-login       Remove saved DMU credentials from the system keyring
 --course ID         Open an enrolled course
 --page ID           Open an HTML topic within that course
 --check             Verify live enrollments and current resources
@@ -55,10 +57,48 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
         .map(PathBuf::from)
         .unwrap_or_else(cache::default_cookie_path);
 
+    if args.iter().any(|a| a == "--clear-login") {
+        crate::auth::clear_credentials()?;
+        println!("Cleared saved DMU login from system keyring.");
+        return Ok(CliAction::Exit);
+    }
+
+    if args.iter().any(|a| a == "--save-login") {
+        use std::io::{self, Write};
+        print!("DMU username (e.g. p1234567): ");
+        io::stdout().flush()?;
+        let mut username = String::new();
+        io::stdin().read_line(&mut username)?;
+        let username = username.trim().to_owned();
+
+        print!("DMU password: ");
+        io::stdout().flush()?;
+        let _ = std::process::Command::new("stty").arg("-echo").status();
+        let mut password = String::new();
+        let read_res = io::stdin().read_line(&mut password);
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        println!();
+        read_res?;
+        let password = password.trim_end_matches(['\r', '\n']).to_owned();
+
+        crate::auth::save_credentials(&username, &password)?;
+        println!("Saved DMU credentials to system keyring.");
+        return Ok(CliAction::Exit);
+    }
+
     if args.iter().any(|a| a == "--login") {
-        eprintln!("Opening DMU LearningZone sign-in window…");
-        crate::auth::browser_login(&cookie, false)?;
-        println!("Signed in and saved session cookie to {}", cookie.display());
+        eprintln!("Signing in to DMU LearningZone…");
+        match crate::auth::browser_login(&cookie, false)? {
+            crate::auth::LoginOutcome::SignedIn => {
+                println!("Signed in and saved session cookie to {}", cookie.display());
+            }
+            crate::auth::LoginOutcome::InvalidCredentials => {
+                anyhow::bail!("Saved DMU credentials were rejected. Run --save-login to update them.");
+            }
+            crate::auth::LoginOutcome::NeedsInteractive => {
+                anyhow::bail!("Sign-in did not complete.");
+            }
+        }
         return Ok(CliAction::Exit);
     }
 

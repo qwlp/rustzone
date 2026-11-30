@@ -1,6 +1,6 @@
 [package]
 name = "rustzone"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A native GPUI student client for DMU LearningZone"
 license = "MIT"
@@ -9,9 +9,12 @@ repository = "https://github.com/qwlp/rustzone"
 [dependencies]
 anyhow = "1"
 async-channel = "2"
+calamine = "0.39"
 gpui = "0.2.2"
 html5ever = "0.27"
+image = { version = "0.25", default-features = false }
 markup5ever_rcdom = "0.3"
+mupdf = { version = "0.8", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
