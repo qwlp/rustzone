@@ -410,7 +410,7 @@ impl RustZone {
                                 .gap_2()
                                 .text_size(fs(12.))
                                 .child(
-                                    icon("folder")
+                                    icon("paperclip")
                                         .size(px(14.))
                                         .text_color(rgb(palette().accent)),
                                 )
@@ -570,8 +570,8 @@ impl RustZone {
                         .items_center()
                         .gap_3()
                         .child(
-                            button(
-                                "assign-submit-btn",
+                            crate::ui::button_icon(
+                                "assign-submit-btn", "upload",
                                 if a.submitting {
                                     "Submitting…"
                                 } else {

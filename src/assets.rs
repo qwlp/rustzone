@@ -43,6 +43,14 @@ impl AssetSource for Assets {
             "icons/sort.svg" => include_bytes!("../assets/icons/sort.svg"),
             "icons/sidebar.svg" => include_bytes!("../assets/icons/sidebar.svg"),
             "icons/settings.svg" => include_bytes!("../assets/icons/settings.svg"),
+            "icons/plus.svg" => include_bytes!("../assets/icons/plus.svg"),
+            "icons/minus.svg" => include_bytes!("../assets/icons/minus.svg"),
+            "icons/clipboard.svg" => include_bytes!("../assets/icons/clipboard.svg"),
+            "icons/save.svg" => include_bytes!("../assets/icons/save.svg"),
+            "icons/upload.svg" => include_bytes!("../assets/icons/upload.svg"),
+            "icons/paperclip.svg" => include_bytes!("../assets/icons/paperclip.svg"),
+            "icons/trash.svg" => include_bytes!("../assets/icons/trash.svg"),
+            "icons/type.svg" => include_bytes!("../assets/icons/type.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))

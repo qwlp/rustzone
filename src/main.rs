@@ -3,11 +3,13 @@ mod assets;
 mod auth;
 mod cache;
 mod cli;
+mod motion;
 mod office;
 mod preview;
 mod reader;
 mod reader_ui;
 mod scroll;
+mod startup;
 mod theme;
 mod ui;
 mod views;
@@ -24,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use theme::palette;
-use ui::{button, fs, icon, icon_control, r_lg, r_md, r_pill, r_sm, tint};
+use ui::{fs, icon, icon_control, r_lg, r_md, r_pill, r_sm, tint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -232,6 +234,8 @@ pub struct RustZone {
     pub new_grades: HashSet<(u64, String)>,
     pub available_themes: Vec<theme::ThemeEntry>,
     pub has_saved_credentials: bool,
+    credentials_ready: bool,
+    auth_error_pending: bool,
     pub cred_username: String,
     pub cred_password: String,
     pub cred_field: Option<CredField>,
@@ -249,6 +253,7 @@ pub struct RustZone {
 
 impl RustZone {
     fn new(options: cli::CliOptions, cx: &mut Context<Self>) -> Self {
+        startup::record("window initialization started");
         let state = cache::AppState::load();
         // Load theme synchronously once (respecting any Settings override), then watch Omarchy's theme file.
         theme::apply(theme::Theme::load_with_overrides(
@@ -293,29 +298,9 @@ impl RustZone {
         let cached_courses = cache::load_courses().unwrap_or_default();
         let cached_year = cached_courses.iter().filter_map(Course::year).max();
         let mut images = HashMap::new();
-        let mut content_cache = HashMap::new();
-        let mut news_cache = HashMap::new();
-        let mut activity_cache = HashMap::new();
-        let mut grades_cache = HashMap::new();
-        let mut deadlines_cache = HashMap::new();
         for c in &cached_courses {
             if let Some(img_path) = cache::cached_course_image(c.id) {
                 images.insert(c.id, img_path);
-            }
-            if let Some(toc) = cache::load_toc(c.id) {
-                content_cache.insert(c.id, Arc::new(toc));
-            }
-            if let Some(news) = cache::load_news(c.id) {
-                news_cache.insert(c.id, news);
-            }
-            if let Some(posts) = cache::load_activity_feed(c.id) {
-                activity_cache.insert(c.id, posts);
-            }
-            if let Some(grades) = cache::load_grades(c.id) {
-                grades_cache.insert(c.id, grades);
-            }
-            if let Some(deadlines) = cache::load_deadlines(c.id) {
-                deadlines_cache.insert(c.id, deadlines);
             }
         }
         let has_cache = !cached_courses.is_empty();
@@ -343,11 +328,11 @@ impl RustZone {
             course: None,
             course_tab: CourseTab::Content,
             toc: None,
-            content_cache,
-            news_cache,
-            activity_cache,
-            grades_cache,
-            deadlines_cache,
+            content_cache: HashMap::new(),
+            news_cache: HashMap::new(),
+            activity_cache: HashMap::new(),
+            grades_cache: HashMap::new(),
+            deadlines_cache: HashMap::new(),
             module_desc_cache: HashMap::new(),
             rows: vec![],
             resource_scroll: UniformListScrollHandle::new(),
@@ -388,7 +373,9 @@ impl RustZone {
             new_announcements: HashSet::new(),
             new_grades: HashSet::new(),
             available_themes: Vec::new(),
-            has_saved_credentials: auth::has_saved_credentials(),
+            has_saved_credentials: false,
+            credentials_ready: false,
+            auth_error_pending: false,
             cred_username: String::new(),
             cred_password: String::new(),
             cred_field: None,
@@ -408,8 +395,110 @@ impl RustZone {
             focus: cx.focus_handle(),
         };
         app.rebuild_visible_courses();
+        app.load_startup_data(cx);
         app.refresh(cx);
+        startup::record("window initialization finished");
         app
+    }
+
+    fn load_startup_data(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self.courses.iter().map(|course| course.id).collect();
+        let (tx, rx) = async_channel::bounded(1);
+        let credentials_tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = credentials_tx
+                .send_blocking(startup::Loaded::Credentials(auth::has_saved_credentials()));
+        });
+        std::thread::spawn(move || {
+            for id in ids {
+                if tx.is_closed()
+                    || tx
+                        .send_blocking(startup::Loaded::Course(startup::CachedCourse::load(id)))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(loaded) = rx.recv().await {
+                if this
+                    .update(cx, |this, cx| {
+                        match loaded {
+                            startup::Loaded::Credentials(saved) => {
+                                // A user may have saved or cleared credentials while the lookup ran.
+                                if !this.credentials_ready {
+                                    this.has_saved_credentials = saved;
+                                    this.credentials_ready = true;
+                                    this.retry_startup_auth(cx);
+                                }
+                            }
+                            startup::Loaded::Course(cached) => {
+                                let id = cached.id;
+                                // Live requests may finish before disk hydration; keep their newer data.
+                                if let Some(toc) = cached.toc {
+                                    this.content_cache
+                                        .entry(id)
+                                        .or_insert_with(|| Arc::new(toc));
+                                    if this.course.as_ref().map(|course| course.id) == Some(id)
+                                        && this.toc.is_none()
+                                    {
+                                        this.toc = this.content_cache.get(&id).cloned();
+                                        this.module = this
+                                            .toc
+                                            .as_ref()
+                                            .and_then(|toc| toc.modules.first())
+                                            .map(|m| m.module_id);
+                                        if let Some(mid) = this.module {
+                                            this.expanded.insert(mid);
+                                            this.warm_module_description(mid, cx);
+                                        }
+                                        this.rebuild_rows();
+                                        this.loading = false;
+                                        this.open_initial_page(cx);
+                                    }
+                                }
+                                if let Some(news) = cached.news {
+                                    this.news_cache.entry(id).or_insert(news);
+                                }
+                                if let Some(activity) = cached.activity {
+                                    this.activity_cache.entry(id).or_insert(activity);
+                                }
+                                if let Some(grades) = cached.grades {
+                                    this.grades_cache.entry(id).or_insert(grades);
+                                }
+                                if let Some(deadlines) = cached.deadlines {
+                                    this.deadlines_cache.entry(id).or_insert(deadlines);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            startup::record("background cache and credential loading finished");
+        })
+        .detach();
+    }
+
+    fn retry_startup_auth(&mut self, cx: &mut Context<Self>) {
+        if !self.auth_error_pending || !self.credentials_ready {
+            return;
+        }
+        self.auth_error_pending = false;
+        if !self.silent_reauth_tried
+            && !self.auth_in_progress
+            && (auth::has_saved_profile() || self.has_saved_credentials)
+        {
+            self.silent_reauth_tried = true;
+            self.error = None;
+            self.start_browser_login(true, cx);
+        } else {
+            self.error = Some("Sign in to DMU LearningZone to sync your courses.".into());
+        }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -423,6 +512,7 @@ impl RustZone {
         let generation = self.generation;
         self.loading = true;
         self.error = None;
+        self.auth_error_pending = false;
         self.status = "Connecting…".into();
         let cookie = self.cookie_file.clone();
         let (tx, rx) = async_channel::unbounded();
@@ -490,6 +580,7 @@ impl RustZone {
                         }
                         match message {
                             Load::Courses(client, courses) => {
+                                this.auth_error_pending = false;
                                 this.client = Some(client);
                                 this.silent_reauth_tried = false;
                                 if this.year.is_none() {
@@ -596,19 +687,9 @@ impl RustZone {
                                 } else {
                                     "Offline mode (showing cached courses)".into()
                                 };
-                                if looks_like_auth
-                                    && !this.silent_reauth_tried
-                                    && !this.auth_in_progress
-                                    && (auth::has_saved_profile() || this.has_saved_credentials)
-                                {
-                                    this.silent_reauth_tried = true;
-                                    this.error = None;
-                                    this.start_browser_login(true, cx);
-                                } else if looks_like_auth {
-                                    this.error = Some(
-                                        "Sign in to DMU LearningZone to sync your courses."
-                                            .into(),
-                                    );
+                                if looks_like_auth {
+                                    this.auth_error_pending = true;
+                                    this.retry_startup_auth(cx);
                                 }
                             }
                         }
@@ -734,6 +815,7 @@ impl RustZone {
                 self.cred_password.clear();
                 self.cred_field = None;
                 self.has_saved_credentials = true;
+                self.credentials_ready = true;
                 self.cookie_modal_error = None;
                 self.silent_reauth_tried = false;
                 self.status = "DMU login saved to keyring · Signing in…".into();
@@ -753,6 +835,7 @@ impl RustZone {
                 self.cred_password.clear();
                 self.cred_field = None;
                 self.has_saved_credentials = false;
+                self.credentials_ready = true;
                 self.cookie_modal_error = None;
                 self.status = "Removed saved DMU login from system keyring".into();
             }
@@ -816,6 +899,9 @@ impl RustZone {
     }
 
     pub fn set_course_tab(&mut self, tab: CourseTab, cx: &mut Context<Self>) {
+        if self.course_tab != tab {
+            self.navigation += 1;
+        }
         self.course_tab = tab;
         if tab != CourseTab::Content {
             self.save_reader_scroll();
@@ -1403,6 +1489,9 @@ impl RustZone {
     }
 
     fn open_initial_page(&mut self, cx: &mut Context<Self>) {
+        if self.toc.is_none() {
+            return;
+        }
         if let Some(id) = self.initial_page.take()
             && let Some(topic) = self
                 .rows
@@ -3314,7 +3403,7 @@ impl Render for RustZone {
                 .into_any_element()
         };
         let nav_link = |id: &'static str, ico: &'static str, label: &'static str, active: bool| {
-            div()
+            motion::control(div()
                 .id(id)
                 .px_3()
                 .py(px(6.))
@@ -3352,7 +3441,7 @@ impl Render for RustZone {
                 } else {
                     palette().muted
                 })))
-                .child(label)
+                .child(label))
         };
         let course_title = self
             .course
@@ -3639,6 +3728,7 @@ impl Render for RustZone {
                                 .tooltip(|_, cx| {
                                     cx.new(|_| ui::Hint("Quick Jump · Ctrl+K".into())).into()
                                 })
+                                .gap_2().child(icon("search").size(px(13.)))
                                 .child("Ctrl+K")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.palette_open = true;
@@ -3758,8 +3848,8 @@ impl Render for RustZone {
                             .items_center()
                             .gap_2()
                             .child(
-                                button(
-                                    "banner-sso",
+                                ui::button_icon(
+                                    "banner-sso", "key",
                                     if self.auth_in_progress {
                                         "Signing in…"
                                     } else {
@@ -3778,7 +3868,7 @@ impl Render for RustZone {
                                 })),
                             )
                             .child(
-                                button("banner-cookie", "Sign-in Settings")
+                                ui::button_icon("banner-cookie", "settings", "Sign-in Settings")
                                     .py(px(6.))
                                     .px_3()
                                     .rounded(r_pill())
@@ -3821,7 +3911,11 @@ impl Render for RustZone {
             View::Course if self.course.is_some() => self.course_view(cx),
             View::Course => self.dashboard(cx),
         };
-        main = main.child(content);
+        main = main.child(
+            div().flex().flex_col().flex_1().min_h_0().min_w_0()
+                .child(content)
+                .with_animation(("view-enter", self.navigation), motion::entrance(), motion::slide),
+        );
         root = root.child(main);
 
         if self.palette_open {
@@ -3932,6 +4026,7 @@ impl Render for RustZone {
                 cx.quit();
             }
         }
+        startup::first_render();
         image_cache(retain_all("rustzone-images"))
             .size_full()
             .child(root)
@@ -3939,6 +4034,7 @@ impl Render for RustZone {
 }
 
 fn main() -> anyhow::Result<()> {
+    startup::init();
     let options = match cli::parse_and_maybe_run()? {
         cli::CliAction::Exit => return Ok(()),
         cli::CliAction::RunGui(options) => options,

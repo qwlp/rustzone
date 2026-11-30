@@ -21,6 +21,17 @@ bin/run
 The scripts build and run the optimized **release** profile. For development,
 `cargo run` uses Rust's debug profile.
 
+Cached course cards appear without waiting for course metadata or the credential
+keyring; those load in the background alongside the live sync. To print startup
+timings (milliseconds since process entry) to stderr, run:
+
+```sh
+RUSTZONE_STARTUP_TIMING=1 bin/run
+```
+
+The first UI timing measures construction of the interface, before compositor
+presentation. Background loading is reported separately.
+
 - `bin/install` builds and installs the binary, icon and **LearningZone**
   launcher entry under `~/.local`.
 - On Arch Linux / Omarchy, you can also install via the included
@@ -90,6 +101,12 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
     eviction and one-click preview cache clearing.
 - **Global Quick Jump (`Ctrl+K`)**:
   - Search across all courses, cached resources, saved study notes, and actions.
+- **Motion & action icons**:
+  - Smooth hover and press feedback, course card entrances, view and modal
+    transitions, animated progress, and loading feedback. Animations stop when
+    they settle; loading indicators run only while work is in progress.
+  - Icons accompany sign-in, clipboard, font sizing, note saving, storage,
+    assignment uploads, and other common actions.
 
 ## Keyboard Shortcuts
 

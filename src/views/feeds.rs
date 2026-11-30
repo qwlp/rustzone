@@ -361,7 +361,7 @@ impl RustZone {
                                 .cursor_pointer()
                                 .text_size(fs(12.))
                                 .text_color(rgb(palette().accent))
-                                .child(format!("Mark {unread_count} new as read"))
+                                .child(crate::ui::label_icon("check", format!("Mark {unread_count} new as read")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     for id in this.new_announcements.drain() {
                                         this.state.seen_announcements.insert(id);

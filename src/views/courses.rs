@@ -95,7 +95,7 @@ impl RustZone {
                     })),
             );
 
-        div()
+        crate::motion::control(div()
             .id(("course", course.id))
             .flex_1()
             .min_w_0()
@@ -178,6 +178,13 @@ impl RustZone {
                             ),
                     ),
             )
+            )
+            .with_animation(
+                ("card-enter", course.id),
+                Animation::new(Duration::from_millis(220 + ix.min(6) as u64 * 20))
+                    .with_easing(ease_out_quint()),
+                |card, t| card.opacity(0.65 + 0.35 * t),
+            )
             .into_any_element()
     }
 
@@ -192,7 +199,7 @@ impl RustZone {
             .get(&course.id)
             .map(|toc| toc.modules.iter().map(Module::count).sum::<usize>());
 
-        div()
+        crate::motion::control(div()
             .id(("course-row", course.id))
             .w_full()
             .h(px(72.))
@@ -298,6 +305,13 @@ impl RustZone {
                 icon("arrow")
                     .size(px(15.))
                     .text_color(rgb(palette().muted)),
+            )
+            )
+            .with_animation(
+                ("card-enter", course.id),
+                Animation::new(Duration::from_millis(220 + ix.min(6) as u64 * 20))
+                    .with_easing(ease_out_quint()),
+                |card, t| card.opacity(0.65 + 0.35 * t),
             )
             .into_any_element()
     }
@@ -663,6 +677,19 @@ impl RustZone {
                             .child(view_switcher),
                     ),
             )
+            .when(total == 0 && self.loading, |s| {
+                s.child(
+                    div().flex_1().flex().flex_col().items_center().justify_center().gap_3()
+                        .child(icon("cap").size(px(40.)).text_color(rgb(palette().accent)))
+                        .child(caption("Loading your courses…"))
+                        .with_animation(
+                            "courses-loading",
+                            Animation::new(Duration::from_millis(1200)).repeat()
+                                .with_easing(bounce(ease_in_out)),
+                            |panel, t| panel.opacity(0.45 + 0.55 * t),
+                        ),
+                )
+            })
             .when(total == 0 && !self.loading, |s| {
                 s.child(
                     div()

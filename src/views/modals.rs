@@ -179,7 +179,7 @@ impl RustZone {
                                         div()
                                             .text_size(fs(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("UI Font Size"),
+                                            .child(crate::ui::label_icon("type", "UI Font Size")),
                                     )
                                     .child(caption(if is_auto_size {
                                         format!("{current_size:.0} px · Following Omarchy")
@@ -193,9 +193,9 @@ impl RustZone {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        button("ui-font-dec", "−")
-                                            .px_3()
-                                            .py(px(5.))
+                                        crate::ui::icon_button("ui-font-dec", "minus", "Decrease UI font size")
+                                            .size(px(32.))
+                                            .bg(rgb(palette().raised))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.adjust_ui_font_size(-1.0, cx);
                                             })),
@@ -210,16 +210,16 @@ impl RustZone {
                                             .child(format!("{current_size:.0}px")),
                                     )
                                     .child(
-                                        button("ui-font-inc", "+")
-                                            .px_3()
-                                            .py(px(5.))
+                                        crate::ui::icon_button("ui-font-inc", "plus", "Increase UI font size")
+                                            .size(px(32.))
+                                            .bg(rgb(palette().raised))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.adjust_ui_font_size(1.0, cx);
                                             })),
                                     )
                                     .when(!is_auto_size, |s| {
                                         s.child(
-                                            button("ui-font-reset", "Auto")
+                                            crate::ui::button_icon("ui-font-reset", "refresh", "Auto")
                                                 .px_3()
                                                 .py(px(5.))
                                                 .text_color(rgb(palette().accent))
@@ -270,17 +270,17 @@ impl RustZone {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        button("reader-sz-dec", "−")
-                                            .px_3()
-                                            .py(px(5.))
+                                        crate::ui::icon_button("reader-sz-dec", "minus", "Decrease reader font size")
+                                            .size(px(32.))
+                                            .bg(rgb(palette().raised))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.adjust_reader_zoom(-1.0, cx);
                                             })),
                                     )
                                     .child(
-                                        button("reader-sz-inc", "+")
-                                            .px_3()
-                                            .py(px(5.))
+                                        crate::ui::icon_button("reader-sz-inc", "plus", "Increase reader font size")
+                                            .size(px(32.))
+                                            .bg(rgb(palette().raised))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.adjust_reader_zoom(1.0, cx);
                                             })),
@@ -392,7 +392,7 @@ impl RustZone {
                                                 div()
                                                     .text_size(fs(13.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Desktop Notifications"),
+                                                    .child(crate::ui::label_icon("bell", "Desktop Notifications")),
                                             )
                                             .child(caption(
                                                 "Notify via notify-send on new grades, slides, or posts",
@@ -451,7 +451,7 @@ impl RustZone {
                                                 div()
                                                     .text_size(fs(13.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Storage & Cache"),
+                                                    .child(crate::ui::label_icon("archive", "Storage & Cache")),
                                             )
                                             .child(caption(format!(
                                                 "Previews {} ({}) · Cache {} · Downloads {} ({})",
@@ -481,13 +481,18 @@ impl RustZone {
                                             .text_size(fs(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(palette().red))
-                                            .child("Clear previews")
+                                            .child(crate::ui::label_icon("trash", "Clear previews"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.clear_preview_cache(cx);
                                             })),
                                     ),
                             ),
                     ),
+            )
+            .with_animation(
+                "settings_modal-enter",
+                crate::motion::entrance(),
+                |backdrop, t| backdrop.opacity(t),
             )
             .into_any_element()
     }
@@ -686,7 +691,7 @@ impl RustZone {
                                             .justify_between()
                                             .gap_2()
                                             .child(
-                                                button("save-creds-btn", "Save & Auto Sign In")
+                                                crate::ui::button_icon("save-creds-btn", "key", "Save & Auto Sign In")
                                                     .bg(rgb(palette().accent))
                                                     .text_color(rgb(palette().background))
                                                     .border_color(rgb(palette().accent))
@@ -705,8 +710,8 @@ impl RustZone {
                                             .items_center()
                                             .gap_3()
                                             .child(
-                                                button(
-                                                    "auto-signin-now-btn",
+                                                crate::ui::button_icon(
+                                                    "auto-signin-now-btn", "key",
                                                     if self.auth_in_progress {
                                                         "Signing in…"
                                                     } else {
@@ -722,7 +727,7 @@ impl RustZone {
                                                 })),
                                             )
                                             .child(
-                                                button("clear-creds-btn", "Forget Saved Login")
+                                                crate::ui::button_icon("clear-creds-btn", "trash", "Forget Saved Login")
                                                     .text_color(rgb(palette().muted))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.clear_dmu_credentials(cx);
@@ -739,8 +744,8 @@ impl RustZone {
                             .flex_wrap()
                             .gap_3()
                             .child(
-                                button(
-                                    "browser-sso-btn",
+                                crate::ui::button_icon(
+                                    "browser-sso-btn", "external",
                                     if self.auth_in_progress {
                                         "Waiting for DMU sign-in…"
                                     } else {
@@ -758,7 +763,7 @@ impl RustZone {
                                 })),
                             )
                             .child(
-                                button("paste-cookie-btn", "Paste Cookie").on_click(
+                                crate::ui::button_icon("paste-cookie-btn", "clipboard", "Paste Cookie").on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.paste_cookie_from_clipboard(cx);
                                     }),
@@ -766,7 +771,7 @@ impl RustZone {
                             )
                             .when(has_profile && !self.auth_in_progress, |s| {
                                 s.child(
-                                    button("clear-auth-profile", "Clear Browser Profile")
+                                    crate::ui::button_icon("clear-auth-profile", "trash", "Clear Browser Profile")
                                         .text_color(rgb(palette().muted))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             match crate::auth::clear_saved_profile() {
@@ -799,6 +804,11 @@ impl RustZone {
                                 .child(err),
                         )
                     }),
+            )
+            .with_animation(
+                "cookie_modal-enter",
+                crate::motion::entrance(),
+                |backdrop, t| backdrop.opacity(t),
             )
             .into_any_element()
     }
@@ -1110,6 +1120,11 @@ impl RustZone {
                     )
                     .child(list_el),
             )
+            .with_animation(
+                "palette_modal-enter",
+                crate::motion::entrance(),
+                |backdrop, t| backdrop.opacity(t),
+            )
             .into_any_element()
     }
 
@@ -1255,13 +1270,18 @@ impl RustZone {
                                             .text_size(fs(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette().accent))
-                                            .child("Save · Ctrl+S")
+                                            .child(crate::ui::label_icon("save", "Save · Ctrl+S"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.save_and_close_note_editor(cx);
                                             })),
                                     ),
                             ),
                     ),
+            )
+            .with_animation(
+                "note_modal-enter",
+                crate::motion::entrance(),
+                |backdrop, t| backdrop.opacity(t),
             )
             .into_any_element()
     }

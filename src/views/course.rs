@@ -207,7 +207,7 @@ impl RustZone {
             .map(format_iso_short)
             .filter(|s| !s.is_empty());
 
-        div()
+        crate::motion::control(div()
             .id(("resource", id))
             .w_full()
             .h(px(62.))
@@ -343,6 +343,7 @@ impl RustZone {
                         ),
                 )
             })
+            )
             .into_any_element()
     }
 
@@ -364,7 +365,7 @@ impl RustZone {
         let selected = self.keyboard_nav && index == self.selected_index && !self.searching;
         let (icon_name, icon_color) = topic_icon_and_color(topic, &row.kind);
 
-        div()
+        crate::motion::control(div()
             .id(("resource-compact", id))
             .w_full()
             .h(px(44.))
@@ -470,6 +471,7 @@ impl RustZone {
                         ),
                 )
             })
+            )
             .into_any_element()
     }
 
@@ -491,7 +493,7 @@ impl RustZone {
         let selected = self.keyboard_nav && index == self.selected_index && !self.searching;
         let (icon_name, icon_color) = topic_icon_and_color(topic, &row.kind);
 
-        div()
+        crate::motion::control(div()
             .id(("resource-card", id))
             .flex_1()
             .min_w_0()
@@ -621,6 +623,7 @@ impl RustZone {
                             .child(row.folder.clone()),
                     ),
             )
+            )
             .into_any_element()
     }
 
@@ -717,7 +720,12 @@ impl RustZone {
                                             div()
                                                 .h_full()
                                                 .w(px(bar_w * progress_pct))
-                                                .bg(rgb(palette().green)),
+                                                .bg(rgb(palette().green))
+                                                .with_animation(
+                                                    ("progress-enter", done_topics),
+                                                    crate::motion::entrance(),
+                                                    move |bar, t| bar.w(px(bar_w * progress_pct * t)),
+                                                ),
                                         ),
                                 ),
                         )

@@ -62,7 +62,7 @@ pub fn icon_button(
     id: impl Into<ElementId>,
     name: &'static str,
     hint: &'static str,
-) -> Stateful<Div> {
+) -> crate::motion::Control {
     icon_control(id, hint, icon(name))
 }
 
@@ -70,19 +70,22 @@ pub fn icon_control(
     id: impl Into<ElementId>,
     hint: &'static str,
     child: impl IntoElement,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(36.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .rounded(r_md())
-        .cursor_pointer()
-        .hover(|s| s.bg(tint(palette().foreground, 0x12)))
-        .tooltip(move |_, cx| cx.new(|_| Hint(hint.into())).into())
-        .child(child)
+) -> crate::motion::Control {
+    crate::motion::control(
+        div()
+            .id(id)
+            .size(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .rounded(r_md())
+            .cursor_pointer()
+            .hover(|s| s.bg(tint(palette().foreground, 0x12)))
+            .active(|s| s.opacity(0.7))
+            .tooltip(move |_, cx| cx.new(|_| Hint(hint.into())).into())
+            .child(child),
+    )
 }
 
 pub fn caption(text: impl Into<SharedString>) -> Div {
@@ -92,20 +95,64 @@ pub fn caption(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> crate::motion::Control {
+    let label = text.into();
+    crate::motion::control(
+        div()
+            .id(id)
+            .px_4()
+            .py(px(8.))
+            .rounded(r_md())
+            .border_1()
+            .border_color(tint(palette().foreground, 0x16))
+            .bg(rgb(palette().raised))
+            .text_size(fs(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .hover(|s| s.bg(tint(palette().foreground, 0x18)))
+            .active(|s| s.opacity(0.75))
+            .when(!label.is_empty(), |button| button.child(label)),
+    )
+}
+
+pub fn button_icon(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    text: impl Into<SharedString>,
+) -> crate::motion::Control {
+    let label = text.into();
+    button(id, "")
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(TextIcon { name, size: 14. })
+        .child(label)
+}
+
+pub fn label_icon(name: &'static str, text: impl Into<SharedString>) -> Div {
     div()
-        .id(id)
-        .px_4()
-        .py(px(8.))
-        .rounded(r_md())
-        .border_1()
-        .border_color(tint(palette().foreground, 0x16))
-        .bg(rgb(palette().raised))
-        .text_size(fs(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .hover(|s| s.bg(tint(palette().foreground, 0x18)))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(TextIcon { name, size: 15. })
         .child(text.into())
+}
+
+// GPUI SVGs require an explicit paint color. Resolve it inside the parent's
+// text-style scope so icons also remain legible on accent-colored buttons.
+#[derive(IntoElement)]
+struct TextIcon {
+    name: &'static str,
+    size: f32,
+}
+
+impl RenderOnce for TextIcon {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        icon(self.name)
+            .size(px(self.size))
+            .text_color(window.text_style().color)
+    }
 }
 
 pub fn pill(text: impl Into<SharedString>, color: u32) -> Div {
