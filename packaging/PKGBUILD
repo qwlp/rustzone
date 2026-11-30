@@ -6,6 +6,8 @@ pkgdesc='Native GPUI student client for DMU LearningZone'
 arch=('x86_64')
 url='https://github.com/qwlp/rustzone'
 license=('MIT')
+# Native TLS objects do not link reliably with makepkg's C/C++ LTO flags.
+options=('!lto')
 depends=(
     'fontconfig'
     'gcc-libs'
@@ -35,7 +37,7 @@ build() {
 
 check() {
     cd "$startdir/.."
-    cargo test --locked
+    cargo test --locked --release
 }
 
 package() {
