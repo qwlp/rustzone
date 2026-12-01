@@ -4,6 +4,7 @@ mod auth;
 mod cache;
 mod cli;
 mod motion;
+mod note_editor;
 mod office;
 mod platform;
 mod preview;
@@ -47,13 +48,7 @@ pub enum DeadlineFilter {
     Quizzes,
 }
 
-#[derive(Clone, Debug)]
-pub struct NoteEditor {
-    pub course_id: u64,
-    pub topic_id: u64,
-    pub title: String,
-    pub content: String,
-}
+pub use note_editor::NoteEditor;
 
 #[derive(Clone, Debug)]
 pub struct CourseSyncState {
@@ -1265,12 +1260,7 @@ impl RustZone {
         cx: &mut Context<Self>,
     ) {
         let content = cache::load_topic_note(course_id, topic_id);
-        self.note_editor = Some(NoteEditor {
-            course_id,
-            topic_id,
-            title,
-            content,
-        });
+        self.note_editor = Some(NoteEditor::new(course_id, topic_id, title, content));
         cx.notify();
     }
 
@@ -2965,6 +2955,13 @@ impl RustZone {
             }
             return;
         }
+        if self.help {
+            if key == "escape" || key == "?" {
+                self.help = false;
+                cx.notify();
+            }
+            return;
+        }
         if ctrl && key == "," {
             self.open_settings(cx);
             return;
@@ -3127,6 +3124,7 @@ impl RustZone {
         }
 
         if self.note_editor.is_some() {
+            let word_mod = ctrl || alt;
             match key.as_str() {
                 "escape" => {
                     self.save_and_close_note_editor(cx);
@@ -3136,38 +3134,143 @@ impl RustZone {
                     self.save_and_close_note_editor(cx);
                     return;
                 }
-                "backspace" => {
+                "enter" if ctrl => {
+                    self.save_and_close_note_editor(cx);
+                    return;
+                }
+                "z" if ctrl && shift => {
                     if let Some(ed) = &mut self.note_editor {
-                        ed.content.pop();
+                        ed.redo();
                     }
                 }
-                "enter" => {
+                "z" if ctrl => {
                     if let Some(ed) = &mut self.note_editor {
-                        ed.content.push('\n');
+                        ed.undo();
                     }
                 }
-                "w" if ctrl => {
+                "y" if ctrl => {
                     if let Some(ed) = &mut self.note_editor {
-                        pop_word(&mut ed.content);
+                        ed.redo();
                     }
                 }
-                "u" if ctrl => {
+                "a" if ctrl => {
                     if let Some(ed) = &mut self.note_editor {
-                        ed.content.clear();
+                        ed.select_all();
+                    }
+                }
+                "c" if ctrl => {
+                    if let Some(text) = self
+                        .note_editor
+                        .as_ref()
+                        .and_then(|ed| ed.selected_text().map(str::to_string))
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                "x" if ctrl => {
+                    if let Some(text) = self
+                        .note_editor
+                        .as_mut()
+                        .and_then(|ed| ed.cut_selection())
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }
                 "v" if ctrl => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
                         && let Some(ed) = &mut self.note_editor
                     {
-                        ed.content.push_str(&text);
+                        ed.insert_str(&text);
+                    }
+                }
+                "left" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if word_mod {
+                            ed.move_word_left(shift);
+                        } else {
+                            ed.move_left(shift);
+                        }
+                    }
+                }
+                "right" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if word_mod {
+                            ed.move_word_right(shift);
+                        } else {
+                            ed.move_right(shift);
+                        }
+                    }
+                }
+                "up" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.move_up(shift);
+                    }
+                }
+                "down" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.move_down(shift);
+                    }
+                }
+                "home" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if ctrl {
+                            ed.move_doc_start(shift);
+                        } else {
+                            ed.move_line_start(shift);
+                        }
+                    }
+                }
+                "end" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if ctrl {
+                            ed.move_doc_end(shift);
+                        } else {
+                            ed.move_line_end(shift);
+                        }
+                    }
+                }
+                "backspace" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if word_mod {
+                            ed.delete_word_backward();
+                        } else {
+                            ed.backspace();
+                        }
+                    }
+                }
+                "delete" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if word_mod {
+                            ed.delete_word_forward();
+                        } else {
+                            ed.delete();
+                        }
+                    }
+                }
+                "w" if ctrl => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.delete_word_backward();
+                    }
+                }
+                "tab" if !ctrl && !alt => {
+                    if let Some(ed) = &mut self.note_editor {
+                        if shift {
+                            ed.unindent_line();
+                        } else {
+                            ed.indent_or_insert_tab();
+                        }
+                    }
+                }
+                "enter" => {
+                    if let Some(ed) = &mut self.note_editor {
+                        ed.insert_str("\n");
                     }
                 }
                 _ if !ctrl && !alt => {
                     if let Some(text) = &event.keystroke.key_char
                         && let Some(ed) = &mut self.note_editor
                     {
-                        ed.content.push_str(text);
+                        ed.insert_str(text);
                     }
                 }
                 _ => {}
@@ -3408,7 +3511,6 @@ impl RustZone {
         } else {
             match key.as_str() {
                 "/" => self.searching = true,
-                "escape" if self.help => self.help = false,
                 "escape" if self.assignment.is_some() => {
                     self.close_assignment(cx);
                     return;
@@ -4125,28 +4227,6 @@ impl Render for RustZone {
                     ),
             );
         }
-        if self.help {
-            main = main.child(
-                div()
-                    .mx_6()
-                    .mt_4()
-                    .px_4()
-                    .py_3()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().raised))
-                    .border_1()
-                    .border_color(tint(palette().foreground, 0x14))
-                    .font_family(palette().font.clone())
-                    .text_size(fs(11.))
-                    .line_height(fs(20.))
-                    .text_color(rgb(palette().muted))
-                    .child(format!(
-                        "{m}K  Quick Jump     / or {m}F  Filter/Find     j/k or ↑/↓  Navigate     Enter  Open     d  Download     p  Pin     {m}N  Study Note\n\
-                         H  Courses     D  Deadlines     A  Announcements     G  Grades     1-4  Course tabs     [/]  Prev/Next item     {m}±/0  Zoom     {m}R  Refresh     Q  Quit",
-                        m = platform::MOD_PREFIX,
-                    )),
-            );
-        }
         let content: AnyElement = match self.view {
             View::Courses => self.dashboard(cx),
             View::Deadlines => self.deadlines_view(cx),
@@ -4170,6 +4250,9 @@ impl Render for RustZone {
         }
         if self.settings_modal {
             root = root.child(deferred(self.settings_modal(cx)).with_priority(10));
+        }
+        if self.help {
+            root = root.child(deferred(self.help_modal(cx)).with_priority(10));
         }
         if self.cookie_modal {
             root = root.child(deferred(self.cookie_modal(cx)).with_priority(10));

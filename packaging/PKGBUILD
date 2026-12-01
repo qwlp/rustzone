@@ -1,6 +1,6 @@
 # Maintainer: Sokpiseth Thin <sokpiseth.thin@gmail.com>
 pkgname=rustzone
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='Native GPUI student client for DMU LearningZone'
 arch=('x86_64')
@@ -18,7 +18,7 @@ depends=(
     'vulkan-icd-loader'
     'xdg-utils'
 )
-makedepends=('cargo' 'clang' 'pkgconf')
+makedepends=('cargo' 'clang' 'git' 'pkgconf')
 optdepends=(
     'chromium: 1-click DMU SSO sign-in popup'
     'libsecret: store DMU credentials in the system keyring'

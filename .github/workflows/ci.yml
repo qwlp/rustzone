@@ -45,7 +45,14 @@ jobs:
         run: |
           cargo build --release --locked
           VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          tar -C target/release -czf "target/release/rustzone-${VERSION}-x86_64.tar.gz" rustzone
+          STAGE="target/release/rustzone-${VERSION}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          install -m755 target/release/rustzone "$STAGE/rustzone"
+          install -m644 packaging/rustzone.desktop "$STAGE/rustzone.desktop"
+          install -m644 packaging/rustzone.svg "$STAGE/rustzone.svg"
+          install -m644 LICENSE "$STAGE/LICENSE"
+          tar -C target/release -czf "target/release/rustzone-${VERSION}-x86_64.tar.gz" "rustzone-${VERSION}"
           ls -lh target/release/rustzone "target/release/rustzone-${VERSION}-x86_64.tar.gz"
 
       - name: Upload Linux release tarball
