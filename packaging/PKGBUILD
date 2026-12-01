@@ -21,7 +21,6 @@ depends=(
 makedepends=('cargo' 'clang' 'pkgconf')
 optdepends=(
     'chromium: 1-click DMU SSO sign-in popup'
-    'libreoffice-fresh: inline Word & PowerPoint previews'
     'libsecret: store DMU credentials in the system keyring'
     'libnotify: desktop notifications for new grades, slides, and announcements'
 )

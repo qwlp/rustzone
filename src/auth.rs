@@ -46,6 +46,7 @@ pub fn clear_saved_profile() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn find_secret_tool() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -59,64 +60,171 @@ pub fn find_secret_tool() -> Option<PathBuf> {
     fixed.is_file().then_some(fixed)
 }
 
-pub fn keyring_available() -> bool {
-    find_secret_tool().is_some()
+#[cfg(target_os = "macos")]
+fn find_security_tool() -> Option<PathBuf> {
+    let fixed = PathBuf::from("/usr/bin/security");
+    fixed.is_file().then_some(fixed)
 }
 
-/// Stores DMU credentials in the system Secret Service keyring (e.g. gnome-keyring-daemon)
-/// via `secret-tool`. The secret is passed on stdin and never appears on the command line.
+pub fn keyring_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        find_security_tool().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        find_secret_tool().is_some()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    let hex = hex.trim();
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Stores DMU credentials in the system keyring (`secret-tool` on Linux, Keychain `security` on macOS).
+/// The secret is passed on stdin and never appears on the command line.
 pub fn save_credentials(username: &str, password: &str) -> Result<()> {
     let username = username.trim();
     ensure!(!username.is_empty(), "DMU username cannot be empty.");
     ensure!(!password.is_empty(), "DMU password cannot be empty.");
-    let tool = find_secret_tool()
-        .context("`secret-tool` is not installed; cannot access the system keyring.")?;
     let payload = serde_json::to_string(&SavedCredentials {
         username: username.to_owned(),
         password: password.to_owned(),
     })?;
-    let mut child = Command::new(tool)
-        .args([
-            "store",
-            "--label=RustZone DMU LearningZone",
-            "app",
-            KEYRING_APP,
-            "kind",
-            KEYRING_KIND,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Failed to run secret-tool")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let tool = find_security_tool()
+            .context("`/usr/bin/security` is not available; cannot access macOS Keychain.")?;
+        let hex_payload = hex_encode(payload.as_bytes());
+        let mut child = Command::new(tool)
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to run macOS security tool")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            writeln!(
+                stdin,
+                "add-generic-password -U -a {KEYRING_KIND} -s {KEYRING_APP} -l \"RustZone DMU LearningZone\" -X {hex_payload}"
+            )?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "Failed to save credentials to macOS Keychain: {}",
+                stderr.trim()
+            );
+        }
+        Ok(())
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "Failed to save credentials to system keyring: {}",
-            stderr.trim()
-        );
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let tool = find_secret_tool()
+            .context("`secret-tool` is not installed; cannot access the system keyring.")?;
+        let mut child = Command::new(tool)
+            .args([
+                "store",
+                "--label=RustZone DMU LearningZone",
+                "app",
+                KEYRING_APP,
+                "kind",
+                KEYRING_KIND,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Failed to run secret-tool")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "Failed to save credentials to system keyring: {}",
+                stderr.trim()
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn load_credentials() -> Option<SavedCredentials> {
-    let tool = find_secret_tool()?;
-    let output = Command::new(tool)
-        .args(["lookup", "app", KEYRING_APP, "kind", KEYRING_KIND])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(target_os = "macos")]
+    {
+        let tool = find_security_tool()?;
+        let output = Command::new(tool)
+            .args([
+                "find-generic-password",
+                "-a",
+                KEYRING_KIND,
+                "-s",
+                KEYRING_APP,
+                "-w",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let trimmed = raw.trim();
+        let creds: SavedCredentials = serde_json::from_str(trimmed)
+            .ok()
+            .or_else(|| {
+                let decoded = hex_decode(trimmed)?;
+                serde_json::from_slice(&decoded).ok()
+            })?;
+        (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
     }
-    let creds: SavedCredentials = serde_json::from_slice(&output.stdout).ok()?;
-    (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let tool = find_secret_tool()?;
+        let output = Command::new(tool)
+            .args(["lookup", "app", KEYRING_APP, "kind", KEYRING_KIND])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let creds: SavedCredentials = serde_json::from_slice(&output.stdout).ok()?;
+        (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
+    }
 }
 
 pub fn has_saved_credentials() -> bool {
@@ -124,19 +232,66 @@ pub fn has_saved_credentials() -> bool {
 }
 
 pub fn clear_credentials() -> Result<()> {
-    let Some(tool) = find_secret_tool() else {
-        return Ok(());
-    };
-    let _ = Command::new(tool)
-        .args(["clear", "app", KEYRING_APP, "kind", KEYRING_KIND])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let Some(tool) = find_security_tool() else {
+            return Ok(());
+        };
+        let _ = Command::new(tool)
+            .args([
+                "delete-generic-password",
+                "-a",
+                KEYRING_KIND,
+                "-s",
+                KEYRING_APP,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(tool) = find_secret_tool() else {
+            return Ok(());
+        };
+        let _ = Command::new(tool)
+            .args(["clear", "app", KEYRING_APP, "kind", KEYRING_KIND])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(())
+    }
 }
 
 pub fn find_chromium() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundles = [
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Brave Browser.app/Contents/MacOS/Brave Browser",
+            "Chromium.app/Contents/MacOS/Chromium",
+            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "Vivaldi.app/Contents/MacOS/Vivaldi",
+            "Arc.app/Contents/MacOS/Arc",
+        ];
+        let mut bases = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            bases.push(PathBuf::from(home).join("Applications"));
+        }
+        for base in &bases {
+            for rel in bundles {
+                let candidate = base.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
     let candidates = [
         "chromium",
         "chromium-browser",
@@ -155,6 +310,7 @@ pub fn find_chromium() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(not(target_os = "macos"))]
     for fixed in [
         "/usr/bin/chromium",
         "/usr/bin/google-chrome",
@@ -168,36 +324,84 @@ pub fn find_chromium() -> Option<PathBuf> {
     None
 }
 
+fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut pids = Vec::new();
+        if let Ok(output) = Command::new("pgrep")
+            .args(["-f", "--", needle])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            && output.status.success()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<u32>()
+                    && pid != my_pid
+                {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut pids = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid_str) = name.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == my_pid {
+                    continue;
+                }
+                let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                let matches = cmdline
+                    .split(|&b| b == 0)
+                    .any(|arg| arg == needle.as_bytes());
+                if matches {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
 /// Terminates any orphaned Chromium processes still holding `auth-profile` (which otherwise
 /// keep `SingletonLock` locked and break all subsequent silent or interactive logins), and
 /// clears dangling Singleton lock files.
 pub fn cleanup_stale_auth_browsers(profile: &Path) {
     let needle = format!("--user-data-dir={}", profile.display());
     let my_pid = std::process::id();
-    let mut pids = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(pid_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
-            if pid == my_pid {
-                continue;
-            }
-            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
-                continue;
-            };
-            let matches = cmdline
-                .split(|&b| b == 0)
-                .any(|arg| arg == needle.as_bytes());
-            if matches {
-                pids.push(pid);
-            }
-        }
-    }
+    let pids = find_matching_browser_pids(&needle, my_pid);
 
     if !pids.is_empty() {
         for &pid in &pids {
@@ -210,16 +414,13 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
-            if pids
-                .iter()
-                .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
-            {
+            if pids.iter().all(|&pid| !pid_is_alive(pid)) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         for &pid in &pids {
-            if Path::new(&format!("/proc/{pid}")).exists() {
+            if pid_is_alive(pid) {
                 let _ = Command::new("kill")
                     .args(["-KILL", &pid.to_string()])
                     .stdin(Stdio::null())
@@ -291,13 +492,16 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
         .stderr(Stdio::null());
 
     if silent {
-        cmd.arg("--headless=new")
-            .arg("--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")
-            .arg(&login_url);
+        #[cfg(target_os = "macos")]
+        let ua = "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+        #[cfg(not(target_os = "macos"))]
+        let ua = "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+        cmd.arg("--headless=new").arg(ua).arg(&login_url);
     } else {
         cmd.arg(format!("--app={login_url}"))
-            .arg("--window-size=540,760")
-            .arg("--class=rustzone-auth");
+            .arg("--window-size=540,760");
+        #[cfg(target_os = "linux")]
+        cmd.arg("--class=rustzone-auth");
     }
 
     let child = cmd
@@ -949,5 +1153,14 @@ mod tests {
         let parsed: SavedCredentials = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.username, "p1234567");
         assert_eq!(parsed.password, "s\"ecret\\pass");
+    }
+
+    #[test]
+    fn hex_round_trip_credentials() {
+        let raw = r#"{"username":"p1234567","password":"s\"ecret\\p@ss 🔑"}"#;
+        let encoded = hex_encode(raw.as_bytes());
+        assert!(encoded.bytes().all(|b| b.is_ascii_hexdigit()));
+        let decoded = hex_decode(&encoded).unwrap();
+        assert_eq!(decoded, raw.as_bytes());
     }
 }

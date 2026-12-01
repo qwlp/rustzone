@@ -7,7 +7,7 @@ no sample data.
 
 The interface follows the active Omarchy palette, system monospace and prose
 fonts, and Hyprland corner radius, with a built-in Settings modal for theme
-overrides, UI font scaling, notification toggles, and storage management. It
+overrides, UI font scaling (20 px by default), notification toggles, and storage management. It
 watches Omarchy's theme file for live updates without spawning idle background
 processes or modifying desktop configuration.
 
@@ -74,14 +74,25 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
     **Copy** on code blocks, **Copy page as Markdown**, parallel image fetching,
     Back/Forward history (`Alt+←`/`Alt+→`), per-page scroll memory, and a
     collapsible contents outline.
+- **Course Content Views**:
+  - **Tree** is the default: a Yazi-style parent/current/preview browser instead of
+    the expanded sidebar. Switch to **Overview**, **List**, or **Cards** at any
+    time; the choice is saved.
+  - Tree provides folder navigation and a preview pane. Select with `j`/`k` or
+    arrows, go to the parent with `h`/Left, enter with `l`/Right or `Enter`, and
+    toggle completion with `Space`. Double-click opens an item; `Ctrl+B`
+    toggles the folders pane. The right pane previews HTML/text, the first three
+    PDF or Office pages, and spreadsheet rows. `Enter` opens the full viewer;
+    `h` or `Esc` returns to the same folder and selection. `Shift+H` opens home.
 - **Course Progress & Study Notes**:
   - Automatic and toggleable completion checkmarks per topic with a course
     progress bar and **Next unread** jump button.
   - Attach local Markdown **Study Notes** (`Ctrl+N`) to any topic, saved under
     `~/.local/state/rustzone/notes/` and searchable from `Ctrl+K`.
 - **Native Assignment Viewer & Submission**:
-  - View assignment instructions, due dates, and past submissions, attach files,
-    write a comment, and submit directly to LearningZone.
+  - View assignment instructions, due dates, past submissions, and instructor
+    feedback. Open returned feedback files and links, attach files, write a
+    comment, and submit directly to LearningZone.
 - **Deadlines & Calendar Export (`D`)**:
   - Grouped by urgency (**Overdue**, **Due within 48h**, **This week**,
     **Upcoming**, **No due date**) with **All / Assignments / Quizzes** filters
@@ -102,8 +113,8 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
 - **Global Quick Jump (`Ctrl+K`)**:
   - Search across all courses, cached resources, saved study notes, and actions.
 - **Motion & action icons**:
-  - Smooth hover and press feedback, course card entrances, view and modal
-    transitions, animated progress, and loading feedback. Animations stop when
+  - Hover and press feedback, course card fades, view and modal fades,
+    animated progress, and loading feedback. Animations stop when
     they settle; loading indicators run only while work is in progress.
   - Icons accompany sign-in, clipboard, font sizing, note saving, storage,
     assignment uploads, and other common actions.

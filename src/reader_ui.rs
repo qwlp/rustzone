@@ -4,7 +4,7 @@ use crate::{
     cache,
     reader::{Block, Document, Span},
     theme::palette,
-    ui::{Hint, caption, icon, icon_button, r_lg, r_md, r_sm, tint},
+    ui::{Hint, caption, fs, icon, icon_button, r_lg, r_md, r_sm, tint},
 };
 use gpui::{div, img, prelude::*, px, rgb, *};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -40,12 +40,7 @@ impl RustZone {
     }
 
     pub fn close_reader(&mut self, cx: &mut Context<Self>) {
-        self.save_reader_scroll();
-        self.reader = None;
-        self.lightbox_image = None;
-        self.query.clear();
-        self.searching = false;
-        cx.notify();
+        self.return_from_content_viewer(cx);
     }
 
     pub fn read_announcement(
@@ -379,7 +374,7 @@ impl RustZone {
 
     pub fn adjust_reader_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
         let next = if delta == 0.0 {
-            15.0
+            crate::theme::DEFAULT_TEXT_SIZE
         } else {
             (self.state.reader_font_size + delta).clamp(11.0, 24.0)
         };
@@ -666,7 +661,7 @@ impl RustZone {
                                     .items_center()
                                     .gap_1()
                                     .cursor_pointer()
-                                    .text_size(px(11.))
+                                    .text_size(fs(11.))
                                     .text_color(rgb(if copied {
                                         palette().green
                                     } else {
@@ -865,7 +860,7 @@ impl RustZone {
                                     .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(fs(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .truncate()
                                             .child(title.clone()),
@@ -879,7 +874,7 @@ impl RustZone {
                             .py(px(6.))
                             .rounded(r_md())
                             .bg(tint(palette().accent, 0x20))
-                            .text_size(px(12.))
+                            .text_size(fs(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette().accent))
                             .child("Open ↗"),
@@ -961,7 +956,7 @@ impl RustZone {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.))
+                    .text_size(fs(13.))
                     .truncate()
                     .child(topic.title.clone()),
             );
@@ -976,7 +971,7 @@ impl RustZone {
                     .rounded(r_sm())
                     .border_1()
                     .border_color(rgb(palette().border))
-                    .text_size(px(11.))
+                    .text_size(fs(11.))
                     .text_color(rgb(palette().muted))
                     .cursor_pointer()
                     .hover(|s| {
@@ -1000,14 +995,19 @@ impl RustZone {
                     .px_2()
                     .py_1()
                     .rounded(r_sm())
-                    .text_size(px(12.))
+                    .text_size(fs(12.))
                     .text_color(rgb(palette().muted))
                     .cursor_pointer()
                     .hover(|s| {
                         s.bg(rgb(palette().raised))
                             .text_color(rgb(palette().foreground))
                     })
-                    .tooltip(|_, cx| cx.new(|_| Hint("Smaller text · Ctrl+-".into())).into())
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            Hint(format!("Smaller text · {}-", crate::platform::MOD_PREFIX).into())
+                        })
+                        .into()
+                    })
                     .child("−")
                     .on_click(cx.listener(|this, _, _, cx| this.adjust_reader_zoom(-1.0, cx))),
             )
@@ -1017,14 +1017,19 @@ impl RustZone {
                     .px_2()
                     .py_1()
                     .rounded(r_sm())
-                    .text_size(px(12.))
+                    .text_size(fs(12.))
                     .text_color(rgb(palette().muted))
                     .cursor_pointer()
                     .hover(|s| {
                         s.bg(rgb(palette().raised))
                             .text_color(rgb(palette().foreground))
                     })
-                    .tooltip(|_, cx| cx.new(|_| Hint("Larger text · Ctrl++".into())).into())
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            Hint(format!("Larger text · {}+", crate::platform::MOD_PREFIX).into())
+                        })
+                        .into()
+                    })
                     .child("+")
                     .on_click(cx.listener(|this, _, _, cx| this.adjust_reader_zoom(1.0, cx))),
             );
@@ -1074,7 +1079,15 @@ impl RustZone {
             let title = reader.topic.title.clone();
             let has_note = !cache::load_topic_note(cid, tid).trim().is_empty();
             toolbar = toolbar.child(
-                icon_button("reader-note", "file_text", "Study note · Ctrl+N")
+                icon_button(
+                    "reader-note",
+                    "file_text",
+                    if cfg!(target_os = "macos") {
+                        "Study note · ⌘N"
+                    } else {
+                        "Study note · Ctrl+N"
+                    },
+                )
                     .when(has_note, |s| s.bg(tint(palette().accent, 0x26)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_note_editor(cid, tid, title.clone(), cx);
@@ -1171,7 +1184,7 @@ impl RustZone {
                             .id(("outline-heading", index))
                             .pl(px(level.saturating_sub(2) as f32 * 8.))
                             .py_2()
-                            .text_size(px(11.))
+                            .text_size(fs(11.))
                             .line_height(px(18.))
                             .cursor_pointer()
                             .hover(|s| s.text_color(rgb(palette().accent)))

@@ -7,8 +7,8 @@ use crate::{
     scroll,
     theme::palette,
     ui::{
-        Hint, button, caption, fs, icon, icon_button, icon_control, pill, r_lg, r_md, r_pill,
-        r_sm, tint,
+        Hint, button, caption, divider_color, fs, icon, icon_button, icon_control, pill, r_lg,
+        r_md, r_pill, r_sm, tint, v_divider,
     },
 };
 #[allow(unused_imports)]
@@ -73,7 +73,7 @@ impl RustZone {
             .flex_shrink_0()
             .px_4()
             .border_b_1()
-            .border_color(tint(palette().foreground, 0x10))
+            .border_color(divider_color())
             .bg(rgb(palette().panel))
             .flex()
             .items_center()
@@ -87,10 +87,11 @@ impl RustZone {
                     .min_w_0()
                     .flex_1()
                     .child(
-                        icon_button("close-preview", "back", "Back · Esc")
+                        icon_button("close-preview", "back", "Back to browser · H / Esc")
                             .size(px(30.))
                             .on_click(cx.listener(|this, _, _, cx| this.close_doc_preview(cx))),
                     )
+                    .child(v_divider(18.))
                     .child(pill(prev.kind.clone(), kind_col))
                     .child(
                         div()
@@ -101,7 +102,20 @@ impl RustZone {
                             .truncate()
                             .child(topic.title.clone()),
                     )
-                    .when(!subtitle_count.is_empty(), |s| s.child(caption(subtitle_count))),
+                    .when(!subtitle_count.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(r_sm())
+                                .bg(rgb(palette().raised))
+                                .text_size(fs(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette().foreground))
+                                .child(subtitle_count),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -114,7 +128,11 @@ impl RustZone {
                         s.child(
                             icon_control(
                                 "preview-copy-selection",
-                                "Copy selection · Ctrl+C",
+                                if cfg!(target_os = "macos") {
+                                    "Copy selection · ⌘C"
+                                } else {
+                                    "Copy selection · Ctrl+C"
+                                },
                                 icon("copy")
                                     .size(px(14.))
                                     .text_color(rgb(palette().green)),
@@ -122,8 +140,16 @@ impl RustZone {
                             .size(px(30.))
                             .bg(tint(palette().green, 0x22))
                             .tooltip(move |_, cx| {
-                                cx.new(|_| Hint(format!("Copy {count} words · Ctrl+C").into()))
-                                    .into()
+                                cx.new(|_| {
+                                    Hint(
+                                        format!(
+                                            "Copy {count} words · {}C",
+                                            crate::platform::MOD_PREFIX
+                                        )
+                                        .into(),
+                                    )
+                                })
+                                .into()
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_preview_selection(cx);
@@ -266,16 +292,13 @@ impl RustZone {
                                     })),
                             ),
                     )
+                    .child(v_divider(18.).mx_1())
                     .when_some(local_path, |s, path| {
                         s.child(
                             icon_button("preview-open-ext", "external", "Open in external app")
                                 .size(px(30.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if std::process::Command::new("xdg-open")
-                                        .arg(&path)
-                                        .spawn()
-                                        .is_err()
-                                    {
+                                    if crate::platform::open_target(&path).is_err() {
                                         this.error = Some("Could not open file externally.".into());
                                         cx.notify();
                                     }
@@ -379,66 +402,8 @@ impl RustZone {
         total_pages: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let load_more_bar = if !prev.loading && remaining_pages > 0 {
-            let next_batch = remaining_pages.min(crate::preview::PAGE_CHUNK_SIZE);
-            Some(
-                div()
-                    .flex_shrink_0()
-                    .px_5()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(tint(palette().foreground, 0x10))
-                    .bg(rgb(palette().panel))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(caption(format!(
-                        "Showing {page_count} of {total_pages} pages ({remaining_pages} more available)"
-                    )))
-                    .child(
-                        div()
-                            .id("preview-load-next")
-                            .px_3()
-                            .py(px(5.))
-                            .rounded(r_md())
-                            .bg(tint(palette().accent, 0x22))
-                            .hover(|s| s.bg(tint(palette().accent, 0x34)))
-                            .cursor_pointer()
-                            .text_size(fs(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette().accent))
-                            .child(if prev.loading_more {
-                                "Loading pages…".into()
-                            } else {
-                                format!("Load next {next_batch} pages")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_more_preview_pages(false, cx);
-                            })),
-                    )
-                    .when(remaining_pages > crate::preview::PAGE_CHUNK_SIZE, |s| {
-                        s.child(
-                            div()
-                                .id("preview-load-all")
-                                .px_3()
-                                .py(px(5.))
-                                .rounded(r_md())
-                                .bg(rgb(palette().raised))
-                                .hover(|s| s.bg(tint(palette().foreground, 0x16)))
-                                .cursor_pointer()
-                                .text_size(fs(12.))
-                                .text_color(rgb(palette().foreground))
-                                .child(format!("Load all {remaining_pages}"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.load_more_preview_pages(true, cx);
-                                })),
-                        )
-                    }),
-            )
-        } else {
-            None
-        };
+        let load_more_bar: Option<Div> = None;
+        let _ = (remaining_pages, page_count, total_pages);
 
         let page_w = (820.0 * prev.zoom).clamp(480.0, 2050.0);
         let vp_w: f32 = prev.viewport_bounds.get().size.width.into();
@@ -624,6 +589,61 @@ impl RustZone {
             );
         }
 
+        if prev.loading_more {
+            pages_col = pages_col.child(div().py_3().child(caption("Loading more pages…")));
+        }
+
+        let zoom_view = cx.entity().downgrade();
+        let viewport = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .id("pdf-viewport")
+                    .track_scroll(&prev.pdf_scroll)
+                    .size_full()
+                    .overflow_scroll()
+                    .child(pages_col),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        vp_bounds_cell.set(bounds);
+                    },
+                    move |bounds, _, window, _| {
+                        window.on_mouse_event(
+                            move |ev: &ScrollWheelEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Capture
+                                    || !bounds.contains(&ev.position)
+                                {
+                                    return;
+                                }
+                                if !ev.modifiers.control {
+                                    let _ = zoom_view.update(cx, |this, cx| {
+                                        this.maybe_load_more_preview_pages(cx);
+                                    });
+                                    return;
+                                }
+                                let dy: f32 = ev.delta.pixel_delta(px(20.)).y.into();
+                                if dy.abs() > 0.5 {
+                                    let step = if dy > 0.0 { 0.12 } else { -0.12 };
+                                    let pos = ev.position;
+                                    let _ = zoom_view.update(cx, |this, cx| {
+                                        this.adjust_preview_zoom(step, Some(pos), cx);
+                                    });
+                                }
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
         div()
             .relative()
             .flex_1()
@@ -632,19 +652,6 @@ impl RustZone {
             .bg(rgb(palette().background))
             .flex()
             .flex_col()
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                if ev.modifiers.control {
-                    cx.stop_propagation();
-                    let dy: f32 = ev.delta.pixel_delta(px(20.)).y.into();
-                    if dy.abs() > 0.5 {
-                        this.adjust_preview_zoom(
-                            if dy > 0.0 { 0.12 } else { -0.12 },
-                            Some(ev.position),
-                            cx,
-                        );
-                    }
-                }
-            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -656,31 +663,7 @@ impl RustZone {
                     }
                 }),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        div()
-                            .id("pdf-viewport")
-                            .track_scroll(&prev.pdf_scroll)
-                            .size_full()
-                            .overflow_scroll()
-                            .child(pages_col),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                vp_bounds_cell.set(bounds);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-            )
+            .child(self.smooth_surface(scroll::Area::Preview, viewport, cx))
             .when_some(load_more_bar, |s, bar| s.child(bar))
             .into_any_element()
     }
@@ -691,7 +674,7 @@ impl RustZone {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let q = self.query.trim().to_lowercase();
-        let text_size = (14.5 * prev.zoom).clamp(12.0, 24.0);
+        let text_size = (self.state.reader_font_size * prev.zoom).clamp(12.0, 48.0);
         let mut col = div()
             .id("pdf-text-scroll")
             .track_scroll(&prev.office_scroll)
@@ -835,7 +818,7 @@ impl RustZone {
                     .track_scroll(&prev.office_scroll)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .p_6()
                     .flex()
                     .flex_col()
@@ -851,7 +834,7 @@ impl RustZone {
                         let sel = is_selected(r_ix);
                         let mut row_el = div()
                             .id(("sheet-row", r_ix))
-                            .flex_shrink_0()
+                            .flex_shrink_0().min_w(fs(90.) * row.len().max(1) as f32)
                             .w_full()
                             .px_3()
                             .py_2()
@@ -890,8 +873,8 @@ impl RustZone {
                             row_el = row_el.child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(90.))
-                                    .text_size(px(12.5 * zoom))
+                                    .min_w(fs(90.))
+                                    .text_size(fs(12.5 * zoom))
                                     .font_weight(if r_ix == 0 {
                                         FontWeight::SEMIBOLD
                                     } else {

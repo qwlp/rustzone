@@ -5,7 +5,10 @@ use crate::{
     cache::{CourseViewMode, ResourceViewMode},
     scroll,
     theme::palette,
-    ui::{Hint, button, caption, fs, icon, icon_button, icon_control, pill, r_lg, r_md, r_pill, r_sm, tint},
+    ui::{
+        Hint, button, caption, divider_color, divider_subtle, fs, icon, icon_button, icon_control,
+        pill, r_lg, r_md, r_pill, r_sm, tint,
+    },
 };
 #[allow(unused_imports)]
 use super::{kind_icon_and_color, topic_icon_and_color};
@@ -98,11 +101,12 @@ impl RustZone {
 
         div()
             .id("settings-backdrop")
+            .occlude()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .bg(hsla(0., 0., 0., 0.65))
+            .bg(hsla(0., 0., 0., 0.72))
             .flex()
             .items_center()
             .justify_center()
@@ -113,13 +117,15 @@ impl RustZone {
             .child(
                 div()
                     .id("settings-dialog")
+                    .occlude()
                     .w(px(680.))
-                    .max_h(px(740.))
+                    .max_h(px(760.))
                     .p_6()
                     .rounded(r_lg())
                     .bg(rgb(palette().panel))
                     .border_1()
-                    .border_color(tint(palette().foreground, 0x1a))
+                    .border_color(divider_color())
+                    .shadow_lg()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -128,6 +134,9 @@ impl RustZone {
                     .child(
                         div()
                             .flex_shrink_0()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(divider_color())
                             .flex()
                             .items_center()
                             .justify_between()
@@ -157,7 +166,7 @@ impl RustZone {
                                 ),
                             ),
                     )
-                    // UI Font Size
+                    // Typography (UI Font Size + Reader Font)
                     .child(
                         div()
                             .flex_shrink_0()
@@ -165,151 +174,200 @@ impl RustZone {
                             .rounded(r_md())
                             .bg(rgb(palette().raised))
                             .border_1()
-                            .border_color(tint(palette().foreground, 0x10))
+                            .border_color(divider_color())
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(fs(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(crate::ui::label_icon("type", "UI Font Size")),
-                                    )
-                                    .child(caption(if is_auto_size {
-                                        format!("{current_size:.0} px · Following Omarchy")
-                                    } else {
-                                        format!("{current_size:.0} px · Custom override")
-                                    })),
-                            )
+                            .flex_col()
+                            .gap_3()
+                            // UI Font Size
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .justify_between()
+                                    .gap_4()
                                     .child(
-                                        crate::ui::icon_button("ui-font-dec", "minus", "Decrease UI font size")
-                                            .size(px(32.))
-                                            .bg(rgb(palette().raised))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.adjust_ui_font_size(-1.0, cx);
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(fs(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(crate::ui::label_icon("type", "UI Font Size")),
+                                            )
+                                            .child(caption(if is_auto_size {
+                                                format!("{current_size:.0} px · Automatic")
+                                            } else {
+                                                format!("{current_size:.0} px · Custom override")
                                             })),
                                     )
                                     .child(
                                         div()
-                                            .w(px(46.))
                                             .flex()
-                                            .justify_center()
-                                            .text_size(fs(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("{current_size:.0}px")),
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(r_md())
+                                                    .bg(rgb(palette().panel))
+                                                    .border_1()
+                                                    .border_color(divider_color())
+                                                    .child(
+                                                        crate::ui::icon_button(
+                                                            "ui-font-dec",
+                                                            "minus",
+                                                            "Decrease UI font size",
+                                                        )
+                                                        .size(px(30.))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.adjust_ui_font_size(-1.0, cx);
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(46.))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .text_size(fs(12.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(format!("{current_size:.0}px")),
+                                                    )
+                                                    .child(
+                                                        crate::ui::icon_button(
+                                                            "ui-font-inc",
+                                                            "plus",
+                                                            "Increase UI font size",
+                                                        )
+                                                        .size(px(30.))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.adjust_ui_font_size(1.0, cx);
+                                                        })),
+                                                    ),
+                                            )
+                                            .when(!is_auto_size, |s| {
+                                                s.child(
+                                                    crate::ui::button_icon(
+                                                        "ui-font-reset",
+                                                        "refresh",
+                                                        "Auto",
+                                                    )
+                                                    .px_3()
+                                                    .py(px(5.))
+                                                    .text_color(rgb(palette().accent))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.reset_ui_font_size(cx);
+                                                    })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            // Reader Font Size & Style
+                            .child(
+                                div()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(divider_subtle())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(fs(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(crate::ui::label_icon("book", "Reader Font")),
+                                            )
+                                            .child(caption(format!(
+                                                "{:.0} px · {}",
+                                                self.state.reader_font_size,
+                                                if self.state.reader_prose_font {
+                                                    "Prose sans-serif"
+                                                } else {
+                                                    "Omarchy monospace"
+                                                }
+                                            ))),
                                     )
                                     .child(
-                                        crate::ui::icon_button("ui-font-inc", "plus", "Increase UI font size")
-                                            .size(px(32.))
-                                            .bg(rgb(palette().raised))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.adjust_ui_font_size(1.0, cx);
-                                            })),
-                                    )
-                                    .when(!is_auto_size, |s| {
-                                        s.child(
-                                            crate::ui::button_icon("ui-font-reset", "refresh", "Auto")
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(r_md())
+                                                    .bg(rgb(palette().panel))
+                                                    .border_1()
+                                                    .border_color(divider_color())
+                                                    .child(
+                                                        crate::ui::icon_button(
+                                                            "reader-sz-dec",
+                                                            "minus",
+                                                            "Decrease reader font size",
+                                                        )
+                                                        .size(px(30.))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.adjust_reader_zoom(-1.0, cx);
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(46.))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .text_size(fs(12.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(format!(
+                                                                "{:.0}px",
+                                                                self.state.reader_font_size
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        crate::ui::icon_button(
+                                                            "reader-sz-inc",
+                                                            "plus",
+                                                            "Increase reader font size",
+                                                        )
+                                                        .size(px(30.))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.adjust_reader_zoom(1.0, cx);
+                                                        })),
+                                                    ),
+                                            )
+                                            .child(
+                                                button(
+                                                    "reader-font-style",
+                                                    if self.state.reader_prose_font {
+                                                        "Prose"
+                                                    } else {
+                                                        "Mono"
+                                                    },
+                                                )
                                                 .px_3()
                                                 .py(px(5.))
-                                                .text_color(rgb(palette().accent))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.reset_ui_font_size(cx);
+                                                    this.toggle_prose_font(cx);
                                                 })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    // Reader Font Size & Style
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .p_4()
-                            .rounded(r_md())
-                            .bg(rgb(palette().raised))
-                            .border_1()
-                            .border_color(tint(palette().foreground, 0x10))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(fs(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Reader Font"),
-                                    )
-                                    .child(caption(format!(
-                                        "{:.0} px · {}",
-                                        self.state.reader_font_size,
-                                        if self.state.reader_prose_font {
-                                            "Prose sans-serif"
-                                        } else {
-                                            "Omarchy monospace"
-                                        }
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        crate::ui::icon_button("reader-sz-dec", "minus", "Decrease reader font size")
-                                            .size(px(32.))
-                                            .bg(rgb(palette().raised))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.adjust_reader_zoom(-1.0, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        crate::ui::icon_button("reader-sz-inc", "plus", "Increase reader font size")
-                                            .size(px(32.))
-                                            .bg(rgb(palette().raised))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.adjust_reader_zoom(1.0, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        button(
-                                            "reader-font-style",
-                                            if self.state.reader_prose_font {
-                                                "Prose"
-                                            } else {
-                                                "Mono"
-                                            },
-                                        )
-                                        .px_3()
-                                        .py(px(5.))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_prose_font(cx);
-                                        })),
+                                            ),
                                     ),
                             ),
                     )
                     // Theme Override Picker
                     .child(
                         div()
-                            .flex_1()
-                            .min_h_0()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -320,7 +378,7 @@ impl RustZone {
                                         div()
                                             .text_size(fs(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Theme"),
+                                            .child(crate::ui::label_icon("layers", "Theme")),
                                     )
                                     .child(
                                         div()
@@ -328,8 +386,14 @@ impl RustZone {
                                             .px_3()
                                             .py(px(5.))
                                             .rounded(r_md())
+                                            .border_1()
+                                            .border_color(if is_auto_theme {
+                                                tint(palette().accent, 0x66)
+                                            } else {
+                                                divider_color()
+                                            })
                                             .bg(if is_auto_theme {
-                                                tint(palette().accent, 0x24)
+                                                tint(palette().accent, 0x20)
                                             } else {
                                                 rgb(palette().raised)
                                             })
@@ -356,9 +420,13 @@ impl RustZone {
                                 div()
                                     .id("settings-themes-scroll")
                                     .track_scroll(&self.settings_scroll)
-                                    .h(px(196.))
+                                    .h(px(212.))
+                                    .p_2()
+                                    .rounded(r_md())
+                                    .bg(rgb(palette().background))
+                                    .border_1()
+                                    .border_color(divider_color())
                                     .overflow_y_scroll()
-                                    .pr_1()
                                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                                     .child(theme_rows.flex_shrink_0()),
                             ),
@@ -371,7 +439,7 @@ impl RustZone {
                             .rounded(r_md())
                             .bg(rgb(palette().raised))
                             .border_1()
-                            .border_color(tint(palette().foreground, 0x0e))
+                            .border_color(divider_color())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -395,7 +463,11 @@ impl RustZone {
                                                     .child(crate::ui::label_icon("bell", "Desktop Notifications")),
                                             )
                                             .child(caption(
-                                                "Notify via notify-send on new grades, slides, or posts",
+                                                if cfg!(target_os = "macos") {
+                                                    "Send macOS notifications on new grades, slides, or posts"
+                                                } else {
+                                                    "Notify via notify-send on new grades, slides, or posts"
+                                                },
                                             )),
                                     )
                                     .child(
@@ -435,7 +507,7 @@ impl RustZone {
                                 div()
                                     .pt_3()
                                     .border_t_1()
-                                    .border_color(tint(palette().foreground, 0x0c))
+                                    .border_color(divider_subtle())
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -488,11 +560,6 @@ impl RustZone {
                                     ),
                             ),
                     ),
-            )
-            .with_animation(
-                "settings_modal-enter",
-                crate::motion::entrance(),
-                |backdrop, t| backdrop.opacity(t),
             )
             .into_any_element()
     }
@@ -1218,7 +1285,10 @@ impl RustZone {
                                         palette().foreground
                                     }))
                                     .child(if content.is_empty() {
-                                        "Type your Markdown study notes here… (Ctrl+V to paste, Ctrl+S or Esc to save)".to_owned()
+                                        format!(
+                                            "Type your Markdown study notes here… ({m}V to paste, {m}S or Esc to save)",
+                                            m = crate::platform::MOD_PREFIX
+                                        )
                                     } else {
                                         format!("{content}▏")
                                     }),
@@ -1233,7 +1303,11 @@ impl RustZone {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(caption("Saved locally under ~/.local/state/rustzone/notes/"))
+                            .child(caption(if cfg!(target_os = "macos") {
+                                "Saved locally under ~/Library/Application Support/rustzone/notes/"
+                            } else {
+                                "Saved locally under ~/.local/state/rustzone/notes/"
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -1270,7 +1344,14 @@ impl RustZone {
                                             .text_size(fs(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette().accent))
-                                            .child(crate::ui::label_icon("save", "Save · Ctrl+S"))
+                                            .child(crate::ui::label_icon(
+                                                "save",
+                                                if cfg!(target_os = "macos") {
+                                                    "Save · ⌘S"
+                                                } else {
+                                                    "Save · Ctrl+S"
+                                                },
+                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.save_and_close_note_editor(cx);
                                             })),

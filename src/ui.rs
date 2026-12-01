@@ -25,10 +25,38 @@ pub fn tint(color: u32, alpha: u8) -> Rgba {
 }
 
 /// Scales a design-time pixel font size proportionally to the active base font size
-/// (Omarchy's detected font size by default, or the user's Settings override).
+/// (the detected Omarchy desktop size or a Settings override).
 pub fn fs(base_px: f32) -> Pixels {
-    let scale = (palette().font_size / 13.0).clamp(0.85, 1.85);
+    let scale = (palette().font_size / 14.0).clamp(0.85, 1.65);
     px((base_px * scale).round())
+}
+
+/// Crisp hairline color for section, toolbar, and pane dividers.
+pub fn divider_color() -> Rgba {
+    tint(palette().foreground, 0x1c)
+}
+
+/// Softer hairline color for repeated list-row separators.
+pub fn divider_subtle() -> Rgba {
+    tint(palette().foreground, 0x14)
+}
+
+/// Full-width 1px horizontal divider.
+pub fn h_divider() -> Div {
+    div()
+        .w_full()
+        .h(px(1.))
+        .flex_shrink_0()
+        .bg(divider_color())
+}
+
+/// Vertical 1px divider for toolbars and button groups.
+pub fn v_divider(height: f32) -> Div {
+    div()
+        .w(px(1.))
+        .h(px(height))
+        .flex_shrink_0()
+        .bg(divider_color())
 }
 
 pub struct Hint(pub SharedString);
@@ -53,7 +81,7 @@ impl Render for Hint {
 pub fn icon(name: &'static str) -> Svg {
     svg()
         .path(format!("icons/{name}.svg"))
-        .size(px(18.))
+        .size(px(16.))
         .flex_shrink_0()
         .text_color(rgb(palette().foreground))
 }

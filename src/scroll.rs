@@ -8,6 +8,9 @@ pub enum Area {
     Modules,
     Resources,
     Reader,
+    Preview,
+    ContentPreview,
+    Assignment,
     Feed,
     Palette,
 }
@@ -77,6 +80,8 @@ impl RustZone {
                                     .read_with(cx, |this, _| {
                                         let modal_open = this.palette_open
                                             || this.cookie_modal
+                                            || this.settings_modal
+                                            || this.note_editor.is_some()
                                             || this.lightbox_image.is_some();
                                         modal_open && area != Area::Palette
                                     })
@@ -91,7 +96,10 @@ impl RustZone {
                                     return;
                                 }
                                 let delta = event.delta.pixel_delta(px(84.));
-                                if delta.y == px(0.) || event.modifiers.shift {
+                                if delta.y == px(0.)
+                                    || event.modifiers.shift
+                                    || event.modifiers.control
+                                {
                                     return;
                                 }
                                 let _ = view.update(cx, |this, cx| {
@@ -99,6 +107,11 @@ impl RustZone {
                                         .entry(area)
                                         .or_default()
                                         .push(-f32::from(delta.y));
+                                    if area == Area::ContentPreview {
+                                        this.maybe_load_more_inline_pdf(cx);
+                                    } else if area == Area::Preview {
+                                        this.maybe_load_more_preview_pages(cx);
+                                    }
                                     cx.notify();
                                 });
                                 window.prevent_default();
@@ -129,6 +142,21 @@ impl RustZone {
                     Area::Courses => self.dashboard_scroll.0.borrow().base_handle.clone(),
                     Area::Modules => self.module_scroll.clone(),
                     Area::Resources => self.resource_scroll.0.borrow().base_handle.clone(),
+                    Area::Assignment => {
+                        let Some(assignment) = &self.assignment else {
+                            motion.remaining = 0.;
+                            continue;
+                        };
+                        assignment.scroll.clone()
+                    }
+                    Area::Preview => {
+                        let Some(preview) = &self.doc_preview else {
+                            motion.remaining = 0.;
+                            continue;
+                        };
+                        preview.pdf_scroll.clone()
+                    }
+                    Area::ContentPreview => self.content_preview_scroll.clone(),
                     Area::Feed => self.feed_scroll.clone(),
                     Area::Palette => self.palette_scroll.0.borrow().base_handle.clone(),
                     Area::Reader => unreachable!(),

@@ -82,6 +82,13 @@ pub struct Module {
     pub topics: Vec<Topic>,
 }
 impl Module {
+    pub fn find_topic(&self, id: u64) -> Option<&Topic> {
+        self.topics
+            .iter()
+            .find(|topic| topic.topic_id == id)
+            .or_else(|| self.modules.iter().find_map(|module| module.find_topic(id)))
+    }
+
     pub fn count(&self) -> usize {
         self.topics.len() + self.modules.iter().map(Module::count).sum::<usize>()
     }
@@ -100,6 +107,16 @@ impl Module {
             sub.collect_topic_ids(out);
         }
     }
+    pub fn completion(&self) -> (usize, usize) {
+        let mut done = self.topics.iter().filter(|t| t.is_completed()).count();
+        let mut total = self.topics.len();
+        for sub in &self.modules {
+            let (d, t) = sub.completion();
+            done += d;
+            total += t;
+        }
+        (done, total)
+    }
 }
 impl Toc {
     pub fn all_topic_ids(&self) -> Vec<u64> {
@@ -108,6 +125,16 @@ impl Toc {
             m.collect_topic_ids(&mut ids);
         }
         ids
+    }
+    pub fn completion(&self) -> (usize, usize) {
+        let mut done = 0;
+        let mut total = 0;
+        for m in &self.modules {
+            let (d, t) = m.completion();
+            done += d;
+            total += t;
+        }
+        (done, total)
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -131,6 +158,9 @@ pub struct Topic {
     pub unread: Option<bool>,
 }
 impl Topic {
+    pub fn is_completed(&self) -> bool {
+        self.unread == Some(false)
+    }
     pub fn dropbox_folder_id(&self) -> Option<u64> {
         if self.activity_type == Some(3) || self.url.contains("type=dropbox") {
             self.tool_item_id
@@ -197,11 +227,54 @@ pub struct ActivityAttachment {
 pub struct ActivityPost {
     pub id: String,
     pub author: String,
+    #[serde(default)]
+    pub author_image: Option<PathBuf>,
     pub published: Option<String>,
     pub html: String,
     pub text: String,
     #[serde(default)]
     pub attachments: Vec<ActivityAttachment>,
+}
+
+fn actor_profile(value: &serde_json::Value) -> (String, Option<String>) {
+    fn related<'a>(value: &'a serde_json::Value, relation: &str) -> Option<&'a serde_json::Value> {
+        value.get("entities")?.as_array()?.iter().find(|entity| {
+            entity["rel"]
+                .as_array()
+                .is_some_and(|rels| rels.iter().any(|rel| rel.as_str() == Some(relation)))
+        })
+    }
+    let name = related(value, "https://api.brightspace.com/rels/display-name")
+        .and_then(|entity| entity["properties"]["name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Course Update")
+        .to_owned();
+    let image = related(value, "https://api.brightspace.com/rels/user-profile")
+        .and_then(|profile| related(profile, "https://api.brightspace.com/rels/profile-image"))
+        .and_then(|image| image["links"].as_array())
+        .and_then(|links| {
+            links
+                .iter()
+                .find(|link| {
+                    link["rel"].as_array().is_some_and(|rels| {
+                        rels.iter().any(|rel| {
+                            rel.as_str()
+                                == Some("https://api.brightspace.com/rels/thumbnail#regular")
+                        })
+                    })
+                })
+                .or_else(|| {
+                    links.iter().find(|link| {
+                        link["rel"].as_array().is_some_and(|rels| {
+                            rels.iter().any(|rel| rel.as_str() == Some("alternate"))
+                        })
+                    })
+                })
+        })
+        .and_then(|link| link["href"].as_str())
+        .map(ToOwned::to_owned);
+    (name, image)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -220,6 +293,12 @@ pub struct SubmissionRecord {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct FeedbackAttachment {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct AssignmentDetail {
     pub id: u64,
     pub course_id: u64,
@@ -233,7 +312,65 @@ pub struct AssignmentDetail {
     pub submitted: bool,
     pub score: Option<String>,
     pub feedback_text: Option<String>,
+    #[serde(default)]
+    pub feedback_attachments: Vec<FeedbackAttachment>,
     pub submissions: Vec<SubmissionRecord>,
+}
+
+impl AssignmentDetail {
+    fn read_feedback(&mut self, entry: &serde_json::Value, version: &str) {
+        let Some(feedback) = entry.get("Feedback").filter(|v| !v.is_null()) else {
+            return;
+        };
+        self.score = feedback
+            .get("Score")
+            .and_then(|v| v.as_f64())
+            .map(|s| format!("{s:.1}"));
+        let rich_text = &feedback["Feedback"];
+        let text = rich_text["Text"].as_str().unwrap_or_default().trim();
+        let text = if text.is_empty() {
+            crate::reader::Document::parse(
+                rich_text["Html"].as_str().unwrap_or_default(),
+                Url::parse(BASE).expect("valid LearningZone URL"),
+            )
+            .to_markdown()
+        } else {
+            text.to_owned()
+        };
+        self.feedback_text = (!text.trim().is_empty()).then_some(text);
+        let entity = &entry["Entity"];
+        if let (Some(entity_id), Some(entity_type)) =
+            (entity["EntityId"].as_u64(), entity["EntityType"].as_str())
+            && matches!(entity_type, "User" | "Group")
+            && let Some(files) = feedback["Files"].as_array()
+        {
+            for file in files {
+                if file["IsDeleted"].as_bool() == Some(true) {
+                    continue;
+                }
+                let Some(file_id) = file["FileId"].as_u64() else {
+                    continue;
+                };
+                self.feedback_attachments.push(FeedbackAttachment {
+                    name: file["FileName"].as_str().unwrap_or("Feedback file").to_owned(),
+                    url: format!("/d2l/api/le/{version}/{}/dropbox/folders/{}/feedback/{}/{entity_id}/attachments/{file_id}", self.course_id, self.id, entity_type.to_ascii_lowercase()),
+                });
+            }
+        }
+        if let Some(links) = feedback["Links"].as_array() {
+            for link in links {
+                if let Some(url) = link["Href"].as_str().filter(|url| !url.is_empty()) {
+                    self.feedback_attachments.push(FeedbackAttachment {
+                        name: link["LinkName"]
+                            .as_str()
+                            .unwrap_or("Feedback link")
+                            .to_owned(),
+                        url: url.to_owned(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -796,7 +933,7 @@ impl Client {
             return Ok(Vec::new());
         };
 
-        let mut actor_names: std::collections::HashMap<String, String> =
+        let mut actors: std::collections::HashMap<String, (String, Option<PathBuf>)> =
             std::collections::HashMap::new();
         let mut posts = Vec::new();
         for item in items {
@@ -810,18 +947,18 @@ impl Client {
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned);
             let actor_url = item.get("actor").and_then(|v| v.as_str()).unwrap_or("");
-            let author = if !actor_url.is_empty() {
-                if let Some(cached) = actor_names.get(actor_url) {
+            let (author, author_image) = if !actor_url.is_empty() {
+                if let Some(cached) = actors.get(actor_url) {
                     cached.clone()
                 } else {
                     let resolved = self
-                        .resolve_actor_name(actor_url, &auth)
-                        .unwrap_or_else(|| "Course Update".into());
-                    actor_names.insert(actor_url.to_owned(), resolved.clone());
+                        .resolve_actor(actor_url, &auth)
+                        .unwrap_or_else(|| ("Course Update".into(), None));
+                    actors.insert(actor_url.to_owned(), resolved.clone());
                     resolved
                 }
             } else {
-                "Course Update".into()
+                ("Course Update".into(), None)
             };
 
             let obj = item.get("object");
@@ -833,7 +970,10 @@ impl Client {
             let text = strip_html_plain(&html);
 
             let mut attachments = Vec::new();
-            if let Some(atts) = obj.and_then(|o| o.get("attachment")).and_then(|v| v.as_array()) {
+            if let Some(atts) = obj
+                .and_then(|o| o.get("attachment"))
+                .and_then(|v| v.as_array())
+            {
                 for att in atts {
                     let name = att
                         .get("name")
@@ -873,6 +1013,7 @@ impl Client {
                 posts.push(ActivityPost {
                     id,
                     author,
+                    author_image,
                     published,
                     html,
                     text,
@@ -884,7 +1025,7 @@ impl Client {
         Ok(posts)
     }
 
-    fn resolve_actor_name(&self, actor_url: &str, auth: &str) -> Option<String> {
+    fn resolve_actor(&self, actor_url: &str, auth: &str) -> Option<(String, Option<PathBuf>)> {
         let parsed = Url::parse(actor_url).ok()?;
         let host = parsed.host_str()?;
         if parsed.scheme() != "https" || !host.ends_with(".brightspace.com") {
@@ -902,26 +1043,59 @@ impl Client {
             return None;
         }
         let val: serde_json::Value = resp.body_mut().read_json().ok()?;
-        let entities = val.get("entities")?.as_array()?;
-        for ent in entities {
-            let is_display = ent
-                .get("rel")
-                .and_then(|r| r.as_array())
-                .is_some_and(|rels| {
-                    rels.iter()
-                        .any(|r| r.as_str() == Some("https://api.brightspace.com/rels/display-name"))
-                });
-            if is_display
-                && let Some(name) = ent
-                    .get("properties")
-                    .and_then(|p| p.get("name"))
-                    .and_then(|n| n.as_str())
-                && !name.trim().is_empty()
-            {
-                return Some(name.trim().to_owned());
-            }
+        let (name, image_url) = actor_profile(&val);
+        let image = image_url.and_then(|url| self.actor_image(&url, auth).ok());
+        Some((name, image))
+    }
+
+    fn actor_image(&self, source: &str, auth: &str) -> Result<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let url = Url::parse(source)?;
+        ensure!(
+            url.scheme() == "https"
+                && url
+                    .host_str()
+                    .is_some_and(|host| host.ends_with(".brightspace.com")),
+            "Unsupported profile image host"
+        );
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut hash);
+        let directory = self.cache.join("avatars");
+        private_dir(&directory)?;
+        let target = directory.join(format!("{:x}.image", hash.finish()));
+        if target.is_file() {
+            return Ok(target);
         }
-        None
+        let mut response = self
+            .agent
+            .get(source)
+            .header("Authorization", auth)
+            .header("Accept", "image/*")
+            .call()?;
+        ensure!(
+            response.status().as_u16() == 200
+                && response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("image/")),
+            "Profile image unavailable"
+        );
+        let data = response
+            .body_mut()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()?;
+        let temporary = target.with_extension("part");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&data)?;
+        fs::rename(temporary, &target)?;
+        Ok(target)
     }
 
     pub fn grades(&self, course_id: u64) -> Result<Vec<GradeValue>> {
@@ -993,29 +1167,18 @@ impl Client {
         };
 
         let mut submitted = false;
-        let mut score = None;
-        let mut feedback_text = None;
+        let mut feedback = AssignmentDetail {
+            id: folder_id,
+            course_id,
+            ..Default::default()
+        };
         let mut submissions = Vec::new();
         if let Ok(subs_json) = self.json::<Vec<serde_json::Value>>(&format!(
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
             self.le
         )) && let Some(entry) = subs_json.first()
         {
-            if let Some(fb) = entry.get("Feedback").filter(|v| !v.is_null()) {
-                if let Some(s) = fb.get("Score").and_then(|v| v.as_f64()) {
-                    score = Some(format!("{s:.1}"));
-                }
-                let fb_txt = fb
-                    .get("Feedback")
-                    .and_then(|f| f.get("Text"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
-                if !fb_txt.is_empty() {
-                    feedback_text = Some(fb_txt);
-                }
-            }
+            feedback.read_feedback(entry, &self.le);
             if let Some(arr) = entry.get("Submissions").and_then(|v| v.as_array()) {
                 for s in arr {
                     let id = s.get("Id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1070,8 +1233,9 @@ impl Client {
             allowed_files,
             submissions_rule,
             submitted,
-            score,
-            feedback_text,
+            score: feedback.score,
+            feedback_text: feedback.feedback_text,
+            feedback_attachments: feedback.feedback_attachments,
             submissions,
         })
     }
@@ -1179,10 +1343,9 @@ impl Client {
                 });
             }
         }
-        if let Ok(page) = self.json::<QuizPage>(&format!(
-            "/d2l/api/le/{}/{course_id}/quizzes/",
-            self.le
-        )) {
+        if let Ok(page) =
+            self.json::<QuizPage>(&format!("/d2l/api/le/{}/{course_id}/quizzes/", self.le))
+        {
             for quiz in page.objects.into_iter().filter(|q| q.is_active) {
                 items.push(Deadline {
                     id: quiz.quiz_id,
@@ -1252,7 +1415,38 @@ impl Client {
     /// `~/Downloads/LearningZone/<Course>/<Module>/<filename>`).
     pub fn download_to(&self, topic: &Topic, target: &Path, mode: u32) -> Result<()> {
         ensure!(topic.file(), "This resource should open in your browser.");
-        let url = Url::parse(BASE)?.join(&topic.url)?;
+        self.download_url_to(
+            &topic.url,
+            target,
+            mode,
+            matches!(topic.kind().as_str(), "HTML" | "HTM"),
+        )
+    }
+
+    pub fn download_feedback(&self, attachment: &FeedbackAttachment) -> Result<PathBuf> {
+        ensure!(
+            attachment.url.starts_with("/d2l/api/le/") && attachment.url.contains("/feedback/"),
+            "Unsupported feedback file URL"
+        );
+        let name = crate::cache::sanitize_name(&attachment.name, "feedback", 140);
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        attachment.url.hash(&mut hash);
+        let dir = self.cache.join("feedback").join(hash.finish().to_string());
+        private_dir(&dir)?;
+        let target = dir.join(name);
+        self.download_url_to(&attachment.url, &target, 0o600, false)?;
+        Ok(target)
+    }
+
+    fn download_url_to(
+        &self,
+        source: &str,
+        target: &Path,
+        mode: u32,
+        allow_html: bool,
+    ) -> Result<()> {
+        let url = Url::parse(BASE)?.join(source)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1263,7 +1457,7 @@ impl Client {
             .and_then(|h| h.to_str().ok())
             .is_some_and(|t| t.contains("text/html"));
         ensure!(
-            !is_html || matches!(topic.kind().as_str(), "HTML" | "HTM"),
+            !is_html || allow_html,
             "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
         );
         let temp = target.with_extension("part");
@@ -1332,6 +1526,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn author_profile_uses_the_real_regular_thumbnail() {
+        let actor = serde_json::json!({"entities": [
+            {"rel": ["https://api.brightspace.com/rels/display-name"], "properties": {"name": " Paul Morrison "}},
+            {"rel": ["https://api.brightspace.com/rels/user-profile"], "entities": [
+                {"rel": ["https://api.brightspace.com/rels/profile-image"], "links": [
+                    {"rel": ["alternate"], "href": "https://test.brightspace.com/full.png"},
+                    {"rel": ["preview", "https://api.brightspace.com/rels/thumbnail#regular"], "href": "https://test.brightspace.com/photo.png?size=42"}
+                ]}
+            ]}
+        ]});
+        let (name, photo) = actor_profile(&actor);
+        assert_eq!(name, "Paul Morrison");
+        assert_eq!(
+            photo.as_deref(),
+            Some("https://test.brightspace.com/photo.png?size=42")
+        );
+        assert_eq!(
+            actor_profile(&serde_json::json!({})),
+            ("Course Update".into(), None)
+        );
+    }
+
+    #[test]
+    fn activity_cache_without_profile_photos_still_loads() {
+        let post: ActivityPost = serde_json::from_value(serde_json::json!({
+            "id": "post-1", "author": "Paul Morrison", "published": null,
+            "html": "<p>Hello</p>", "text": "Hello", "attachments": []
+        }))
+        .unwrap();
+        assert!(post.author_image.is_none());
+        assert_eq!(post.text, "Hello");
+    }
+
+    #[test]
+    fn feedback_without_score_keeps_files_and_html_comments() {
+        let entry = serde_json::json!({
+            "Entity": {"EntityId": 42, "EntityType": "User"},
+            "Feedback": {
+                "Score": null,
+                "Feedback": {"Text": "", "Html": "<p>Please see attached</p>"},
+                "Files": [
+                    {"FileId": 7, "FileName": "comments.pdf", "Size": 2048},
+                    {"FileId": 8, "FileName": "removed.pdf", "IsDeleted": true}
+                ],
+                "Links": [{"LinkName": "Recording", "Href": "https://example.com/feedback"}]
+            }
+        });
+        let mut detail = AssignmentDetail {
+            id: 11,
+            course_id: 22,
+            ..Default::default()
+        };
+        detail.read_feedback(&entry, "1.82");
+        assert_eq!(detail.score, None);
+        assert_eq!(detail.feedback_text.as_deref(), Some("Please see attached"));
+        assert_eq!(detail.feedback_attachments.len(), 2);
+        assert_eq!(detail.feedback_attachments[0].name, "comments.pdf");
+        assert_eq!(
+            detail.feedback_attachments[0].url,
+            "/d2l/api/le/1.82/22/dropbox/folders/11/feedback/user/42/attachments/7"
+        );
+        assert_eq!(
+            detail.feedback_attachments[1].url,
+            "https://example.com/feedback"
+        );
+    }
+
+    #[test]
+    fn group_feedback_and_attachment_only_feedback_are_preserved() {
+        let entry = serde_json::json!({
+            "Entity": {"EntityId": 88, "EntityType": "Group"},
+            "Feedback": {"Files": [{"FileId": 9, "FileName": "review.docx"}]}
+        });
+        let mut detail = AssignmentDetail::default();
+        detail.read_feedback(&entry, "1.82");
+        assert!(detail.feedback_text.is_none());
+        assert_eq!(detail.feedback_attachments.len(), 1);
+        assert!(
+            detail.feedback_attachments[0]
+                .url
+                .contains("/feedback/group/88/attachments/9")
+        );
+        detail.read_feedback(&serde_json::json!({"Feedback": null}), "1.82");
+        assert_eq!(detail.feedback_attachments.len(), 1);
+    }
+
+    #[test]
     fn current_course_content_schema() {
         let toc: Toc = serde_json::from_str(r#"{"Modules":[{"ModuleId":12,"Title":"Week 1","Modules":[{"ModuleId":13,"Title":"Lab","Topics":[{"TopicId":14,"Title":"Worksheet","TypeIdentifier":"File","Url":"/content/enforced/1/lab.pdf"}]}]}]}"#).unwrap();
         let root = &toc.modules[0];
@@ -1339,6 +1620,8 @@ mod tests {
         let topic = &root.find(13).unwrap().topics[0];
         assert!(topic.file());
         assert_eq!(topic.kind(), "PDF");
+        assert_eq!(root.find_topic(14).unwrap().title, "Worksheet");
+        assert!(root.find_topic(999).is_none());
     }
 
     #[test]

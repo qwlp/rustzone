@@ -7,30 +7,15 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::SystemTime,
 };
 
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
-        })
-        .join("rustzone")
+    crate::platform::cache_dir()
 }
 
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local")
-                .join("state")
-        })
-        .join("rustzone")
+    crate::platform::state_dir()
 }
 
 /// Default cookie file path under `$XDG_STATE_HOME/rustzone/cookie` (persists across reboots).
@@ -115,18 +100,28 @@ pub fn save_courses(courses: &[Course]) {
 }
 
 pub fn load_toc(course_id: u64) -> Option<Toc> {
-    read_json(&cache_dir().join("meta").join(format!("toc-{course_id}.json")))
+    read_json(
+        &cache_dir()
+            .join("meta")
+            .join(format!("toc-{course_id}.json")),
+    )
 }
 
 pub fn save_toc(course_id: u64, toc: &Toc) {
     let _ = write_json_atomic(
-        &cache_dir().join("meta").join(format!("toc-{course_id}.json")),
+        &cache_dir()
+            .join("meta")
+            .join(format!("toc-{course_id}.json")),
         toc,
     );
 }
 
 pub fn load_news(course_id: u64) -> Option<Vec<NewsItem>> {
-    read_json(&cache_dir().join("meta").join(format!("news-{course_id}.json")))
+    read_json(
+        &cache_dir()
+            .join("meta")
+            .join(format!("news-{course_id}.json")),
+    )
 }
 
 pub fn save_news(course_id: u64, news: &[NewsItem]) {
@@ -195,14 +190,7 @@ pub fn cached_course_image(course_id: u64) -> Option<PathBuf> {
 }
 
 pub fn downloads_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join("LearningZone");
-    }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join("Downloads")
-        .join("LearningZone")
+    crate::platform::downloads_dir()
 }
 
 /// Decodes `%XX` sequences and strips unsafe filesystem characters so downloaded
@@ -568,12 +556,7 @@ pub fn list_notes() -> Vec<(u64, u64, String)> {
 }
 
 pub fn send_desktop_notification(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .args(["-a", "RustZone", "-i", "rustzone", title, body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    crate::platform::send_desktop_notification(title, body);
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -626,6 +609,15 @@ pub enum ResourceViewMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentViewMode {
+    Overview,
+    List,
+    Cards,
+    #[default]
+    Tree,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceSort {
     #[default]
     CourseOrder,
@@ -665,11 +657,16 @@ pub struct AppState {
     pub course_view_mode: CourseViewMode,
     pub course_sort: CourseSort,
     pub resource_view_mode: ResourceViewMode,
+    pub content_view_mode: ContentViewMode,
+    #[serde(default)]
+    pub content_layout_version: u8,
     pub resource_sort: ResourceSort,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub theme_override: Option<String>,
     pub ui_font_size: Option<f32>,
+    #[serde(default)]
+    pub text_size_version: u8,
     pub completed_topics: HashSet<u64>,
     pub seen_announcements: HashSet<u64>,
     pub seen_topics: HashMap<u64, HashSet<u64>>,
@@ -684,17 +681,20 @@ impl Default for AppState {
             pinned_courses: Vec::new(),
             pinned_topics: Vec::new(),
             recent_topics: Vec::new(),
-            reader_font_size: 16.0,
+            reader_font_size: crate::theme::DEFAULT_TEXT_SIZE,
             reader_prose_font: true,
             page_scroll: HashMap::new(),
             course_view_mode: CourseViewMode::Grid,
             course_sort: CourseSort::Year,
             resource_view_mode: ResourceViewMode::List,
+            content_view_mode: ContentViewMode::Tree,
+            content_layout_version: 1,
             resource_sort: ResourceSort::CourseOrder,
             sidebar_open: true,
             sidebar_width: 272.0,
             theme_override: None,
             ui_font_size: None,
+            text_size_version: 2,
             completed_topics: HashSet::new(),
             seen_announcements: HashSet::new(),
             seen_topics: HashMap::new(),
@@ -707,7 +707,44 @@ impl Default for AppState {
 
 impl AppState {
     pub fn load() -> Self {
-        read_json(&state_dir().join("state.json")).unwrap_or_default()
+        let mut state: Self = read_json(&state_dir().join("state.json")).unwrap_or_default();
+        let layout_changed = state.upgrade_content_layout();
+        let text_changed = state.upgrade_text_sizes();
+        if layout_changed || text_changed {
+            state.save();
+        }
+        state
+    }
+
+    fn upgrade_text_sizes(&mut self) -> bool {
+        if self.text_size_version >= 2 {
+            return false;
+        }
+        let target = crate::theme::DEFAULT_TEXT_SIZE;
+        if self.text_size_version == 1 {
+            // Version 1 forced a 20px minimum; restore the crisper default if still at 20px.
+            if self.ui_font_size == Some(20.0) {
+                self.ui_font_size = None;
+            }
+            if (self.reader_font_size - 20.0).abs() < f32::EPSILON {
+                self.reader_font_size = target;
+            }
+        } else {
+            self.reader_font_size = self.reader_font_size.max(target);
+        }
+        self.text_size_version = 2;
+        true
+    }
+
+    fn upgrade_content_layout(&mut self) -> bool {
+        if self.content_layout_version >= 1 {
+            return false;
+        }
+        if self.content_view_mode == ContentViewMode::Overview {
+            self.content_view_mode = ContentViewMode::Tree;
+        }
+        self.content_layout_version = 1;
+        true
     }
 
     pub fn save(&self) {
@@ -792,6 +829,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_size_migration_keeps_auto_sizing_and_future_custom_choices() {
+        let mut old: AppState =
+            serde_json::from_str(r#"{"reader_font_size":14,"ui_font_size":null}"#).unwrap();
+        assert!(old.upgrade_text_sizes());
+        assert_eq!(old.ui_font_size, None);
+        assert_eq!(old.reader_font_size, crate::theme::DEFAULT_TEXT_SIZE);
+        old.ui_font_size = Some(18.);
+        old.reader_font_size = 18.;
+        assert!(!old.upgrade_text_sizes());
+        assert_eq!(old.ui_font_size, Some(18.));
+        assert_eq!(old.reader_font_size, 18.);
+        let mut v1: AppState = serde_json::from_str(
+            r#"{"reader_font_size":20,"ui_font_size":20,"text_size_version":1}"#,
+        )
+        .unwrap();
+        assert!(v1.upgrade_text_sizes());
+        assert_eq!(v1.ui_font_size, None);
+        assert_eq!(v1.reader_font_size, crate::theme::DEFAULT_TEXT_SIZE);
+    }
+
+    #[test]
+    fn yazi_default_is_applied_once_and_preserves_other_layout_choices() {
+        let mut old: AppState =
+            serde_json::from_str(r#"{"content_view_mode":"Overview","sidebar_width":380.0}"#)
+                .unwrap();
+        assert!(old.upgrade_content_layout());
+        assert_eq!(old.content_view_mode, ContentViewMode::Tree);
+        assert_eq!(old.sidebar_width, 380.0);
+        old.content_view_mode = ContentViewMode::Overview;
+        assert!(!old.upgrade_content_layout());
+        assert_eq!(old.content_view_mode, ContentViewMode::Overview);
+        let mut custom: AppState =
+            serde_json::from_str(r#"{"content_view_mode":"Cards"}"#).unwrap();
+        custom.upgrade_content_layout();
+        assert_eq!(custom.content_view_mode, ContentViewMode::Cards);
+    }
+
+    #[test]
     fn app_state_pins_and_recents() {
         let mut state = AppState::default();
         assert!(!state.is_course_pinned(42));
@@ -812,7 +887,7 @@ mod tests {
         assert_eq!(restored.pinned_courses, vec![42]);
         assert_eq!(restored.recent_topics.len(), 1);
         assert!(restored.reader_prose_font);
-        assert_eq!(restored.reader_font_size, 16.0);
+        assert_eq!(restored.reader_font_size, crate::theme::DEFAULT_TEXT_SIZE);
     }
 
     #[test]

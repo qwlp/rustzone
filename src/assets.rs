@@ -6,6 +6,13 @@ pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         let bytes: &[u8] = match path {
+            "icons/file-pdf.svg" => include_bytes!("../assets/icons/file-pdf.svg"),
+            "icons/file-sheet.svg" => include_bytes!("../assets/icons/file-sheet.svg"),
+            "icons/file-slides.svg" => include_bytes!("../assets/icons/file-slides.svg"),
+            "icons/file-zip.svg" => include_bytes!("../assets/icons/file-zip.svg"),
+            "icons/clipboard-check.svg" => include_bytes!("../assets/icons/clipboard-check.svg"),
+            "icons/filter.svg" => include_bytes!("../assets/icons/filter.svg"),
+            "icons/columns.svg" => include_bytes!("../assets/icons/columns.svg"),
             "icons/grid.svg" => include_bytes!("../assets/icons/grid.svg"),
             "icons/book.svg" => include_bytes!("../assets/icons/book.svg"),
             "icons/external.svg" => include_bytes!("../assets/icons/external.svg"),

@@ -10,6 +10,10 @@ repository = "https://github.com/qwlp/rustzone"
 anyhow = "1"
 async-channel = "2"
 calamine = "0.39"
+deckcraft-fonts = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
+deckcraft-pdf = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
+deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
+deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
 gpui = "0.2.2"
 html5ever = "0.27"
 image = { version = "0.25", default-features = false }
@@ -19,6 +23,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
 url = "2"
+wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", rev = "199162f96a915198f3415ee41d95373fb34507a7" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "199162f96a915198f3415ee41d95373fb34507a7" }
+wordcraft-formats = { git = "https://github.com/storytold/wordcraft", rev = "199162f96a915198f3415ee41d95373fb34507a7" }
+wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "199162f96a915198f3415ee41d95373fb34507a7" }
 
 [profile.dev]
 debug = 0
@@ -26,10 +34,15 @@ debug = 0
 [profile.release]
 opt-level = 3
 debug = 0
-strip = "debuginfo"
+lto = "thin"
+strip = "symbols"
 codegen-units = 16
 
 [patch.crates-io]
 # GPUI's tar dependency still uses xattr 0.2; libc removed its Linux ENOATTR alias.
 xattr = { path = "vendor/xattr" }
+# Required by wordcraft-pdf / deckcraft-pdf (craft-pdf uses storytold's patched krilla,
+# and deckcraft-fonts uses storytold's epaint_default_fonts 0.37 for its last-resort fallback).
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "07c20531f89717e461c0f387dd1f9649553f9321" }
 

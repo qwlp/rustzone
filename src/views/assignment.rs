@@ -1,29 +1,75 @@
 #[allow(unused_imports)]
+use super::{kind_icon_and_color, topic_icon_and_color};
+#[allow(unused_imports)]
 use crate::{
     CourseTab, PaletteItem, RustZone, View,
     api::{Course, Module, format_iso_short},
     cache::{CourseViewMode, ResourceViewMode},
     scroll,
     theme::palette,
-    ui::{Hint, button, caption, fs, icon, icon_button, icon_control, pill, r_lg, r_md, r_pill, r_sm, tint},
+    ui::{
+        Hint, button, caption, fs, icon, icon_button, icon_control, pill, r_lg, r_md, r_pill, r_sm,
+        tint,
+    },
 };
-#[allow(unused_imports)]
-use super::{kind_icon_and_color, topic_icon_and_color};
 use gpui::{div, prelude::*, px, rgb, *};
 #[allow(unused_imports)]
 use std::{sync::Arc, time::Duration};
 
 impl RustZone {
+    pub fn open_assignment_feedback(
+        &mut self,
+        attachment: crate::api::FeedbackAttachment,
+        cx: &mut Context<Self>,
+    ) {
+        if !attachment.url.starts_with("/d2l/api/le/") {
+            self.open_url(&attachment.url, cx);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let assignment_id = self.assignment.as_ref().map(|a| (a.course_id, a.folder_id));
+        self.status = format!("Opening {}…", attachment.name);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = client
+                .download_feedback(&attachment)
+                .and_then(|path| {
+                    crate::platform::open_target(&path)?;
+                    Ok(path)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(path) => this.status = format!("Opened {}", path.display()),
+                        Err(error) => {
+                            this.status = "Could not open feedback".into();
+                            if let Some(a) = &mut this.assignment
+                                && Some((a.course_id, a.folder_id)) == assignment_id
+                            {
+                                a.error = Some(error);
+                            } else {
+                                this.error = Some(error);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn assignment_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(a) = &self.assignment else {
             return div().into_any_element();
         };
-        let title = a
-            .detail
-            .as_ref()
-            .map(|d| d.name.clone())
-            .or_else(|| a.topic.as_ref().map(|t| t.title.clone()))
-            .unwrap_or_else(|| "Assignment".into());
         let online_url = format!(
             "/d2l/lms/dropbox/user/folder_submit_files.d2l?db={}&ou={}",
             a.folder_id, a.course_id
@@ -72,46 +118,16 @@ impl RustZone {
                             .on_click(cx.listener(|this, _, _, cx| this.step_lesson(1, cx))),
                         )
                     })
-                    .child(pill("ASSIGNMENT", palette().accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(fs(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(title.clone()),
-                    ),
+                    .child(pill("ASSIGNMENT", palette().accent)),
             )
             .child(
-                div()
-                    .id("assign-open-online")
-                    .px_3()
-                    .py(px(6.))
-                    .rounded(r_md())
-                    .bg(rgb(palette().raised))
-                    .hover(|s| {
-                        s.bg(tint(palette().accent, 0x20))
-                            .text_color(rgb(palette().accent))
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(fs(12.))
-                    .text_color(rgb(palette().muted))
-                    .child(
-                        icon("external")
-                            .size(px(13.))
-                            .text_color(rgb(palette().accent)),
-                    )
-                    .child("Open in LearningZone")
+                icon_button("assign-open-online", "external", "Open in LearningZone")
                     .on_click(cx.listener(move |this, _, _, cx| this.open_url(&online_url, cx))),
             );
 
         let mut col = div()
             .w_full()
-            .max_w(px(780.))
+            .max_w(px(880.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -155,11 +171,9 @@ impl RustZone {
             col = col.child(
                 div()
                     .flex_shrink_0()
-                    .p_5()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().raised))
-                    .border_1()
-                    .border_color(tint(palette().foreground, 0x12))
+                    .pb_5()
+                    .border_b_1()
+                    .border_color(tint(palette().foreground, 0x18))
                     .flex()
                     .items_start()
                     .justify_between()
@@ -228,29 +242,130 @@ impl RustZone {
                                         "Not Submitted"
                                     }),
                             ),
-                    ),
+                    )
+                    .when(detail.submitted, |header| {
+                        header.child(
+                            icon_button("show-submission-form", "upload", "Submit another version")
+                                .text_color(rgb(palette().accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(a) = &mut this.assignment {
+                                        a.show_submission_form = !a.show_submission_form;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
             );
 
-            // 2. Instructions
+            let has_feedback = detail.score.is_some()
+                || detail.feedback_text.is_some()
+                || !detail.feedback_attachments.is_empty();
+            if has_feedback {
+                col = col.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .pb_5()
+                        .border_b_1()
+                        .border_color(tint(palette().foreground, 0x18))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(fs(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(
+                                            icon("award")
+                                                .size(px(17.))
+                                                .text_color(rgb(palette().accent)),
+                                        )
+                                        .child("Feedback")
+                                        .flex()
+                                        .items_center()
+                                        .gap_2(),
+                                )
+                                .when_some(detail.score.clone(), |row, score| {
+                                    row.child(
+                                        div()
+                                            .text_size(fs(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette().green))
+                                            .child(format!("Score: {score}")),
+                                    )
+                                }),
+                        )
+                        .when_some(detail.feedback_text.clone(), |section, text| {
+                            section.child(div().text_size(fs(13.)).line_height(fs(21.)).child(text))
+                        })
+                        .children(detail.feedback_attachments.iter().enumerate().map(
+                            |(ix, attachment)| {
+                                let attachment = attachment.clone();
+                                div()
+                                    .id(("feedback-attachment", ix))
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .py_3()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| Hint("Open feedback file".into())).into()
+                                    })
+                                    .hover(|style| style.bg(tint(palette().foreground, 0x08)))
+                                    .child(
+                                        icon("file_text")
+                                            .size(px(18.))
+                                            .text_color(rgb(palette().blue)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(fs(13.))
+                                            .truncate()
+                                            .child(attachment.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_size(fs(12.))
+                                            .text_color(rgb(palette().accent))
+                                            .child(icon("open").size(px(16.))),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_assignment_feedback(attachment.clone(), cx)
+                                    }))
+                            },
+                        )),
+                );
+            }
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(fs(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(icon("book").size(px(16.)).text_color(rgb(palette().muted)))
+                    .child("Instructions"),
+            );
             if let Some(doc) = &a.instructions_doc {
                 let mut instr = div()
                     .flex_shrink_0()
-                    .p_5()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().raised))
-                    .border_1()
+                    .pb_5()
+                    .border_b_1()
                     .border_color(tint(palette().foreground, 0x10))
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(fs(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette().muted))
-                            .child("Instructions"),
-                    );
+                    .gap_3();
                 for block in &doc.blocks {
                     match block {
                         crate::reader::Block::Heading { level, text } => {
@@ -263,7 +378,7 @@ impl RustZone {
                             instr = instr.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(sz))
+                                    .text_size(fs(sz))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(line),
                             );
@@ -312,13 +427,10 @@ impl RustZone {
                 col = col.child(
                     div()
                         .flex_shrink_0()
-                        .p_5()
-                        .rounded(r_lg())
-                        .bg(rgb(palette().raised))
+                        .pb_5()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(caption("Instructions"))
                         .child(
                             div()
                                 .text_size(fs(13.))
@@ -327,57 +439,113 @@ impl RustZone {
                         ),
                 );
             }
-
-            // 3. Submission details
-            let kv = |k: &'static str, v: String| {
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .py(px(4.))
-                    .child(caption(k))
-                    .child(
-                        div()
-                            .text_size(fs(12.))
-                            .text_color(rgb(palette().foreground))
-                            .child(v),
-                    )
-            };
-            col = col.child(
-                div()
-                    .flex_shrink_0()
-                    .px_5()
-                    .py_4()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().raised))
-                    .border_1()
-                    .border_color(tint(palette().foreground, 0x10))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .mb_1()
-                            .text_size(fs(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette().muted))
-                            .child("Submission Details"),
-                    )
-                    .child(kv("Submission type", detail.submission_type.clone()))
-                    .child(kv("Allowed files", detail.allowed_files.clone()))
-                    .child(kv("Submissions", detail.submissions_rule.clone())),
+            let rules = format!(
+                "{} · {} · {}",
+                detail.submission_type, detail.allowed_files, detail.submissions_rule
             );
+            col = col.child(
+                icon_button("submission-rules", "help", "Submission requirements")
+                    .tooltip(move |_, cx| cx.new(|_| Hint(rules.clone().into())).into()),
+            );
+            if !detail.submissions.is_empty() {
+                let mut subs_section = div().flex_shrink_0().flex().flex_col().gap_3().child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(fs(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().muted))
+                        .child(format!("Submissions · {}", detail.submissions.len())),
+                );
 
+                for (six, sub) in detail.submissions.iter().enumerate() {
+                    let sub_date = sub
+                        .submission_date
+                        .as_deref()
+                        .map(format_iso_short)
+                        .unwrap_or_default();
+                    let mut scard = div()
+                        .flex_shrink_0()
+                        .pb_4()
+                        .border_b_1()
+                        .border_color(tint(palette().foreground, 0x10))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div().flex().items_center().gap_2().child(
+                                        div()
+                                            .text_size(fs(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("Submission {}", six + 1)),
+                                    ),
+                                )
+                                .child(caption(sub_date)),
+                        );
+                    if !sub.comment_text.is_empty() {
+                        scard = scard.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(fs(12.))
+                                .text_color(rgb(palette().muted))
+                                .child(sub.comment_text.clone()),
+                        );
+                    }
+                    for f in &sub.files {
+                        let size_str = if f.size >= 1024 * 1024 {
+                            format!("{:.1} MB", f.size as f64 / (1024.0 * 1024.0))
+                        } else if f.size >= 1024 {
+                            format!("{:.1} KB", f.size as f64 / 1024.0)
+                        } else {
+                            format!("{} B", f.size)
+                        };
+                        scard = scard.child(
+                            div()
+                                .flex_shrink_0()
+                                .py_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            icon("file_text")
+                                                .size(px(13.))
+                                                .text_color(rgb(palette().blue)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(fs(12.))
+                                                .truncate()
+                                                .child(f.file_name.clone()),
+                                        ),
+                                )
+                                .child(caption(size_str)),
+                        );
+                    }
+                    subs_section = subs_section.child(scard);
+                }
+                col = col.child(subs_section);
+            }
             // 4. My Work (File Upload + Comment + Submit)
             let mut work = div()
                 .flex_shrink_0()
-                .p_5()
-                .rounded(r_lg())
-                .bg(rgb(palette().raised))
-                .border_1()
+                .pb_5()
+                .border_b_1()
                 .border_color(tint(palette().foreground, 0x14))
                 .flex()
                 .flex_col()
@@ -392,32 +560,16 @@ impl RustZone {
                             div()
                                 .text_size(fs(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("My Work"),
+                                .child(if detail.submitted {
+                                    "New submission"
+                                } else {
+                                    "Your submission"
+                                }),
                         )
                         .child(
-                            div()
-                                .id("assign-pick-files")
-                                .px_3()
-                                .py(px(6.))
-                                .rounded(r_md())
-                                .bg(rgb(palette().panel))
-                                .border_1()
-                                .border_color(tint(palette().foreground, 0x18))
-                                .hover(|s| s.border_color(tint(palette().accent, 0xaa)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_size(fs(12.))
-                                .child(
-                                    icon("paperclip")
-                                        .size(px(14.))
-                                        .text_color(rgb(palette().accent)),
-                                )
-                                .child("Add Files")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_assignment_files(cx);
-                                })),
+                            icon_button("assign-pick-files", "paperclip", "Add files").on_click(
+                                cx.listener(|this, _, _, cx| this.pick_assignment_files(cx)),
+                            ),
                         ),
                 );
 
@@ -445,7 +597,7 @@ impl RustZone {
                                 .size(px(14.))
                                 .text_color(rgb(palette().muted)),
                         )
-                        .child("Click to select files to upload")
+                        .child("Choose files")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pick_assignment_files(cx);
                         })),
@@ -555,7 +707,7 @@ impl RustZone {
                             if comment_active {
                                 "Optional comment…|".to_owned()
                             } else {
-                                "Comments (optional)…".to_owned()
+                                "Add a comment…".to_owned()
                             }
                         } else if comment_active {
                             format!("{}|", a.comment)
@@ -571,7 +723,8 @@ impl RustZone {
                         .gap_3()
                         .child(
                             crate::ui::button_icon(
-                                "assign-submit-btn", "upload",
+                                "assign-submit-btn",
+                                "upload",
                                 if a.submitting {
                                     "Submitting…"
                                 } else {
@@ -581,7 +734,9 @@ impl RustZone {
                             .bg(rgb(palette().accent))
                             .text_color(rgb(palette().background))
                             .border_color(rgb(palette().accent))
-                            .when(a.submitting || a.selected_files.is_empty(), |s| s.opacity(0.5))
+                            .when(a.submitting || a.selected_files.is_empty(), |s| {
+                                s.opacity(0.5)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit_assignment_work(cx);
                             })),
@@ -608,160 +763,12 @@ impl RustZone {
                         .child(err.clone()),
                 );
             }
-            col = col.child(work);
-
-            // 5. Past Submissions & Feedback
-            if !detail.submissions.is_empty() || detail.score.is_some() || detail.feedback_text.is_some() {
-                let mut subs_section = div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(fs(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette().muted))
-                            .child(format!("Submissions ({})", detail.submissions.len())),
-                    );
-
-                if detail.score.is_some() || detail.feedback_text.is_some() {
-                    subs_section = subs_section.child(
-                        div()
-                            .flex_shrink_0()
-                            .p_4()
-                            .rounded(r_lg())
-                            .bg(tint(palette().green, 0x14))
-                            .border_1()
-                            .border_color(tint(palette().green, 0x33))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .when_some(detail.score.clone(), |s, sc| {
-                                s.child(
-                                    div()
-                                        .text_size(fs(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette().green))
-                                        .child(format!("Score: {sc}")),
-                                )
-                            })
-                            .when_some(detail.feedback_text.clone(), |s, fb| {
-                                s.child(
-                                    div()
-                                        .text_size(fs(13.))
-                                        .line_height(fs(20.))
-                                        .child(fb),
-                                )
-                            }),
-                    );
+            if !detail.submitted || a.show_submission_form {
+                col = col.child(work);
+            } else {
+                if let Some(error) = &a.error {
+                    col = col.child(div().text_color(rgb(palette().red)).child(error.clone()));
                 }
-
-                for (six, sub) in detail.submissions.iter().enumerate() {
-                    let sub_date = sub
-                        .submission_date
-                        .as_deref()
-                        .map(format_iso_short)
-                        .unwrap_or_default();
-                    let mut scard = div()
-                        .flex_shrink_0()
-                        .p_4()
-                        .rounded(r_lg())
-                        .bg(rgb(palette().raised))
-                        .border_1()
-                        .border_color(tint(palette().foreground, 0x10))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(fs(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(format!("Submission {}", six + 1)),
-                                        )
-                                        .child(pill(
-                                            if detail.score.is_some() {
-                                                "EVALUATED"
-                                            } else {
-                                                "PENDING"
-                                            },
-                                            if detail.score.is_some() {
-                                                palette().green
-                                            } else {
-                                                palette().muted
-                                            },
-                                        )),
-                                )
-                                .child(caption(sub_date)),
-                        );
-                    if !sub.comment_text.is_empty() {
-                        scard = scard.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(fs(12.))
-                                .text_color(rgb(palette().muted))
-                                .child(sub.comment_text.clone()),
-                        );
-                    }
-                    for f in &sub.files {
-                        let size_str = if f.size >= 1024 * 1024 {
-                            format!("{:.1} MB", f.size as f64 / (1024.0 * 1024.0))
-                        } else if f.size >= 1024 {
-                            format!("{:.1} KB", f.size as f64 / 1024.0)
-                        } else {
-                            format!("{} B", f.size)
-                        };
-                        scard = scard.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_3()
-                                .py_2()
-                                .rounded(r_sm())
-                                .bg(rgb(palette().panel))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            icon("file_text")
-                                                .size(px(13.))
-                                                .text_color(rgb(palette().blue)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(fs(12.))
-                                                .truncate()
-                                                .child(f.file_name.clone()),
-                                        ),
-                                )
-                                .child(caption(size_str)),
-                        );
-                    }
-                    subs_section = subs_section.child(scard);
-                }
-                col = col.child(subs_section);
             }
         } else if let Some(err) = &a.error {
             col = col.child(
@@ -789,17 +796,17 @@ impl RustZone {
             .flex()
             .flex_col()
             .items_center()
-            .child(col.max_w(px(960.)));
+            .child(col);
 
         div()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(scroll)
+            .child(self.smooth_surface(scroll::Area::Assignment, scroll, cx))
             .into_any_element()
     }
-
 }

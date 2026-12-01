@@ -5,6 +5,7 @@ mod cache;
 mod cli;
 mod motion;
 mod office;
+mod platform;
 mod preview;
 mod reader;
 mod reader_ui;
@@ -27,6 +28,8 @@ use std::{
 };
 use theme::palette;
 use ui::{fs, icon, icon_control, r_lg, r_md, r_pill, r_sm, tint};
+
+actions!(rustzone, [QuitApp, HideApp, CloseWindow]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -130,7 +133,20 @@ pub struct AssignmentView {
     pub selected_files: Vec<PathBuf>,
     pub comment: String,
     pub editing_comment: bool,
+    pub show_submission_form: bool,
     pub scroll: ScrollHandle,
+}
+
+pub enum ContentPreview {
+    Text(String),
+    Pdf {
+        pdf_path: PathBuf,
+        pages: Vec<(Arc<RenderImage>, f32)>,
+        total: usize,
+        loading_more: bool,
+    },
+    Workbook(office::NativeOfficeDoc),
+    Error(String),
 }
 
 pub struct DocPreview {
@@ -212,7 +228,14 @@ pub struct RustZone {
     benchmark: Option<FrameProbe>,
     pub visible_rows: usize,
     pub module: Option<u64>,
+    pub content_selected: usize,
+    pub content_scroll: ScrollHandle,
+    pub content_preview_scroll: ScrollHandle,
+    pub content_preview_zoom: f32,
+    pub content_previews: HashMap<u64, ContentPreview>,
+    pub content_preview_pending: HashSet<u64>,
     pub resource_filter: Option<String>,
+    pub resource_filters_open: bool,
     pub available_kinds: Vec<String>,
     pub hidden_html_count: usize,
     pub query: String,
@@ -352,7 +375,14 @@ impl RustZone {
             }),
             visible_rows: 0,
             module: None,
+            content_selected: 0,
+            content_scroll: ScrollHandle::new(),
+            content_preview_scroll: ScrollHandle::new(),
+            content_preview_zoom: 1.0,
+            content_previews: HashMap::new(),
+            content_preview_pending: HashSet::new(),
             resource_filter: None,
+            resource_filters_open: false,
             available_kinds: Vec::new(),
             hidden_html_count: 0,
             query: String::new(),
@@ -501,14 +531,48 @@ impl RustZone {
         }
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if let Some(reader) = &self.reader
-            && !reader.is_announcement
-        {
-            self.initial_page = Some(reader.topic.topic_id);
+    pub(crate) fn drop_gpu_images(&self, images: Vec<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if images.is_empty() {
+            return;
         }
+        // Delay dropping GPU textures until the next few frames have finished presenting.
+        // GPUI 0.2's BladeAtlas::remove() destroys Vulkan VkImages immediately without
+        // waiting for in-flight command buffers or pending uploads, which triggers
+        // VK_ERROR_DEVICE_LOST on NVIDIA if called on the same frame the image was drawn.
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = cx.update(|cx| {
+                for image in images {
+                    cx.drop_image(image, None);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_doc_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.doc_preview.take() {
+            self.drop_gpu_images(prev.page_images.into_values().collect(), cx);
+        }
+    }
+
+    pub(crate) fn clear_content_previews(&mut self, cx: &mut Context<Self>) {
+        let mut images = Vec::new();
+        for (_, preview) in self.content_previews.drain() {
+            if let ContentPreview::Pdf { pages, .. } = preview {
+                images.extend(pages.into_iter().map(|(img, _)| img));
+            }
+        }
+        self.drop_gpu_images(images, cx);
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.page_cache.clear();
+        self.clear_content_previews(cx);
+        self.content_preview_pending.clear();
         let generation = self.generation;
         self.loading = true;
         self.error = None;
@@ -587,13 +651,25 @@ impl RustZone {
                                     this.year = courses.iter().filter_map(Course::year).max();
                                 }
                                 this.courses = courses;
+                                let selected_index = this.selected_index;
+                                let dashboard_scroll = this.dashboard_scroll.0.borrow().clone();
                                 this.rebuild_visible_courses();
+                                *this.dashboard_scroll.0.borrow_mut() = dashboard_scroll;
+                                if this.view != View::Courses {
+                                    this.selected_index = selected_index;
+                                }
                                 this.loading = false;
                                 this.status = format!("{} courses", this.courses.len());
                                 let requested = this.initial_course.take().and_then(|id| {
                                     this.courses.iter().find(|c| c.id == id).cloned()
                                 });
-                                if let Some(course) = requested.or_else(|| this.course.clone()) {
+                                // Refresh metadata in place. Opening the course is navigation:
+                                // it resets the tab, module, filters, and active document.
+                                if let Some(current) = &mut this.course {
+                                    if let Some(updated) = this.courses.iter().find(|c| c.id == current.id) {
+                                        *current = updated.clone();
+                                    }
+                                } else if let Some(course) = requested {
                                     this.open_course(course, cx);
                                 }
                             }
@@ -635,7 +711,8 @@ impl RustZone {
                                 this.content_cache.insert(id, Arc::clone(&toc));
                                 if this.course.as_ref().map(|c| c.id) == Some(id) {
                                     this.toc = Some(toc);
-                                    this.rebuild_rows();
+                                    this.rebuild_rows_preserving_location();
+                                    this.warm_content_selection(cx);
                                 }
                             }
                             Load::News(id, items) => {
@@ -870,7 +947,7 @@ impl RustZone {
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
-        self.doc_preview = None;
+        self.clear_doc_preview(cx);
         self.assignment = None;
         self.lightbox_image = None;
         self.view = view;
@@ -879,6 +956,8 @@ impl RustZone {
             self.toc = None;
             self.rows.clear();
             self.module = None;
+            self.clear_content_previews(cx);
+            self.content_preview_pending.clear();
         }
         if view == View::Grades {
             self.fetch_all_grades(cx);
@@ -906,7 +985,7 @@ impl RustZone {
         if tab != CourseTab::Content {
             self.save_reader_scroll();
             self.reader = None;
-            self.doc_preview = None;
+            self.clear_doc_preview(cx);
             self.assignment = None;
         }
         self.query.clear();
@@ -1217,23 +1296,20 @@ impl RustZone {
         let Some(toc) = self.toc.clone() else {
             return;
         };
-        fn find_first_unread(
-            modules: &[Module],
-            completed: &HashSet<u64>,
-        ) -> Option<Topic> {
+        fn find_first_unread(modules: &[Module]) -> Option<Topic> {
             for m in modules {
                 for t in &m.topics {
-                    if !t.is_locked && !completed.contains(&t.topic_id) {
+                    if !t.is_locked && !t.is_completed() {
                         return Some(t.clone());
                     }
                 }
-                if let Some(found) = find_first_unread(&m.modules, completed) {
+                if let Some(found) = find_first_unread(&m.modules) {
                     return Some(found);
                 }
             }
             None
         }
-        if let Some(topic) = find_first_unread(&toc.modules, &self.state.completed_topics) {
+        if let Some(topic) = find_first_unread(&toc.modules) {
             self.resource(Arc::new(topic), true, cx);
         } else {
             self.status = "All items in this course are completed!".into();
@@ -1385,10 +1461,14 @@ impl RustZone {
     }
 
     pub fn open_course(&mut self, course: Course, cx: &mut Context<Self>) {
+        self.content_selected = 0;
+        self.content_scroll.set_offset(point(px(0.), px(0.)));
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
-        self.doc_preview = None;
+        self.clear_doc_preview(cx);
+        self.clear_content_previews(cx);
+        self.content_preview_pending.clear();
         self.assignment = None;
         self.reader_history.clear();
         self.reader_forward.clear();
@@ -1421,6 +1501,7 @@ impl RustZone {
             self.fetch_course_news(id, cx);
         }
         self.rebuild_rows();
+        self.warm_content_selection(cx);
         self.loading = self.toc.is_none() && self.client.is_some();
         if !self.loading {
             self.status = format!("{} resources", self.rows.len());
@@ -1494,10 +1575,10 @@ impl RustZone {
         }
         if let Some(id) = self.initial_page.take()
             && let Some(topic) = self
-                .rows
-                .iter()
-                .find(|r| r.topic.topic_id == id)
-                .map(|r| Arc::clone(&r.topic))
+                .toc
+                .as_ref()
+                .and_then(|toc| toc.modules.iter().find_map(|module| module.find_topic(id)))
+                .map(|topic| Arc::new(topic.clone()))
         {
             self.resource(topic, true, cx);
         }
@@ -1557,6 +1638,16 @@ impl RustZone {
             if row.topic.topic_id == topic_id {
                 row.is_cached = true;
             }
+        }
+    }
+
+    fn rebuild_rows_preserving_location(&mut self) {
+        let selected = self.rows.get(self.selected_index).map(|row| row.topic.topic_id);
+        let scroll = self.resource_scroll.0.borrow().clone();
+        self.rebuild_rows();
+        *self.resource_scroll.0.borrow_mut() = scroll;
+        if let Some(index) = selected.and_then(|id| self.rows.iter().position(|row| row.topic.topic_id == id)) {
+            self.selected_index = index;
         }
     }
 
@@ -1729,10 +1820,12 @@ impl RustZone {
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
-        self.doc_preview = None;
+        self.clear_doc_preview(cx);
         self.assignment = None;
         self.course_tab = CourseTab::Content;
         self.module = id;
+        self.content_selected = 0;
+        self.content_scroll.set_offset(point(px(0.), px(0.)));
         if let Some(mid) = id {
             self.expanded.insert(mid);
             self.warm_module_description(mid, cx);
@@ -1743,6 +1836,7 @@ impl RustZone {
         self.keyboard_nav = false;
         self.navigation += 1;
         self.rebuild_rows();
+        self.warm_content_selection(cx);
         cx.notify();
     }
 
@@ -1791,14 +1885,11 @@ impl RustZone {
     pub fn open_url(&mut self, url: &str, cx: &mut Context<Self>) {
         match url::Url::parse(BASE).and_then(|base| base.join(url)) {
             Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => {
-                if std::process::Command::new("xdg-open")
-                    .arg(url.as_str())
-                    .spawn()
-                    .is_err()
-                {
-                    self.error = Some(
-                        "Could not start your browser. Check that xdg-open is installed.".into(),
-                    );
+                if platform::open_target(url.as_str()).is_err() {
+                    self.error = Some(format!(
+                        "Could not start your browser. Check that `{}` is available.",
+                        platform::open_command_name()
+                    ));
                 }
             }
             _ => {
@@ -1841,6 +1932,9 @@ impl RustZone {
             .get_existing(topic_id, &revision)
             .or_else(|| cache::cached_resource_path_with_manifest(&topic, &self.downloads));
         let is_office = office::is_native_office(&kind);
+        self.clear_doc_preview(cx);
+        self.clear_content_previews(cx);
+        self.content_preview_pending.clear();
         self.doc_preview = Some(DocPreview {
             topic: Arc::clone(&topic),
             kind: kind.clone(),
@@ -1922,7 +2016,7 @@ impl RustZone {
                     return Ok(());
                 }
                 let initial_end = total.min(preview::INITIAL_RENDER_PAGES);
-                preview::stream_pdf_pages(&pdf_path, 0, initial_end, 1640.0, |ix, img| {
+                preview::stream_pdf_pages(&pdf_path, 0, initial_end, 1280.0, |ix, img| {
                     tx.send_blocking(PreviewMsg::PdfPage(ix, img)).is_ok()
                 })?;
                 let _ = tx.send_blocking(PreviewMsg::PdfDone);
@@ -1978,12 +2072,15 @@ impl RustZone {
                                 true
                             }
                             PreviewMsg::PdfPage(ix, img) => {
-                                prev.page_images.insert(ix, img);
+                                let replaced = prev.page_images.insert(ix, img);
                                 if ix == 0 {
                                     this.status = format!(
                                         "{} ({} pages)",
                                         prev.topic.title, prev.total_pages
                                     );
+                                }
+                                if let Some(old) = replaced {
+                                    this.drop_gpu_images(vec![old], cx);
                                 }
                                 cx.notify();
                                 true
@@ -2068,6 +2165,26 @@ impl RustZone {
         }
     }
 
+    pub(crate) fn maybe_load_more_preview_pages(&mut self, cx: &mut Context<Self>) {
+        let should_load = match &self.doc_preview {
+            Some(prev)
+                if prev.office.is_none()
+                    && !prev.text_mode
+                    && !prev.loading
+                    && !prev.loading_more
+                    && prev.loaded_pages < prev.total_pages =>
+            {
+                let max_y = f32::from(prev.pdf_scroll.max_offset().height);
+                let cur_y = (-f32::from(prev.pdf_scroll.offset().y)).max(0.0);
+                max_y <= 0.0 || (max_y - cur_y) <= 900.0
+            }
+            _ => false,
+        };
+        if should_load {
+            self.load_more_preview_pages(false, cx);
+        }
+    }
+
     pub fn load_more_preview_pages(&mut self, load_all: bool, cx: &mut Context<Self>) {
         let Some(prev) = &mut self.doc_preview else {
             return;
@@ -2085,7 +2202,7 @@ impl RustZone {
         } else {
             (prev.loaded_pages + preview::PAGE_CHUNK_SIZE).min(prev.total_pages)
         };
-        let target_w = (820.0 * prev.zoom * 1.8).clamp(1200.0, 3200.0);
+        let target_w = (820.0 * prev.zoom * 1.35).clamp(1000.0, 2048.0);
         prev.loaded_pages = to_page;
         prev.loading_more = true;
         self.status = format!("Rendering pages {}–{to_page}…", from_page + 1);
@@ -2114,7 +2231,10 @@ impl RustZone {
                         }
                         match msg {
                             Some((ix, img)) => {
-                                prev.page_images.insert(ix, img);
+                                let replaced = prev.page_images.insert(ix, img);
+                                if let Some(old) = replaced {
+                                    this.drop_gpu_images(vec![old], cx);
+                                }
                                 cx.notify();
                                 true
                             }
@@ -2139,7 +2259,7 @@ impl RustZone {
     }
 
     /// Re-renders loaded PDF pages in-memory with MuPDF at the new physical pixel resolution
-    /// whenever zoom changes significantly, so zoomed text stays vector-sharp.
+    /// whenever zoom changes significantly, debounced so wheel zooming doesn't thrash VRAM.
     fn rerender_pdf_for_zoom(&mut self, cx: &mut Context<Self>) {
         let Some(prev) = &mut self.doc_preview else {
             return;
@@ -2150,15 +2270,15 @@ impl RustZone {
         if prev.loaded_pages == 0 || (prev.zoom - prev.rendered_zoom).abs() < 0.22 {
             return;
         }
-        prev.rendered_zoom = prev.zoom;
         prev.render_gen += 1;
         let render_gen = prev.render_gen;
         let topic_id = prev.topic.topic_id;
         let loaded = prev.loaded_pages;
-        let target_w = (820.0 * prev.zoom * 1.8).clamp(1100.0, 3200.0);
+        let target_zoom = prev.zoom;
+        let target_w = (820.0 * target_zoom * 1.35).clamp(1000.0, 2048.0);
         let generation = self.generation;
 
-        let page_w = (820.0 * prev.zoom).clamp(480.0, 2050.0);
+        let page_w = (820.0 * target_zoom).clamp(480.0, 2050.0);
         let scroll_y = (-f32::from(prev.pdf_scroll.offset().y)).max(0.0);
         let mut acc = 16.0f32;
         let mut center_ix = 0usize;
@@ -2173,20 +2293,42 @@ impl RustZone {
         let mut order: Vec<usize> = (0..loaded).collect();
         order.sort_by_key(|&i| i.abs_diff(center_ix));
 
-        let (tx, rx) = async_channel::unbounded::<(usize, Arc<RenderImage>)>();
-        std::thread::spawn(move || {
-            let Ok(doc) = mupdf::Document::open(pdf_path.as_path()) else {
-                return;
-            };
-            for ix in order {
-                if let Ok(img) = preview::render_page_to_gpu_image(&doc, ix, target_w)
-                    && tx.send_blocking((ix, img)).is_err()
-                {
-                    break;
-                }
-            }
-        });
         cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let still_current = this
+                .update(cx, |this, _| {
+                    if this.generation != generation {
+                        return false;
+                    }
+                    let Some(prev) = &mut this.doc_preview else {
+                        return false;
+                    };
+                    if prev.topic.topic_id != topic_id || prev.render_gen != render_gen {
+                        return false;
+                    }
+                    prev.rendered_zoom = target_zoom;
+                    true
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+
+            let (tx, rx) = async_channel::unbounded::<(usize, Arc<RenderImage>)>();
+            std::thread::spawn(move || {
+                let Ok(doc) = mupdf::Document::open(pdf_path.as_path()) else {
+                    return;
+                };
+                for ix in order {
+                    if let Ok(img) = preview::render_page_to_gpu_image(&doc, ix, target_w)
+                        && tx.send_blocking((ix, img)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
             while let Ok((ix, img)) = rx.recv().await {
                 let keep_going = this
                     .update(cx, |this, cx| {
@@ -2199,7 +2341,10 @@ impl RustZone {
                         if prev.topic.topic_id != topic_id || prev.render_gen != render_gen {
                             return false;
                         }
-                        prev.page_images.insert(ix, img);
+                        let replaced = prev.page_images.insert(ix, img);
+                        if let Some(old) = replaced {
+                            this.drop_gpu_images(vec![old], cx);
+                        }
                         cx.notify();
                         true
                     })
@@ -2218,6 +2363,7 @@ impl RustZone {
         cursor_window_pos: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
+        self.scroll_motion.remove(&scroll::Area::Preview);
         if let Some(prev) = &mut self.doc_preview {
             let old_zoom = prev.zoom;
             let new_zoom = if delta == 0.0 {
@@ -2228,7 +2374,6 @@ impl RustZone {
             if (new_zoom - old_zoom).abs() < 1e-4 {
                 return;
             }
-            let scale = new_zoom / old_zoom;
             let vp = prev.viewport_bounds.get();
             let vp_w: f32 = vp.size.width.into();
             let vp_h: f32 = vp.size.height.into();
@@ -2245,12 +2390,45 @@ impl RustZone {
                 let scroll_y = -f32::from(cur_offset.y);
                 let old_page_w = (820.0 * old_zoom).clamp(480.0, 2050.0);
                 let new_page_w = (820.0 * new_zoom).clamp(480.0, 2050.0);
+                let scale_x = new_page_w / old_page_w;
                 let old_content_w = (old_page_w + 48.0).max(vp_w);
                 let new_content_w = (new_page_w + 48.0).max(vp_w);
                 let dx_from_center = (scroll_x + ax) - (old_content_w * 0.5);
-                let new_scroll_x = ((new_content_w * 0.5) + dx_from_center * scale - ax)
+                let new_scroll_x = ((new_content_w * 0.5) + dx_from_center * scale_x - ax)
                     .clamp(0.0, (new_content_w - vp_w).max(0.0));
-                let new_scroll_y = ((scroll_y + ay) * scale - ay).max(0.0);
+
+                // Map the exact document Y coordinate under the cursor, keeping fixed
+                // top padding (16px) and inter-page gaps (20px) unscaled.
+                let doc_y = scroll_y + ay;
+                let new_doc_y = if prev.loaded_pages == 0 {
+                    doc_y * scale_x
+                } else {
+                    let mut old_top = 16.0f32;
+                    let mut new_top = 16.0f32;
+                    let mut mapped = None;
+                    for i in 0..prev.loaded_pages {
+                        let aspect = prev.page_layouts.get(i).map(|l| l.aspect).unwrap_or(1.414);
+                        let old_h = old_page_w * aspect;
+                        let new_h = new_page_w * aspect;
+                        if doc_y < old_top {
+                            mapped = Some(new_top - (old_top - doc_y));
+                            break;
+                        }
+                        if doc_y <= old_top + old_h {
+                            let frac = (doc_y - old_top) / old_h.max(1.0);
+                            mapped = Some(new_top + frac * new_h);
+                            break;
+                        }
+                        old_top += old_h + 20.0;
+                        new_top += new_h + 20.0;
+                    }
+                    mapped.unwrap_or_else(|| {
+                        let old_end = (old_top - 20.0).max(16.0);
+                        let new_end = (new_top - 20.0).max(16.0);
+                        new_end + (doc_y - old_end)
+                    })
+                };
+                let new_scroll_y = (new_doc_y - ay).max(0.0);
                 prev.pdf_scroll
                     .set_offset(point(px(-new_scroll_x), px(-new_scroll_y)));
             }
@@ -2322,9 +2500,7 @@ impl RustZone {
     }
 
     pub fn close_doc_preview(&mut self, cx: &mut Context<Self>) {
-        self.doc_preview = None;
-        self.lightbox_image = None;
-        cx.notify();
+        self.return_from_content_viewer(cx);
     }
 
     pub fn open_assignment(
@@ -2337,7 +2513,7 @@ impl RustZone {
         self.save_reader_scroll();
         self.scroll_motion.clear();
         self.reader = None;
-        self.doc_preview = None;
+        self.clear_doc_preview(cx);
         self.lightbox_image = None;
         self.assignment = Some(AssignmentView {
             course_id,
@@ -2352,6 +2528,7 @@ impl RustZone {
             selected_files: Vec::new(),
             comment: String::new(),
             editing_comment: false,
+            show_submission_form: false,
             scroll: ScrollHandle::new(),
         });
         self.navigation += 1;
@@ -2525,7 +2702,7 @@ impl RustZone {
             return;
         }
         if open && matches!(topic.kind().as_str(), "HTML" | "HTM") {
-            self.doc_preview = None;
+            self.clear_doc_preview(cx);
             self.assignment = None;
             self.read_page(topic, cx);
             return;
@@ -2560,11 +2737,7 @@ impl RustZone {
             && !revision.is_empty()
             && let Some(path) = &existing
         {
-            if std::process::Command::new("xdg-open")
-                .arg(path)
-                .spawn()
-                .is_err()
-            {
+            if platform::open_target(path).is_err() {
                 self.error = Some(format!(
                     "Saved at {}, but could not open the file.",
                     path.display()
@@ -2579,7 +2752,7 @@ impl RustZone {
         if client.is_none() {
             if let Some(path) = existing {
                 if open {
-                    let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                    let _ = platform::open_target(&path);
                 }
                 self.status = format!("Opened from offline cache: {}", path.display());
             } else {
@@ -2608,15 +2781,12 @@ impl RustZone {
                 .download_to(&topic, &target, 0o644)
                 .and_then(|()| {
                     if open {
-                        std::process::Command::new("xdg-open")
-                            .arg(&target)
-                            .spawn()
-                            .map_err(|_| {
-                                anyhow::anyhow!(
-                                    "Downloaded to {}, but could not open the file.",
-                                    target.display()
-                                )
-                            })?;
+                        platform::open_target(&target).map_err(|_| {
+                            anyhow::anyhow!(
+                                "Downloaded to {}, but could not open the file.",
+                                target.display()
+                            )
+                        })?;
                     }
                     Ok(target)
                 })
@@ -3057,7 +3227,10 @@ impl RustZone {
                         };
                         if len > 0 {
                             prev.selected_blocks = Some((0, len - 1));
-                            self.status = "Selected all items · Press Ctrl+C to copy".into();
+                            self.status = format!(
+                                "Selected all items · Press {}C to copy",
+                                platform::MOD_PREFIX
+                            );
                             cx.notify();
                             return;
                         }
@@ -3147,6 +3320,55 @@ impl RustZone {
             return;
         }
 
+        if !self.searching && !ctrl && !alt && !shift && key == "h"
+            && (self.doc_preview.is_some() || self.reader.is_some() || self.assignment.is_some())
+        {
+            self.return_from_content_viewer(cx);
+            return;
+        }
+
+        if !self.searching && !ctrl && !alt && shift && self.doc_preview.is_some() {
+            match key.as_str() {
+                "j" => {
+                    self.adjust_preview_zoom(-0.15, None, cx);
+                    return;
+                }
+                "k" => {
+                    self.adjust_preview_zoom(0.15, None, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !self.searching && !ctrl && !alt
+            && self.view == View::Course && self.course_tab == CourseTab::Content
+            && self.reader.is_none() && self.doc_preview.is_none() && self.assignment.is_none()
+            && self.state.content_view_mode == cache::ContentViewMode::Tree
+        {
+            if shift && key == "j" {
+                self.adjust_content_preview_zoom(-0.15, cx);
+                return;
+            }
+            if shift && key == "k" {
+                self.adjust_content_preview_zoom(0.15, cx);
+                return;
+            }
+            if !shift && key == "0" && (self.content_preview_zoom - 1.0).abs() > 1e-3 {
+                self.adjust_content_preview_zoom(0.0, cx);
+                return;
+            }
+        }
+
+        if !self.searching && !ctrl && !alt && !shift
+            && self.view == View::Course && self.course_tab == CourseTab::Content
+            && self.reader.is_none() && self.doc_preview.is_none() && self.assignment.is_none()
+            && self.state.content_view_mode != cache::ContentViewMode::Overview
+            && self.content_browser_key(&key, cx)
+        {
+            return;
+        }
+
         let match_step = if key == "enter" && self.searching {
             if shift { -1 } else { 1 }
         } else {
@@ -3176,6 +3398,12 @@ impl RustZone {
                     }
                 }
                 _ => {}
+            }
+            if self.view == View::Course && self.course_tab == CourseTab::Content
+                && self.state.content_view_mode != cache::ContentViewMode::Overview
+                && self.reader.is_none() && self.doc_preview.is_none() && self.assignment.is_none()
+            {
+                self.content_choose(0, cx);
             }
         } else {
             match key.as_str() {
@@ -3454,14 +3682,22 @@ impl Render for RustZone {
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .when(self.course_tab == CourseTab::Content, |s| {
+                .when(self.course_tab == CourseTab::Content
+                    && (self.state.content_view_mode != cache::ContentViewMode::Tree
+                        || (self.reader.is_none() && self.doc_preview.is_none() && self.assignment.is_none())), |s| {
                     s.child(
                         icon_control(
                             "toggle-sidebar",
                             if self.state.sidebar_open {
-                                "Hide sidebar · Ctrl+B"
+                                if cfg!(target_os = "macos") {
+                                    "Hide folders · ⌘B"
+                                } else {
+                                    "Hide folders · Ctrl+B"
+                                }
+                            } else if cfg!(target_os = "macos") {
+                                "Show folders · ⌘B"
                             } else {
-                                "Show sidebar · Ctrl+B"
+                                "Show folders · Ctrl+B"
                             },
                             icon("sidebar").size(px(15.)).text_color(rgb(
                                 if self.state.sidebar_open {
@@ -3484,30 +3720,11 @@ impl Render for RustZone {
                     )
                 })
                 .child(
-                    div()
-                        .id("breadcrumb-courses")
-                        .px_2()
-                        .py(px(5.))
-                        .rounded(r_sm())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(fs(12.))
-                        .text_color(rgb(palette().muted))
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(tint(palette().foreground, 0x0d))
-                                .text_color(rgb(palette().foreground))
-                        })
-                        .child(icon("back").size(px(14.)).text_color(rgb(palette().muted)))
-                        .child("Courses")
+                    ui::icon_button("course-home", "grid", "Courses · H")
+                        .size(px(32.))
                         .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
                 )
-                .child(
-                    icon("chevron")
-                        .size(px(12.))
-                        .text_color(rgb(palette().muted)),
-                )
+                .child(ui::v_divider(18.).mx_1())
                 .child(
                     div()
                         .text_size(fs(13.))
@@ -3525,7 +3742,7 @@ impl Render for RustZone {
                 .child(
                     div()
                         .id("brand-home")
-                        .mr_2()
+                        .mr_1()
                         .size(px(32.))
                         .rounded(r_sm())
                         .bg(tint(palette().accent, 0x1e))
@@ -3537,6 +3754,7 @@ impl Render for RustZone {
                         .child(icon("cap").size(px(17.)).text_color(rgb(palette().accent)))
                         .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
                 )
+                .child(ui::v_divider(18.).mx_1())
                 .child(
                     nav_link("nav-courses", "grid", "Courses", self.view == View::Courses)
                         .on_click(cx.listener(|this, _, _, cx| this.home(cx))),
@@ -3573,7 +3791,15 @@ impl Render for RustZone {
         };
         let active_downloads = self.downloading.len();
         let is_offline = self.client.is_none() && !self.loading;
-        let mut main = div().flex().flex_col().flex_1().min_w_0().h_full().child(
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_hidden()
+            .child(
             div()
                 .h(px(52.))
                 .flex_shrink_0()
@@ -3584,7 +3810,7 @@ impl Render for RustZone {
                 .gap_4()
                 .bg(rgb(palette().panel))
                 .border_b_1()
-                .border_color(tint(palette().foreground, 0x10))
+                .border_color(ui::divider_color())
                 .child(header_left)
                 .child(
                     div()
@@ -3726,10 +3952,16 @@ impl Render for RustZone {
                                         .text_color(rgb(palette().accent))
                                 })
                                 .tooltip(|_, cx| {
-                                    cx.new(|_| ui::Hint("Quick Jump · Ctrl+K".into())).into()
+                                    cx.new(|_| {
+                                        ui::Hint(
+                                            format!("Quick Jump · {}K", platform::MOD_PREFIX)
+                                                .into(),
+                                        )
+                                    })
+                                    .into()
                                 })
                                 .gap_2().child(icon("search").size(px(13.)))
-                                .child("Ctrl+K")
+                                .child(format!("{}K", platform::MOD_PREFIX))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.palette_open = true;
                                     this.palette_query.clear();
@@ -3737,6 +3969,7 @@ impl Render for RustZone {
                                     cx.notify();
                                 })),
                         )
+                        .child(ui::v_divider(18.).mx_1())
                         .child(
                             icon_control(
                                 "downloads",
@@ -3749,10 +3982,8 @@ impl Render for RustZone {
                             .rounded(r_md())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let path = cache::downloads_dir();
-                                let result = std::fs::create_dir_all(&path).and_then(|_| {
-                                    std::process::Command::new("xdg-open").arg(&path).spawn()?;
-                                    Ok(())
-                                });
+                                let result = std::fs::create_dir_all(&path)
+                                    .and_then(|_| platform::open_target(&path));
                                 if let Err(error) = result {
                                     this.error = Some(format!("Could not open downloads: {error}"));
                                     cx.notify();
@@ -3762,7 +3993,11 @@ impl Render for RustZone {
                         .child(
                             icon_control(
                                 "settings-btn",
-                                "Settings · Ctrl+,",
+                                if cfg!(target_os = "macos") {
+                                    "Settings · ⌘,"
+                                } else {
+                                    "Settings · Ctrl+,"
+                                },
                                 icon("settings").size(px(15.)).text_color(
                                     if self.settings_modal {
                                         rgb(palette().accent).into()
@@ -3794,7 +4029,15 @@ impl Render for RustZone {
                             })),
                         )
                         .child(
-                            icon_control("refresh", "Refresh · Ctrl+R", refresh_icon)
+                            icon_control(
+                                "refresh",
+                                if cfg!(target_os = "macos") {
+                                    "Refresh · ⌘R"
+                                } else {
+                                    "Refresh · Ctrl+R"
+                                },
+                                refresh_icon,
+                            )
                                 .size(px(32.))
                                 .rounded(r_md())
                                 .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
@@ -3897,10 +4140,11 @@ impl Render for RustZone {
                     .text_size(fs(11.))
                     .line_height(fs(20.))
                     .text_color(rgb(palette().muted))
-                    .child(
-                        "Ctrl+K  Quick Jump     / or Ctrl+F  Filter/Find     j/k or ↑/↓  Navigate     Enter  Open     d  Download     p  Pin     Ctrl+N  Study Note\n\
-                         H  Courses     D  Deadlines     A  Announcements     G  Grades     1-4  Course tabs     [/]  Prev/Next item     Ctrl+±/0  Zoom     Ctrl+R  Refresh     Q  Quit",
-                    ),
+                    .child(format!(
+                        "{m}K  Quick Jump     / or {m}F  Filter/Find     j/k or ↑/↓  Navigate     Enter  Open     d  Download     p  Pin     {m}N  Study Note\n\
+                         H  Courses     D  Deadlines     A  Announcements     G  Grades     1-4  Course tabs     [/]  Prev/Next item     {m}±/0  Zoom     {m}R  Refresh     Q  Quit",
+                        m = platform::MOD_PREFIX,
+                    )),
             );
         }
         let content: AnyElement = match self.view {
@@ -3912,26 +4156,26 @@ impl Render for RustZone {
             View::Course => self.dashboard(cx),
         };
         main = main.child(
-            div().flex().flex_col().flex_1().min_h_0().min_w_0()
+            div().flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
                 .child(content)
-                .with_animation(("view-enter", self.navigation), motion::entrance(), motion::slide),
+                .with_animation(("view-enter", self.navigation), motion::entrance(), motion::fade),
         );
         root = root.child(main);
 
         if self.palette_open {
-            root = root.child(self.palette_modal(cx));
+            root = root.child(deferred(self.palette_modal(cx)).with_priority(10));
         }
         if self.note_editor.is_some() {
-            root = root.child(self.note_modal(cx));
+            root = root.child(deferred(self.note_modal(cx)).with_priority(10));
         }
         if self.settings_modal {
-            root = root.child(self.settings_modal(cx));
+            root = root.child(deferred(self.settings_modal(cx)).with_priority(10));
         }
         if self.cookie_modal {
-            root = root.child(self.cookie_modal(cx));
+            root = root.child(deferred(self.cookie_modal(cx)).with_priority(10));
         }
         if let Some(lightbox) = self.image_lightbox(cx) {
-            root = root.child(lightbox);
+            root = root.child(deferred(lightbox).with_priority(10));
         }
 
         if !self.loading
@@ -3939,6 +4183,7 @@ impl Render for RustZone {
                 .reader
                 .as_ref()
                 .is_none_or(|r| r.document.is_some() && !r.loading)
+            && self.assignment.as_ref().is_none_or(|a| !a.loading)
             && !self.courses.is_empty()
             && let Some(probe) = &mut self.benchmark
             && !probe.reported
@@ -3952,6 +4197,8 @@ impl Render for RustZone {
                 probe.scroll_injected = true;
                 let area = if self.reader.is_some() {
                     scroll::Area::Reader
+                } else if self.assignment.is_some() {
+                    scroll::Area::Assignment
                 } else {
                     scroll::Area::Resources
                 };
@@ -3961,6 +4208,8 @@ impl Render for RustZone {
             if probe.scroll_injected {
                 let offset = if let Some(reader) = &self.reader {
                     -f32::from(reader.list.scroll_px_offset_for_scrollbar().y)
+                } else if let Some(assignment) = &self.assignment {
+                    -f32::from(assignment.scroll.offset().y)
                 } else {
                     -f32::from(self.resource_scroll.0.borrow().base_handle.offset().y)
                 };
@@ -4011,7 +4260,7 @@ impl Render for RustZone {
                     "{}",
                     serde_json::json!({
                         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
-                        "view": if self.reader.is_some() { "reader" } else if self.course.is_some() { "resources" } else { "courses" },
+                        "view": if self.reader.is_some() { "reader" } else if self.assignment.is_some() { "assignment" } else if self.course.is_some() { "resources" } else { "courses" },
                         "frames": frames.len(),
                         "mean_frame_ms": mean,
                         "valid": frames.len() >= 30,
@@ -4033,15 +4282,134 @@ impl Render for RustZone {
     }
 }
 
+const GPU_RECOVERY_ENV: &str = "RUSTZONE_GPU_RECOVERY_AT";
+const GPU_RECOVERY_COOLDOWN_SECS: u64 = 15;
+
+fn is_gpu_device_lost_message(message: &str) -> bool {
+    message.starts_with("GPU has crashed")
+}
+
+fn should_auto_recover_gpu(
+    now_secs: u64,
+    previous_recovery_secs: Option<u64>,
+    probe_active: bool,
+) -> bool {
+    if probe_active {
+        return false;
+    }
+    previous_recovery_secs
+        .is_none_or(|prev| now_secs.saturating_sub(prev) >= GPU_RECOVERY_COOLDOWN_SECS)
+}
+
+fn configure_gpu_defaults() {
+    // GPUI's Blade renderer defaults to 4x MSAA for path rasterization, which allocates a
+    // full-window MSAA render target and can trigger Vulkan GPU hangs/VRAM pressure on Linux.
+    // Call before spawning any threads so mutating process env is sound.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ZED_PATH_SAMPLE_COUNT").is_none() {
+        // SAFETY: Called at the very beginning of `main()` while the process is single-threaded.
+        unsafe {
+            std::env::set_var("ZED_PATH_SAMPLE_COUNT", "1");
+        }
+    }
+}
+
+fn install_gpu_crash_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let log_path = cache::state_dir().join("last-crash.log");
+        let _ = std::fs::write(
+            &log_path,
+            format!("panic at {loc}: {message}\n{info}\n"),
+        );
+        if !is_gpu_device_lost_message(message) {
+            default_hook(info);
+            return;
+        }
+
+        eprintln!(
+            "RustZone: Vulkan device lost ({message}). Stopping before GPUI unwind cleanup aborts."
+        );
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev_secs = std::env::var(GPU_RECOVERY_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let probe_active = std::env::var_os("RUSTZONE_FRAME_PROBE").is_some();
+
+        #[cfg(unix)]
+        if should_auto_recover_gpu(now_secs, prev_secs, probe_active)
+            && let Ok(exe) = std::env::current_exe()
+        {
+            use std::os::unix::process::CommandExt;
+            eprintln!("RustZone: Restarting with a fresh Vulkan context…");
+            let err = std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .env(GPU_RECOVERY_ENV, now_secs.to_string())
+                .exec();
+            eprintln!("RustZone: Auto-restart failed: {err}");
+        }
+
+        std::process::exit(1);
+    }));
+}
+
 fn main() -> anyhow::Result<()> {
+    configure_gpu_defaults();
     startup::init();
     let options = match cli::parse_and_maybe_run()? {
         cli::CliAction::Exit => return Ok(()),
         cli::CliAction::RunGui(options) => options,
     };
+    install_gpu_crash_hook();
     Application::new()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            cx.on_action(|_: &QuitApp, cx| {
+                auth::cleanup_stale_auth_browsers(&auth::auth_profile_dir());
+                cx.quit();
+            });
+            cx.on_action(|_: &HideApp, cx| cx.hide());
+            cx.on_action(|_: &CloseWindow, cx| {
+                if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+            #[cfg(target_os = "macos")]
+            {
+                cx.bind_keys([
+                    KeyBinding::new("cmd-q", QuitApp, None),
+                    KeyBinding::new("cmd-h", HideApp, None),
+                    KeyBinding::new("cmd-w", CloseWindow, None),
+                ]);
+                cx.set_menus(vec![
+                    Menu {
+                        name: "RustZone".into(),
+                        items: vec![
+                            MenuItem::action("Hide RustZone", HideApp),
+                            MenuItem::separator(),
+                            MenuItem::action("Quit RustZone", QuitApp),
+                        ],
+                    },
+                    Menu {
+                        name: "File".into(),
+                        items: vec![MenuItem::action("Close Window", CloseWindow)],
+                    },
+                ]);
+            }
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     auth::cleanup_stale_auth_browsers(&auth::auth_profile_dir());
@@ -4075,4 +4443,34 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod gpu_recovery_tests {
+    use super::{GPU_RECOVERY_COOLDOWN_SECS, is_gpu_device_lost_message, should_auto_recover_gpu};
+
+    #[test]
+    fn matches_blade_gpu_crash_messages() {
+        assert!(is_gpu_device_lost_message(
+            "GPU has crashed, and no debug information is available."
+        ));
+        assert!(is_gpu_device_lost_message("GPU has crashed in main"));
+        assert!(!is_gpu_device_lost_message("index out of bounds"));
+    }
+
+    #[test]
+    fn enforces_gpu_recovery_cooldown_and_probe_guard() {
+        assert!(should_auto_recover_gpu(1000, None, false));
+        assert!(!should_auto_recover_gpu(1000, None, true));
+        assert!(!should_auto_recover_gpu(
+            1000 + GPU_RECOVERY_COOLDOWN_SECS - 1,
+            Some(1000),
+            false
+        ));
+        assert!(should_auto_recover_gpu(
+            1000 + GPU_RECOVERY_COOLDOWN_SECS,
+            Some(1000),
+            false
+        ));
+    }
 }

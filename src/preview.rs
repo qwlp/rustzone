@@ -7,14 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
 };
 
-static LIBREOFFICE_LOCK: Mutex<()> = Mutex::new(());
+static DECKCRAFT_FONTS_INIT: OnceLock<()> = OnceLock::new();
 
-pub const INITIAL_RENDER_PAGES: usize = 40;
-pub const PAGE_CHUNK_SIZE: usize = 40;
+pub const INITIAL_RENDER_PAGES: usize = 3;
+pub const PAGE_CHUNK_SIZE: usize = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PdfWord {
@@ -81,28 +80,8 @@ impl PdfPageLayout {
 pub fn is_previewable(kind: &str) -> bool {
     matches!(
         kind,
-        "PDF" | "DOCX" | "DOC" | "PPTX" | "PPT" | "XLSX" | "XLS" | "ODT" | "ODP" | "ODS"
+        "PDF" | "DOCX" | "DOC" | "PPTX" | "PPT" | "XLSX" | "XLS" | "ODT" | "ODS" | "RTF"
     )
-}
-
-fn find_bin(names: &[&str]) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    for name in names {
-        let fixed = PathBuf::from("/usr/bin").join(name);
-        if fixed.is_file() {
-            return Some(fixed);
-        }
-    }
-    None
 }
 
 pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
@@ -120,8 +99,56 @@ pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
         .join(format!("{topic_id}-{safe_rev}"))
 }
 
+fn ensure_deckcraft_fonts() {
+    DECKCRAFT_FONTS_INIT.get_or_init(|| {
+        let _ = deckcraft_fonts::FontDb::global().load_system_fonts();
+    });
+}
+
+fn convert_document_to_pdf_bytes(bytes: &[u8], kind: &str) -> Result<Vec<u8>> {
+    match kind {
+        "DOCX" => {
+            let doc = wordcraft_docx::read(bytes)
+                .map_err(|e| anyhow::anyhow!("Could not read DOCX document: {e}"))?;
+            wordcraft_pdf::export(&doc, &wordcraft_pdf::PdfOptions::default())
+                .map_err(|e| anyhow::anyhow!("Could not export DOCX to PDF: {e}"))
+        }
+        "DOC" => {
+            let doc = wordcraft_docbin::read(bytes)
+                .map_err(|e| anyhow::anyhow!("Could not read legacy DOC document: {e}"))?;
+            wordcraft_pdf::export(&doc, &wordcraft_pdf::PdfOptions::default())
+                .map_err(|e| anyhow::anyhow!("Could not export DOC to PDF: {e}"))
+        }
+        "ODT" | "RTF" => {
+            let ext = kind.to_ascii_lowercase();
+            let doc = wordcraft_formats::import(&ext, bytes)
+                .context(format!("Unsupported document format: {kind}"))?
+                .map_err(|e| anyhow::anyhow!("Could not read {kind} document: {e}"))?;
+            wordcraft_pdf::export(&doc, &wordcraft_pdf::PdfOptions::default())
+                .map_err(|e| anyhow::anyhow!("Could not export {kind} to PDF: {e}"))
+        }
+        "PPTX" => {
+            ensure_deckcraft_fonts();
+            let pres = deckcraft_pptx::import(bytes)
+                .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?;
+            deckcraft_pdf::export(&pres, &deckcraft_pdf::PdfOptions::default())
+                .map_err(|e| anyhow::anyhow!("Could not export PPTX to PDF: {e}"))
+        }
+        "PPT" => {
+            ensure_deckcraft_fonts();
+            let pres = deckcraft_ppt::import(bytes)
+                .map_err(|e| anyhow::anyhow!("Could not read legacy PPT presentation: {e}"))?;
+            deckcraft_pdf::export(&pres, &deckcraft_pdf::PdfOptions::default())
+                .map_err(|e| anyhow::anyhow!("Could not export PPT to PDF: {e}"))
+        }
+        _ => bail!(
+            "Inline preview is not supported for {kind} files. Use Open externally instead."
+        ),
+    }
+}
+
 /// Ensures we have a local PDF file for the given source (returning `source` directly for PDFs,
-/// or converting Word/PowerPoint on the fly via warm LibreOffice and caching `converted.pdf`).
+/// or converting Word/PowerPoint in-process via WordCraft/DeckCraft and caching `converted.pdf`).
 pub fn ensure_pdf_path(
     source: &Path,
     topic_id: u64,
@@ -141,59 +168,26 @@ pub fn ensure_pdf_path(
         return Ok(converted_pdf);
     }
 
-    let soffice = find_bin(&["soffice", "libreoffice"]).context(
-        "LibreOffice (`soffice`) is required to preview Word/PowerPoint documents.",
-    )?;
+    let bytes =
+        fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
+    let pdf_bytes = convert_document_to_pdf_bytes(&bytes, kind)?;
+
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let lo_tmp = previews_root.join(format!("lo-{}-{unique}", std::process::id()));
-    crate::api::private_dir(&lo_tmp)?;
+    let tmp_pdf = target_dir.join(format!("converted.pdf.tmp-{}-{unique}", std::process::id()));
+    if let Err(err) = fs::write(&tmp_pdf, &pdf_bytes)
+        .and_then(|()| fs::rename(&tmp_pdf, &converted_pdf))
+    {
+        let _ = fs::remove_file(&tmp_pdf);
+        return Err(err).context("Could not cache converted PDF");
+    }
 
-    let res = (|| -> Result<PathBuf> {
-        let lo_profile = cache::cache_dir().join("lo-profile");
-        crate::api::private_dir(&lo_profile)?;
-        let _guard = LIBREOFFICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let status = Command::new(soffice)
-            .arg("--headless")
-            .arg("--nologo")
-            .arg("--nodefault")
-            .arg("--nofirststartwizard")
-            .arg("--norestore")
-            .arg(format!("-env:UserInstallation=file://{}", lo_profile.display()))
-            .arg("--convert-to")
-            .arg("pdf")
-            .arg("--outdir")
-            .arg(&lo_tmp)
-            .arg(source)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("Failed to run LibreOffice headless conversion")?;
-        drop(_guard);
-        if !status.success() {
-            bail!("LibreOffice could not convert this {kind} file to PDF.");
-        }
-        let produced = fs::read_dir(&lo_tmp)?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            })
-            .context("LibreOffice did not produce a PDF preview.")?;
-        fs::copy(&produced, &converted_pdf).context("Could not cache converted PDF")?;
-        if cache_limit_mb > 0 {
-            let _ = cache::enforce_preview_cache_limit(cache_limit_mb * 1024 * 1024);
-        }
-        Ok(converted_pdf)
-    })();
-
-    let _ = fs::remove_dir_all(&lo_tmp);
-    res
+    if cache_limit_mb > 0 {
+        let _ = cache::enforce_preview_cache_limit(cache_limit_mb * 1024 * 1024);
+    }
+    Ok(converted_pdf)
 }
 
 /// Extracts all page aspect ratios, normalized word bounding boxes, and clickable links in-process
@@ -368,5 +362,20 @@ mod tests {
             layout.hit_link(0.2, 0.22).map(|l| l.uri.as_str()),
             Some("https://example.com")
         );
+    }
+
+    #[test]
+    fn converts_rtf_in_process_to_readable_pdf() {
+        let rtf = br"{\rtf1\ansi Hello RustZone Preview}";
+        let pdf_bytes = convert_document_to_pdf_bytes(rtf, "RTF").unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        let tmp = std::env::temp_dir().join(format!("rustzone-rtf-test-{}.pdf", std::process::id()));
+        fs::write(&tmp, &pdf_bytes).unwrap();
+        let (pages, layouts) = inspect_pdf_layouts(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(pages, 1);
+        assert!(layouts[0].plain_text().contains("RustZone"));
     }
 }
