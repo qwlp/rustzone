@@ -1,8 +1,8 @@
 [package]
 name = "rustzone"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
-description = "A native GPUI student client for DMU LearningZone"
+description = "A native Rune student client for DMU LearningZone"
 license = "MIT"
 repository = "https://github.com/qwlp/rustzone"
 
@@ -14,7 +14,7 @@ deckcraft-fonts = { git = "https://github.com/storytold/deckcraft", rev = "8413f
 deckcraft-pdf = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
 deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
 deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
-gpui = "0.2.2"
+rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", features = ["native-file-dialog"] }
 html5ever = "0.27"
 image = { version = "0.25", default-features = false }
 markup5ever_rcdom = "0.3"
@@ -34,13 +34,21 @@ debug = 0
 [profile.release]
 opt-level = 3
 debug = 0
-lto = "thin"
+lto = false
 strip = "symbols"
 codegen-units = 16
 
 [patch.crates-io]
-# GPUI's tar dependency still uses xattr 0.2; libc removed its Linux ENOATTR alias.
-xattr = { path = "vendor/xattr" }
+# Rune's required workspace patches (must match the exact Rune rev above).
+winit = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
 # Required by wordcraft-pdf / deckcraft-pdf (craft-pdf uses storytold's patched krilla,
 # and deckcraft-fonts uses storytold's epaint_default_fonts 0.37 for its last-resort fallback).
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }

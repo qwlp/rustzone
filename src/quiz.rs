@@ -1,0 +1,1511 @@
+//! Native Brightspace (D2L) Quiz client: metadata, attempt discovery, HTML question parser,
+//! instant auto-save (`quiz_attempt_save_auto.d2l`), and submission.
+use crate::api::{BASE, Client, strip_html_plain};
+use anyhow::{Context, Result, anyhow, ensure};
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static HIT_CODE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuizAvailability {
+    Open,
+    NotYetOpen,
+    Closed,
+    Inactive,
+    NoAttemptsLeft,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizListItem {
+    pub course_id: u64,
+    pub quiz_id: u64,
+    pub name: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub due_date: Option<String>,
+    pub time_limit_minutes: Option<u32>,
+    pub attempts_allowed: Option<u32>,
+    pub unlimited_attempts: bool,
+    pub requires_password: bool,
+    pub availability: QuizAvailability,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizAttemptRecord {
+    pub attempt_id: u64,
+    pub label: String,
+    pub score: String,
+    pub in_progress: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizResultOption {
+    pub label: String,
+    pub selected: bool,
+    pub is_multi: bool,
+    pub correct_mark: Option<bool>,
+    pub is_expected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizResultMatch {
+    pub choice_num: String,
+    pub choice_label: String,
+    pub prompt: String,
+    pub correct: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizResultQuestion {
+    pub number: usize,
+    pub score: String,
+    pub prompt: String,
+    pub prompt_doc: Option<std::sync::Arc<crate::reader::Document>>,
+    pub options: Vec<QuizResultOption>,
+    pub matches: Vec<QuizResultMatch>,
+    pub answers: Vec<String>,
+    pub feedback: Option<String>,
+    pub correct: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizAttemptResult {
+    pub course_id: u64,
+    pub quiz_id: u64,
+    pub attempt_id: u64,
+    pub attempt_label: String,
+    pub written: String,
+    pub attempt_score: String,
+    pub overall_grade: String,
+    pub questions: Vec<QuizResultQuestion>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizSummary {
+    pub course_id: u64,
+    pub quiz_id: u64,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub due_date: Option<String>,
+    pub time_limit_minutes: Option<u32>,
+    pub attempts_allowed: Option<u32>,
+    pub unlimited_attempts: bool,
+    pub in_progress_attempt_id: Option<u64>,
+    pub completed_attempts: usize,
+    pub attempts: Vec<QuizAttemptRecord>,
+    pub overall_grade: Option<String>,
+    pub requires_password: bool,
+    pub availability: QuizAvailability,
+    pub can_take: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionKind {
+    SingleChoice,
+    MultiChoice,
+    TextInput,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizOption {
+    pub input_name: String,
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizQuestion {
+    pub number: usize,
+    pub object_id: String,
+    pub tid: String,
+    pub tvid: String,
+    pub points: String,
+    pub prompt: String,
+    pub prompt_doc: Option<std::sync::Arc<crate::reader::Document>>,
+    pub kind: QuestionKind,
+    pub options: Vec<QuizOption>,
+    pub text_input_name: Option<String>,
+    pub selected_values: Vec<String>,
+    pub text_answer: String,
+    pub saved: bool,
+    pub flagged: bool,
+    pub eliminated: HashSet<String>,
+}
+
+impl QuizQuestion {
+    pub fn is_answered(&self) -> bool {
+        match self.kind {
+            QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
+                !self.selected_values.is_empty()
+            }
+            QuestionKind::TextInput => !self.text_answer.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizPageData {
+    pub course_id: u64,
+    pub quiz_id: u64,
+    pub attempt_id: u64,
+    pub page: usize,
+    pub total_pages: usize,
+    pub questions: Vec<QuizQuestion>,
+    pub hidden_fields: Vec<(String, String)>,
+    pub xsrf_token: String,
+    pub hit_code_seed: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuizListResponse {
+    #[serde(default)]
+    objects: Vec<QuizApiDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuizApiDetail {
+    #[serde(default)]
+    quiz_id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    end_date: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default = "default_true")]
+    is_active: bool,
+    #[serde(default)]
+    description: Option<QuizRichWrapper>,
+    #[serde(default)]
+    instructions: Option<QuizRichWrapper>,
+    #[serde(default)]
+    submission_time_limit: Option<QuizTimeLimit>,
+    #[serde(default)]
+    attempts_allowed: Option<QuizAttemptsAllowed>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuizRichWrapper {
+    #[serde(default)]
+    text: Option<crate::api::RichTextField>,
+    #[serde(default)]
+    is_displayed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuizTimeLimit {
+    #[serde(default)]
+    is_enforced: bool,
+    #[serde(default)]
+    time_limit_value: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct QuizAttemptsAllowed {
+    #[serde(default)]
+    is_unlimited: bool,
+    #[serde(default)]
+    number_of_attempts_allowed: Option<u32>,
+}
+
+impl Client {
+    /// Fetches the list of all quizzes in a course from the LE API.
+    pub fn course_quizzes(&self, course_id: u64) -> Result<Vec<QuizListItem>> {
+        let resp: QuizListResponse = self
+            .json(&format!("/d2l/api/le/{}/{course_id}/quizzes/", self.le))
+            .with_context(|| format!("Could not load quizzes for course {course_id}"))?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut items = Vec::with_capacity(resp.objects.len());
+        for d in resp.objects {
+            let start_unix = d
+                .start_date
+                .as_deref()
+                .and_then(crate::api::parse_iso_unix);
+            let end_unix = d.end_date.as_deref().and_then(crate::api::parse_iso_unix);
+            let availability = if !d.is_active {
+                QuizAvailability::Inactive
+            } else if start_unix.is_some_and(|s| now_unix > 0 && now_unix < s) {
+                QuizAvailability::NotYetOpen
+            } else if end_unix.is_some_and(|e| now_unix > 0 && now_unix > e) {
+                QuizAvailability::Closed
+            } else {
+                QuizAvailability::Open
+            };
+            let time_limit_minutes = d
+                .submission_time_limit
+                .filter(|t| t.is_enforced && t.time_limit_value > 0)
+                .map(|t| t.time_limit_value);
+            let (unlimited_attempts, attempts_allowed) = d
+                .attempts_allowed
+                .map(|a| (a.is_unlimited, a.number_of_attempts_allowed))
+                .unwrap_or((false, Some(1)));
+            items.push(QuizListItem {
+                course_id,
+                quiz_id: d.quiz_id,
+                name: d.name.trim().to_owned(),
+                start_date: d.start_date,
+                end_date: d.end_date,
+                due_date: d.due_date,
+                time_limit_minutes,
+                attempts_allowed,
+                unlimited_attempts,
+                requires_password: d.password.as_deref().is_some_and(|p| !p.is_empty()),
+                availability,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Loads detailed results for a submitted quiz attempt (`quiz_submissions_attempt.d2l`).
+    pub fn quiz_attempt_result(
+        &self,
+        course_id: u64,
+        quiz_id: u64,
+        attempt_id: u64,
+    ) -> Result<QuizAttemptResult> {
+        let html = self.get_text(&format!(
+            "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?isprv=&qi={quiz_id}&ai={attempt_id}&isInPopup=0&cfql=0&fromQB=0&fromSubmissionsList=1&ou={course_id}"
+        ))?;
+        Ok(parse_attempt_result_html(&html, course_id, quiz_id, attempt_id))
+    }
+
+    /// Fetches quiz metadata from the LE API plus attempt state from `quiz_submissions.d2l`
+    /// and `quiz_summary.d2l`.
+    pub fn quiz_summary(&self, course_id: u64, quiz_id: u64) -> Result<QuizSummary> {
+        let detail: QuizApiDetail = self
+            .json(&format!("/d2l/api/le/{}/{course_id}/quizzes/{quiz_id}", self.le))
+            .with_context(|| format!("Could not load quiz {quiz_id}"))?;
+
+        let summary_html = self
+            .get_text(&format!(
+                "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
+            ))
+            .unwrap_or_default();
+
+        let submissions_html = self
+            .get_text(&format!(
+                "/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz_id}&ou={course_id}"
+            ))
+            .unwrap_or_default();
+
+        let in_progress = summary_html.contains("in progress")
+            || summary_html.contains("Continue Quiz");
+        let (mut attempts, overall_grade) = parse_submissions_html(&submissions_html);
+        let attempt_ids = extract_attempt_ids(&submissions_html);
+        let in_progress_attempt_id = if in_progress {
+            attempt_ids.last().copied()
+        } else {
+            None
+        };
+        if let Some(ip_id) = in_progress_attempt_id
+            && let Some(rec) = attempts.iter_mut().find(|a| a.attempt_id == ip_id)
+        {
+            rec.in_progress = true;
+        }
+        let completed_attempts = if in_progress {
+            attempt_ids.len().saturating_sub(1)
+        } else {
+            attempt_ids.len()
+        };
+
+        let description = detail
+            .description
+            .filter(|d| d.is_displayed)
+            .and_then(|d| d.text)
+            .map(|r| {
+                if !r.text.trim().is_empty() {
+                    r.text.trim().to_owned()
+                } else {
+                    strip_html_plain(&r.html)
+                }
+            })
+            .unwrap_or_default();
+
+        let instructions = detail
+            .instructions
+            .filter(|d| d.is_displayed)
+            .and_then(|d| d.text)
+            .map(|r| {
+                if !r.text.trim().is_empty() {
+                    r.text.trim().to_owned()
+                } else {
+                    strip_html_plain(&r.html)
+                }
+            })
+            .unwrap_or_default();
+
+        let time_limit_minutes = detail
+            .submission_time_limit
+            .filter(|t| t.is_enforced && t.time_limit_value > 0)
+            .map(|t| t.time_limit_value);
+
+        let (unlimited_attempts, attempts_allowed) = detail
+            .attempts_allowed
+            .map(|a| (a.is_unlimited, a.number_of_attempts_allowed))
+            .unwrap_or((false, Some(1)));
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let start_unix = detail
+            .start_date
+            .as_deref()
+            .and_then(crate::api::parse_iso_unix);
+        let end_unix = detail
+            .end_date
+            .as_deref()
+            .and_then(crate::api::parse_iso_unix);
+        let server_blocks_start = summary_html.contains("var canTakeQuiz = false")
+            || summary_html.contains("canTakeQuiz = false");
+
+        let availability = if in_progress {
+            QuizAvailability::Open
+        } else if !detail.is_active {
+            QuizAvailability::Inactive
+        } else if start_unix.is_some_and(|s| now_unix > 0 && now_unix < s) {
+            QuizAvailability::NotYetOpen
+        } else if end_unix.is_some_and(|e| now_unix > 0 && now_unix > e) {
+            QuizAvailability::Closed
+        } else if !unlimited_attempts
+            && attempts_allowed.is_some_and(|max| completed_attempts >= max as usize)
+        {
+            QuizAvailability::NoAttemptsLeft
+        } else if server_blocks_start {
+            QuizAvailability::Closed
+        } else {
+            QuizAvailability::Open
+        };
+        let can_take = availability == QuizAvailability::Open;
+
+        Ok(QuizSummary {
+            course_id,
+            quiz_id,
+            name: detail.name.trim().to_owned(),
+            description,
+            instructions,
+            start_date: detail.start_date,
+            end_date: detail.end_date,
+            due_date: detail.due_date,
+            time_limit_minutes,
+            attempts_allowed,
+            unlimited_attempts,
+            in_progress_attempt_id,
+            completed_attempts,
+            attempts,
+            overall_grade,
+            requires_password: detail.password.as_deref().is_some_and(|p| !p.is_empty()),
+            availability,
+            can_take,
+        })
+    }
+
+    /// Loads (or starts) an active quiz attempt page and parses its questions.
+    pub fn quiz_load_page(
+        &self,
+        course_id: u64,
+        quiz_id: u64,
+        attempt_id: Option<u64>,
+        page: usize,
+    ) -> Result<QuizPageData> {
+        let ai = match attempt_id {
+            Some(id) => id,
+            None => {
+                // 1. Try quiz_start_process_auto.d2l directly first (works if already in progress).
+                let proc_url = format!(
+                    "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l?ou={course_id}&isprv=&qi={quiz_id}&dnb=0&cfql=0&fromQB=0&inProgress=0&cft=&d2l_body_type=3"
+                );
+                let proc_html = self.get_text(&proc_url).unwrap_or_default();
+                let mut found = extract_goto_attempt_id(&proc_html)
+                    .or_else(|| extract_attempt_ids(&proc_html).last().copied());
+
+                // 2. If no attempt exists yet, POST the quiz_summary.d2l Start Quiz form
+                //    (multipart/form-data + Brightspace hitCode + xsrf) to create the attempt.
+                if found.is_none() {
+                    let summary_path = format!(
+                        "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
+                    );
+                    if let Ok(summary_html) = self.get_text(&summary_path) {
+                        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+                        for (k, v) in extract_hidden_inputs(&summary_html) {
+                            fields.entry(k).or_default().push(v);
+                        }
+                        let xsrf = extract_xsrf(&summary_html).unwrap_or_default();
+                        let seed = extract_hit_code_seed(&summary_html);
+                        let in_progress_flag = if summary_html.contains("Continue Quiz") {
+                            "true"
+                        } else {
+                            "false"
+                        };
+                        fields.insert("d2l_action".into(), vec!["Custom".into()]);
+                        fields.insert("d2l_actionparam".into(), vec!["1".into()]);
+                        fields.insert("d2l_hitCode".into(), vec![next_hit_code(&seed)]);
+                        fields.insert("cfql".into(), vec!["0".into()]);
+                        fields.insert("inProgress".into(), vec![in_progress_flag.into()]);
+                        if !xsrf.is_empty() {
+                            fields.insert("d2l_referrer".into(), vec![xsrf]);
+                        }
+                        let (ct, body) = encode_multipart(&fields);
+                        if let Ok(mut resp) = self
+                            .agent
+                            .post(&format!("{BASE}{summary_path}"))
+                            .header("Cookie", &self.cookie)
+                            .header("Origin", BASE)
+                            .header("Referer", &format!("{BASE}{summary_path}"))
+                            .header("Content-Type", &ct)
+                            .send(&body[..])
+                        {
+                            if let Some(loc) = resp
+                                .headers()
+                                .get("location")
+                                .and_then(|h| h.to_str().ok())
+                                .map(ToOwned::to_owned)
+                            {
+                                found = extract_attempt_ids(&loc).last().copied();
+                                if found.is_none() && !loc.contains("/d2l/error/") {
+                                    // Follow quiz_start_frame_auto.d2l -> quiz_start_iframe_2_auto.d2l
+                                    if let Ok(frame_html) = self.get_text(&loc) {
+                                        found = extract_goto_attempt_id(&frame_html);
+                                        if found.is_none()
+                                            && let Some(iframe_src) = extract_iframe_src(
+                                                &frame_html,
+                                                "quiz_start_iframe_2_auto.d2l",
+                                            )
+                                        {
+                                            let _ = self.get_text(&iframe_src);
+                                        }
+                                    }
+                                }
+                            } else if let Ok(txt) = resp.body_mut().read_to_string() {
+                                found = extract_goto_attempt_id(&txt)
+                                    .or_else(|| extract_attempt_ids(&txt).last().copied());
+                            }
+                        }
+                    }
+                    // After starting, fetch quiz_start_process_auto.d2l (creates attempt & returns GoToAttemptQuizAuto)
+                    if found.is_none() {
+                        let proc2 = self.get_text(&proc_url).unwrap_or_default();
+                        found = extract_goto_attempt_id(&proc2)
+                            .or_else(|| extract_attempt_ids(&proc2).last().copied());
+                    }
+                    if found.is_none() {
+                        found = self
+                            .get_text(&format!(
+                                "/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz_id}&ou={course_id}"
+                            ))
+                            .ok()
+                            .and_then(|subs| extract_attempt_ids(&subs).last().copied());
+                    }
+                }
+
+                found.ok_or_else(|| {
+                    anyhow!(
+                        "Could not start quiz attempt automatically. Use 'Open in Browser' to start the attempt, then return here."
+                    )
+                })?
+            }
+        };
+
+        let page = page.max(1);
+        let html = self.get_text(&format!(
+            "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou={course_id}&isprv=&impcf=&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=1&cft=&pg={page}&d2l_body_type=3"
+        ))?;
+
+        let mut parsed = parse_quiz_page_html(&html, course_id, quiz_id, ai, page);
+        if parsed.questions.is_empty() {
+            return Err(anyhow!(
+                "No interactive questions found on page {page}. This quiz may require browser-only components."
+            ));
+        }
+        // Check infoFrame for total pages if > 1
+        if let Ok(info_html) = self.get_text(&format!(
+            "/d2l/lms/quizzing/user/attempt/quiz_attempt_info_auto.d2l?ou={course_id}&isprv=&pg={page}&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&cft=&d2l_body_type=3"
+        )) {
+            let max_pg = extract_max_page(&info_html);
+            if max_pg > parsed.total_pages {
+                parsed.total_pages = max_pg;
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Saves answers on the current quiz page via Brightspace's native JSON auto-save endpoint.
+    /// Pass `question_ix = Some(i)` for single-question auto-save (`actionParam = "3,pg,tid,tvid,num"`),
+    /// or `None` for save-all (`"1,pg,pg,"`) / submit (`"5,pg"`).
+    pub fn quiz_save_page(
+        &self,
+        data: &QuizPageData,
+        question_ix: Option<usize>,
+        submit_action: bool,
+    ) -> Result<()> {
+        let mut fields: HashMap<String, Vec<String>> = HashMap::new();
+        for (k, v) in &data.hidden_fields {
+            fields.entry(k.clone()).or_default().push(v.clone());
+        }
+        let action_param = if submit_action {
+            format!("5,{}", data.page)
+        } else if let Some(q) = question_ix.and_then(|i| data.questions.get(i))
+            && !q.tid.is_empty()
+            && !q.tvid.is_empty()
+        {
+            format!("3,{},{},{},{}", data.page, q.tid, q.tvid, q.number)
+        } else {
+            format!("1,{},{},", data.page, data.page)
+        };
+
+        fields.insert("d2l_action".into(), vec!["Update".into()]);
+        fields.insert("d2l_actionparam".into(), vec![action_param]);
+        fields.insert("d2l_hitCode".into(), vec![next_hit_code(&data.hit_code_seed)]);
+        fields.insert("d2l_fetch".into(), vec!["1".into()]);
+        if !data.xsrf_token.is_empty() {
+            fields.insert("d2l_referrer".into(), vec![data.xsrf_token.clone()]);
+        }
+
+        // Add current answers
+        for q in &data.questions {
+            match q.kind {
+                QuestionKind::SingleChoice => {
+                    if let Some(opt) = q.options.first()
+                        && let Some(val) = q.selected_values.first()
+                    {
+                        fields.insert(opt.input_name.clone(), vec![val.clone()]);
+                    }
+                }
+                QuestionKind::MultiChoice => {
+                    for opt in &q.options {
+                        if q.selected_values.contains(&opt.value) {
+                            fields
+                                .entry(opt.input_name.clone())
+                                .or_default()
+                                .push(opt.value.clone());
+                        }
+                    }
+                }
+                QuestionKind::TextInput => {
+                    if let Some(name) = &q.text_input_name {
+                        fields.insert(name.clone(), vec![q.text_answer.clone()]);
+                    }
+                }
+            }
+        }
+
+        let (ct, body) = encode_multipart(&fields);
+        let url = format!(
+            "{BASE}/d2l/lms/quizzing/user/attempt/quiz_attempt_save_auto.d2l?d2l_body_type=1&ou={}&fromQB=0",
+            data.course_id
+        );
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header("Cookie", &self.cookie)
+            .header("Origin", BASE)
+            .header("Content-Type", &ct)
+            .header(
+                "Referer",
+                &format!(
+                    "{BASE}/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou={}&qi={}&ai={}&pg={}",
+                    data.course_id, data.quiz_id, data.attempt_id, data.page
+                ),
+            )
+            .send(&body[..])
+            .context("Failed to save quiz responses")?;
+
+        let status = resp.status().as_u16();
+        let loc = resp
+            .headers()
+            .get("location")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        ensure!(
+            (200..=299).contains(&status),
+            "Quiz save failed (HTTP {status}{})",
+            if loc.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {loc}")
+            }
+        );
+        if let Ok(text) = resp.body_mut().read_to_string()
+            && text.trim_start().starts_with('{')
+            && text.contains("\"success\":false")
+        {
+            return Err(anyhow!("LearningZone rejected the save response"));
+        }
+        Ok(())
+    }
+
+    /// Saves answers and submits the quiz attempt via Brightspace's `ProcessQuizSubmission` RPC.
+    pub fn quiz_submit(&self, data: &QuizPageData) -> Result<()> {
+        self.quiz_save_page(data, None, true)?;
+
+        // Brightspace's quiz_confirm_submit_auto.d2l submits via:
+        // window.parent.D2L.Rpc.Create('ProcessQuizSubmission', cb)
+        //   .Call(quizId, attemptId, isPreview, canBeGraded, isRldbUse, shouldAutoSubmit, cameFromTab)
+        // where window.parent is quiz_attempt_iframe_auto.d2l (rewritten to .d2lfile by D2L.Rpc.Manager).
+        let referer = format!(
+            "{BASE}/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?ou={}&qi={}&ai={}&isprv=&dnb=0&drc=&pg={}&cfql=0&fromQB=0&d2l_body_type=1",
+            data.course_id, data.quiz_id, data.attempt_id, data.page
+        );
+        let rpc_url = format!(
+            "{BASE}/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2lfile?ou={}&qi={}&ai={}&isprv=&dnb=0&drc=&pg={}&cfql=0&fromQB=0&d2l_body_type=1&d2l_rh=rpc&d2l_rt=call",
+            data.course_id, data.quiz_id, data.attempt_id, data.page
+        );
+        let params_json = format!(
+            r#"{{"param1":"{}","param2":"{}","param3":false,"param4":true,"param5":false,"param6":false,"param7":""}}"#,
+            data.quiz_id, data.attempt_id
+        );
+        let hit_code = next_hit_code(&data.hit_code_seed);
+        let form_body = format!(
+            "d2l_rf=ProcessQuizSubmission&params={}&d2l_referrer={}&d2l_hitcode={}&d2l_action=rpc",
+            url_encode(&params_json),
+            url_encode(&data.xsrf_token),
+            url_encode(&hit_code),
+        );
+
+        let mut resp = self
+            .agent
+            .post(&rpc_url)
+            .header("Cookie", &self.cookie)
+            .header("Origin", BASE)
+            .header("Referer", &referer)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(form_body.as_bytes())
+            .context("Failed to submit quiz")?;
+
+        let status = resp.status().as_u16();
+        let loc = resp
+            .headers()
+            .get("location")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        ensure!(
+            (200..=299).contains(&status),
+            "Quiz submission rejected (HTTP {status}{})",
+            if loc.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {loc}")
+            }
+        );
+        if let Ok(text) = resp.body_mut().read_to_string()
+            && text.contains("\"ResponseType\":1")
+        {
+            return Err(anyhow!("LearningZone returned an RPC error during submission"));
+        }
+        Ok(())
+    }
+}
+
+/// Generates Brightspace's `d2l_hitCode` matching `UI.GenerateHitCode()` in `D2L.LP.Web.Core.js`:
+/// `hitCodeSeed + (now.getTime() + 100000000) % 100000000 + (count % 10)` (string concatenation).
+fn next_hit_code(seed: &str) -> String {
+    let count = (HIT_CODE_COUNT.fetch_add(1, Ordering::Relaxed) + 1) % 10;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mod_part = (now_ms + 100_000_000) % 100_000_000;
+    format!("{seed}{mod_part}{count}")
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn extract_iframe_src(html: &str, needle: &str) -> Option<String> {
+    let pos = html.find(needle)?;
+    let start = html[..pos].rfind('"')? + 1;
+    let end = html[pos..].find('"')? + pos;
+    Some(html_unescape(&html[start..end]))
+}
+
+fn encode_multipart(fields: &HashMap<String, Vec<String>>) -> (String, Vec<u8>) {
+    let boundary = format!("----RustZoneQuiz{}", next_hit_code(""));
+    let mut body = Vec::new();
+    for (k, vals) in fields {
+        for v in vals {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n").as_bytes(),
+            );
+            body.extend_from_slice(v.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn extract_goto_attempt_id(html: &str) -> Option<u64> {
+    let needle = "GoToAttemptQuizAuto(";
+    let mut rest = html;
+    while let Some(idx) = rest.find(needle) {
+        rest = &rest[idx + needle.len()..];
+        let trimmed = rest.trim_start();
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u64>() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn extract_attempt_ids(html: &str) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if &bytes[i..i + 3] == b"ai=" {
+            let start = i + 3;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(id) = html[start..end].parse::<u64>()
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    ids
+}
+
+fn extract_max_page(html: &str) -> usize {
+    let mut max_pg = 1usize;
+    let mut rest = html;
+    while let Some(idx) = rest.find("Page ") {
+        rest = &rest[idx + 5..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>()
+            && n > max_pg
+            && n < 200
+        {
+            max_pg = n;
+        }
+    }
+    max_pg
+}
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(&tag[start..end])
+}
+
+fn extract_hidden_inputs(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find("<input") {
+        rest = &rest[idx..];
+        let Some(end) = rest.find('>') else { break };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+        if extract_attr(tag, "type") == Some("hidden")
+            && let Some(name) = extract_attr(tag, "name")
+        {
+            let val = extract_attr(tag, "value")
+                .map(html_unescape)
+                .unwrap_or_default();
+            out.push((name.to_owned(), val));
+        }
+    }
+    out
+}
+
+fn extract_xsrf(html: &str) -> Option<String> {
+    for (k, v) in extract_hidden_inputs(html) {
+        if k == "d2l_referrer" && !v.is_empty() {
+            return Some(v);
+        }
+    }
+    let needle = "XSRF.Token','";
+    let start = html.find(needle)? + needle.len();
+    let end = html[start..].find('\'')? + start;
+    Some(html[start..end].to_owned())
+}
+
+/// Extracts the 3rd parameter (`hitCodeSeed`, a signed 32-bit integer) from Brightspace's
+/// `D2L.LP.Web.Authentication.Xsrf.Init` JSON payload:
+/// `Xsrf.Init\",\"P\":[\"d2l_referrer\",\"<token>\",-1597558589]`
+fn extract_hit_code_seed(html: &str) -> String {
+    let Some(idx) = html.find("Xsrf.Init") else {
+        return String::new();
+    };
+    let tail = &html[idx..html.len().min(idx + 256)];
+    let Some(close) = tail.find(']') else {
+        return String::new();
+    };
+    let slice = &tail[..close];
+    let Some(comma) = slice.rfind(',') else {
+        return String::new();
+    };
+    let candidate = slice[comma + 1..].trim();
+    if !candidate.is_empty()
+        && candidate
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
+    {
+        candidate.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+pub fn parse_quiz_page_html(
+    html: &str,
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+    page: usize,
+) -> QuizPageData {
+    let hidden_fields = extract_hidden_inputs(html);
+    let xsrf_token = extract_xsrf(html).unwrap_or_default();
+    let hit_code_seed = extract_hit_code_seed(html);
+    let mut questions = Vec::new();
+
+    // Split by question header rows
+    let marker = "d2l-quiz-question-header-row";
+    let parts: Vec<&str> = html.split(marker).collect();
+    for (idx, chunk) in parts.iter().skip(1).enumerate() {
+        let number = idx + 1;
+        let points = chunk
+            .find('(')
+            .and_then(|s| {
+                let sub = &chunk[s..chunk.len().min(s + 40)];
+                let e = sub.find(')')?;
+                let inner = &sub[1..e];
+                if inner.contains("point") {
+                    Some(inner.to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        let object_id = chunk
+            .find("d2l-quiz-question-object-id")
+            .and_then(|p| {
+                let sub = &chunk[p..chunk.len().min(p + 180)];
+                extract_attr(sub, "value").map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| number.to_string());
+
+        let tid = chunk
+            .find("d2l-quiz-question-autosave-tid")
+            .and_then(|p| {
+                let sub = &chunk[p..chunk.len().min(p + 180)];
+                extract_attr(sub, "value").map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+
+        let tvid = chunk
+            .find("d2l-quiz-question-autosave-tvid")
+            .and_then(|p| {
+                let sub = &chunk[p..chunk.len().min(p + 180)];
+                extract_attr(sub, "value").map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+
+        let saved = chunk
+            .find("d2l-quiz-question-autosave-is-saved")
+            .is_some_and(|p| {
+                let sub = &chunk[p..chunk.len().min(p + 180)];
+                extract_attr(sub, "value")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            });
+
+        // First <d2l-html-block html="..."> before <fieldset> (or in the chunk) is the question prompt
+        let prompt_scope = chunk
+            .find("<fieldset")
+            .map(|i| &chunk[..i])
+            .unwrap_or(chunk);
+        let prompt_html = extract_first_html_block_raw(prompt_scope).unwrap_or_default();
+        let prompt = strip_html_plain(&prompt_html).trim().to_owned();
+        let prompt_doc = parse_rich_prompt(&prompt_html);
+
+        // Parse radio/checkbox options inside the chunk
+        let mut options = Vec::new();
+        let mut selected_values = Vec::new();
+        let mut kind = QuestionKind::SingleChoice;
+        let mut text_input_name = None;
+        let mut text_answer = String::new();
+
+        let mut scan = *chunk;
+        while let Some(inp_pos) = scan.find("<input") {
+            let after_inp = &scan[inp_pos..];
+            let Some(tag_end) = after_inp.find('>') else {
+                break;
+            };
+            let tag = &after_inp[..=tag_end];
+            scan = &after_inp[tag_end + 1..];
+
+            let typ = extract_attr(tag, "type").unwrap_or("");
+            let Some(name) = extract_attr(tag, "name") else {
+                continue;
+            };
+            if !name.starts_with("tAtom") && !name.starts_with("z_") {
+                continue;
+            }
+            match typ {
+                "radio" | "checkbox" => {
+                    if typ == "checkbox" {
+                        kind = QuestionKind::MultiChoice;
+                    }
+                    let val = extract_attr(tag, "value").unwrap_or("").to_owned();
+                    let checked = tag.contains("checked");
+                    if checked && !val.is_empty() {
+                        selected_values.push(val.clone());
+                    }
+                    // Next <d2l-html-block> after this input is the option label
+                    let next_inp = scan.find("<input").unwrap_or(scan.len());
+                    let label = extract_first_html_block(&scan[..next_inp])
+                        .unwrap_or_else(|| val.clone());
+                    options.push(QuizOption {
+                        input_name: name.to_owned(),
+                        value: val,
+                        label,
+                    });
+                }
+                "text" if name.starts_with("tAtom") => {
+                    kind = QuestionKind::TextInput;
+                    text_input_name = Some(name.to_owned());
+                    text_answer = extract_attr(tag, "value")
+                        .map(html_unescape)
+                        .unwrap_or_default();
+                }
+                _ => {}
+            }
+        }
+
+        // Check for <textarea name="tAtom...">
+        if options.is_empty()
+            && text_input_name.is_none()
+            && let Some(ta_pos) = chunk.find("<textarea")
+        {
+            let sub = &chunk[ta_pos..];
+            if let Some(tag_end) = sub.find('>') {
+                let tag = &sub[..=tag_end];
+                if let Some(name) = extract_attr(tag, "name") {
+                    kind = QuestionKind::TextInput;
+                    text_input_name = Some(name.to_owned());
+                    let body = &sub[tag_end + 1..];
+                    if let Some(close) = body.find("</textarea>") {
+                        text_answer = html_unescape(&body[..close]);
+                    }
+                }
+            }
+        }
+
+        if !prompt.is_empty() || !options.is_empty() || text_input_name.is_some() {
+            questions.push(QuizQuestion {
+                number,
+                object_id,
+                tid,
+                tvid,
+                points,
+                prompt,
+                prompt_doc,
+                kind,
+                options,
+                text_input_name,
+                selected_values,
+                text_answer,
+                saved,
+                flagged: false,
+                eliminated: HashSet::new(),
+            });
+        }
+    }
+
+    QuizPageData {
+        course_id,
+        quiz_id,
+        attempt_id,
+        page,
+        total_pages: page.max(1),
+        questions,
+        hidden_fields,
+        xsrf_token,
+        hit_code_seed,
+    }
+}
+
+fn extract_first_html_block_raw(s: &str) -> Option<String> {
+    let pos = s.find("<d2l-html-block")?;
+    let sub = &s[pos..];
+    let raw = extract_attr(sub, "html")?;
+    let unescaped = html_unescape(raw);
+    (!unescaped.trim().is_empty()).then_some(unescaped)
+}
+
+fn extract_first_html_block(s: &str) -> Option<String> {
+    let raw = extract_first_html_block_raw(s)?;
+    let plain = strip_html_plain(&raw);
+    let trimmed = plain.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn parse_rich_prompt(raw_html: &str) -> Option<std::sync::Arc<crate::reader::Document>> {
+    if raw_html.trim().is_empty() {
+        return None;
+    }
+    let base = url::Url::parse(BASE).ok()?;
+    let doc = crate::reader::Document::parse(raw_html, base);
+    (!doc.blocks.is_empty()).then(|| std::sync::Arc::new(doc))
+}
+
+fn extract_label_starting_with(html: &str, prefix: &str) -> String {
+    let mut rest = html;
+    while let Some(pos) = rest.find("<label") {
+        rest = &rest[pos..];
+        let Some(gt) = rest.find('>') else { break };
+        let after = &rest[gt + 1..];
+        let Some(close) = after.find("</label>") else {
+            break;
+        };
+        let txt = strip_html_plain(&html_unescape(&after[..close]))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if txt.starts_with(prefix) {
+            return txt;
+        }
+        rest = &after[close + 8..];
+    }
+    String::new()
+}
+
+fn clean_score_text(s: &str) -> String {
+    let collapsed: String = strip_html_plain(&html_unescape(s))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .replace(" / ", "/")
+        .replace(" - ", "  ")
+        .replace(" %", "%")
+        .trim()
+        .to_owned()
+}
+
+/// Parses `quiz_submissions.d2l` HTML table into individual attempts + overall grade.
+pub fn parse_submissions_html(html: &str) -> (Vec<QuizAttemptRecord>, Option<String>) {
+    let mut attempts = Vec::new();
+    let mut overall_grade = None;
+    let mut rest = html;
+    while let Some(tr_start) = rest.find("<tr") {
+        rest = &rest[tr_start..];
+        let Some(tr_end) = rest.find("</tr>") else {
+            break;
+        };
+        let row = &rest[..tr_end];
+        rest = &rest[tr_end + 5..];
+
+        let score = row.find("d2l-grades-score").and_then(|p| {
+            let sub = &row[p..];
+            let start = sub.find('>')? + 1;
+            let end = sub[start..].find("</td>").map(|i| start + i).unwrap_or(sub.len());
+            Some(clean_score_text(&sub[start..end]))
+        });
+
+        if row.contains("Overall Grade") {
+            if let Some(s) = score
+                && !s.is_empty()
+            {
+                overall_grade = Some(s);
+            }
+            continue;
+        }
+
+        let ids = extract_attempt_ids(row);
+        if let Some(&ai) = ids.first() {
+            let label = row
+                .find("quiz_submissions_attempt.d2l")
+                .and_then(|p| {
+                    let after = &row[p..];
+                    let gt = after.find('>')? + 1;
+                    let close = after[gt..].find("</a>")? + gt;
+                    let txt = strip_html_plain(&after[gt..close]).trim().to_owned();
+                    (!txt.is_empty()).then_some(txt)
+                })
+                .unwrap_or_else(|| format!("Attempt {}", attempts.len() + 1));
+            attempts.push(QuizAttemptRecord {
+                attempt_id: ai,
+                label,
+                score: score.unwrap_or_default(),
+                in_progress: row.contains("in progress"),
+            });
+        }
+    }
+    (attempts, overall_grade)
+}
+
+/// Parses `quiz_submissions_attempt.d2l` HTML into score summary + rich question-by-question results.
+pub fn parse_attempt_result_html(
+    html: &str,
+    course_id: u64,
+    quiz_id: u64,
+    attempt_id: u64,
+) -> QuizAttemptResult {
+    let written = extract_label_starting_with(html, "Written ");
+    let attempt_label = extract_label_starting_with(html, "Attempt ");
+
+    let extract_score_after = |needle: &str| -> String {
+        let Some(pos) = html.find(needle) else {
+            return String::new();
+        };
+        let tail = &html[pos..html.len().min(pos + 900)];
+        let Some(sc) = tail.find("d2l-grades-score") else {
+            return String::new();
+        };
+        let sub = &tail[sc..];
+        let Some(start) = sub.find('>').map(|i| i + 1) else {
+            return String::new();
+        };
+        let end = sub[start..]
+            .find("</td>")
+            .map(|i| start + i)
+            .unwrap_or(sub.len());
+        clean_score_text(&sub[start..end])
+    };
+    let attempt_score = extract_score_after("Attempt Score");
+    let overall_grade = extract_score_after("Overall Grade");
+
+    let mut questions = Vec::new();
+    let marker = "updated-submission-question-header";
+    let parts: Vec<&str> = html.split(marker).collect();
+    for (idx, chunk) in parts.iter().skip(1).enumerate() {
+        let number = idx + 1;
+        let score = chunk
+            .find("dlay_r")
+            .and_then(|p| {
+                let sub = &chunk[p..chunk.len().min(p + 200)];
+                let start = sub.find('>')? + 1;
+                let end = sub[start..].find("</td>")? + start;
+                let txt = strip_html_plain(&html_unescape(&sub[start..end]))
+                    .trim()
+                    .to_owned();
+                (!txt.is_empty()).then_some(txt)
+            })
+            .unwrap_or_default();
+
+        // Separate feedback section if present so it doesn't bleed into prompt/options
+        let (body_chunk, feedback) = if let Some(fb_pos) = chunk.find("d2l-question-feedback-text")
+        {
+            let fb = extract_first_html_block(&chunk[fb_pos..]);
+            (&chunk[..fb_pos], fb)
+        } else {
+            (*chunk, None)
+        };
+
+        // First <d2l-html-block> is the rich HTML question prompt (may contain tables, images, code)
+        let prompt_html = extract_first_html_block_raw(body_chunk).unwrap_or_default();
+        let prompt = strip_html_plain(&prompt_html).trim().to_owned();
+        let prompt_doc = parse_rich_prompt(&prompt_html);
+
+        // 1. Parse Multiple-Choice / Multi-Select option rows (d2l-qc-controls-container)
+        let mut options = Vec::new();
+        if body_chunk.contains("d2l-qc-controls-container") {
+            let mut tr_scan = body_chunk;
+            while let Some(tr_start) = tr_scan.find("<tr") {
+                tr_scan = &tr_scan[tr_start..];
+                let Some(tr_end) = tr_scan.find("</tr>") else {
+                    break;
+                };
+                let tr = &tr_scan[..tr_end];
+                tr_scan = &tr_scan[tr_end + 5..];
+                if !tr.contains("d2l-qc-controls-container") {
+                    continue;
+                }
+                let selected = tr.contains("alt=\"Selected\"")
+                    || tr.contains("radioChecked")
+                    || (tr.contains("check-box.svg") && !tr.contains("unchecked"));
+                let is_multi = tr.contains("check-box");
+                let correct_mark = if tr.contains("Correct Response") || tr.contains("tier1:check")
+                {
+                    Some(true)
+                } else if tr.contains("Incorrect Response") || tr.contains("infIncorrect") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let is_expected = tr.contains("infRight");
+                let label = extract_first_html_block(tr).unwrap_or_default();
+                if !label.is_empty() {
+                    options.push(QuizResultOption {
+                        label,
+                        selected,
+                        is_multi,
+                        correct_mark,
+                        is_expected,
+                    });
+                }
+            }
+        }
+
+        // 2. Parse Matching questions (left rows with ds_d + html-block, right numbered choices <strong>1</strong>.)
+        let mut matches = Vec::new();
+        let mut answers = Vec::new();
+        if options.is_empty() && body_chunk.contains("class=\"ds_d\"") {
+            // Collect right-hand numbered choices if present: <label><strong>1</strong>.</label> ... <d2l-html-block>
+            let mut choice_map: HashMap<String, String> = HashMap::new();
+            let mut c_scan = body_chunk;
+            while let Some(pos) = c_scan.find("<label><strong>") {
+                let sub = &c_scan[pos + "<label><strong>".len()..];
+                if let Some(end_strong) = sub.find("</strong>.</label>") {
+                    let num = sub[..end_strong].trim().to_owned();
+                    let after = &sub[end_strong..];
+                    let row_end = after.find("</tr>").unwrap_or(after.len());
+                    if let Some(lbl) = extract_first_html_block(&after[..row_end]) {
+                        choice_map.insert(num, lbl);
+                    }
+                }
+                c_scan = &c_scan[pos + 15..];
+            }
+
+            if !choice_map.is_empty() {
+                let mut tr_scan = body_chunk;
+                while let Some(tr_start) = tr_scan.find("<tr") {
+                    tr_scan = &tr_scan[tr_start..];
+                    let Some(tr_end) = tr_scan.find("</tr>") else {
+                        break;
+                    };
+                    let tr = &tr_scan[..tr_end];
+                    tr_scan = &tr_scan[tr_end + 5..];
+                    if !tr.contains("class=\"ds_d\"") {
+                        continue;
+                    }
+                    let num = tr
+                        .find("class=\"ds_d\"")
+                        .and_then(|p| {
+                            let sub = &tr[p..];
+                            let gt = sub.find('>')? + 1;
+                            let close = sub[gt..].find("</span>")? + gt;
+                            Some(strip_html_plain(&html_unescape(&sub[gt..close])).trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let row_prompt = extract_first_html_block(tr).unwrap_or_default();
+                    let row_correct =
+                        if tr.contains("Correct Response") || tr.contains("tier1:check") {
+                            Some(true)
+                        } else if tr.contains("Incorrect Response") || tr.contains("infIncorrect") {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                    if !num.is_empty() && !row_prompt.is_empty() {
+                        let choice_label = choice_map.get(&num).cloned().unwrap_or_default();
+                        matches.push(QuizResultMatch {
+                            choice_num: num,
+                            choice_label,
+                            prompt: row_prompt,
+                            correct: row_correct,
+                        });
+                    }
+                }
+            } else {
+                // Plain fill-in-the-blank answers (<span class="ds_d">101000</span>)
+                let mut scan = body_chunk;
+                while let Some(p) = scan.find("class=\"ds_d\"") {
+                    let sub = &scan[p..];
+                    if let Some(gt) = sub.find('>') {
+                        let after = &sub[gt + 1..];
+                        if let Some(close) = after.find("</span>") {
+                            let ans = strip_html_plain(&html_unescape(&after[..close]))
+                                .trim()
+                                .to_owned();
+                            if !ans.is_empty() {
+                                answers.push(ans);
+                            }
+                        }
+                    }
+                    scan = &sub["class=\"ds_d\"".len()..];
+                }
+            }
+        }
+
+        // Compute question-level correctness from score first (e.g. "3 / 4 points" -> partial/false, "6 / 6" -> true)
+        let correct = if let Some((earned_s, total_s)) = score.split_once('/') {
+            let earned = earned_s.trim().parse::<f32>().ok();
+            let possible = total_s
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<f32>().ok());
+            match (earned, possible) {
+                (Some(e), Some(p)) if p > 0.0 => Some((e - p).abs() < 0.001),
+                _ => None,
+            }
+        } else if body_chunk.contains("Incorrect Response") || body_chunk.contains("infIncorrect") {
+            Some(false)
+        } else if body_chunk.contains("Correct Response") || body_chunk.contains("tier1:check") {
+            Some(true)
+        } else {
+            None
+        };
+
+        if !prompt.is_empty()
+            || !score.is_empty()
+            || !options.is_empty()
+            || !matches.is_empty()
+            || !answers.is_empty()
+        {
+            questions.push(QuizResultQuestion {
+                number,
+                score,
+                prompt,
+                prompt_doc,
+                options,
+                matches,
+                answers,
+                feedback,
+                correct,
+            });
+        }
+    }
+
+    QuizAttemptResult {
+        course_id,
+        quiz_id,
+        attempt_id,
+        attempt_label,
+        written,
+        attempt_score,
+        overall_grade,
+        questions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_brightspace_quiz_questions_and_options() {
+        let sample = r#"
+            <input type="hidden" name="d2l_referrer" value="tok123" />
+            <div class="d2l-quiz-question-header-row">
+                <h2><strong>Question 1</strong> <span>(4 points)</span></h2>
+                <div class="d2l-quiz-question-autosave-is-saved"><input type="hidden" value="False" /></div>
+                <div class="d2l-quiz-question-object-id"><input type="hidden" value="638306" /></div>
+                <d2l-html-block html="&lt;p>What is Big O of stack push?&lt;/p>"></d2l-html-block>
+                <fieldset>
+                    <input type="radio" name="tAtom1_1" value="o1" checked="checked" />
+                    <d2l-html-block html="&lt;p>O(1)&lt;/p>"></d2l-html-block>
+                    <input type="radio" name="tAtom1_1" value="o2" />
+                    <d2l-html-block html="&lt;p>O(n)&lt;/p>"></d2l-html-block>
+                </fieldset>
+            </div>
+        "#;
+        let data = parse_quiz_page_html(sample, 10, 20, 30, 1);
+        assert_eq!(data.xsrf_token, "tok123");
+        assert_eq!(data.questions.len(), 1);
+        let q = &data.questions[0];
+        assert_eq!(q.points, "4 points");
+        assert_eq!(q.prompt, "What is Big O of stack push?");
+        assert_eq!(q.options.len(), 2);
+        assert_eq!(q.options[0].label, "O(1)");
+        assert_eq!(q.selected_values, vec!["o1"]);
+        assert!(q.is_answered());
+    }
+
+    #[test]
+    fn extracts_brightspace_hit_code_seed() {
+        let escaped = r#"D2L.OR["__gctl_1"]["0"]="{\"_type\":\"func\",\"N\":\"D2L.LP.Web.Authentication.Xsrf.Init\",\"P\":[\"d2l_referrer\",\"abc123\",-1597558589]}";"#;
+        assert_eq!(extract_hit_code_seed(escaped), "-1597558589");
+        let positive = r#"Xsrf.Init","P":["d2l_referrer","abc123",424242]"#;
+        assert_eq!(extract_hit_code_seed(positive), "424242");
+        let hit = next_hit_code("-1597558589");
+        assert!(hit.starts_with("-1597558589"));
+        assert!(hit.len() > "-1597558589".len());
+    }
+
+    #[test]
+    fn parses_quiz_submissions_and_attempt_results() {
+        let subs = r#"
+            <table class="d2l-table">
+              <tr>
+                <td><a href="/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?qi=454014&amp;ai=257389&amp;ou=818881">Attempt 1</a></td>
+                <td><div class="dco d2l-grades-score"><label>50</label><label> / </label><label>50</label><label> - </label><label>100 %</label></div></td>
+              </tr>
+              <tr>
+                <td><label><strong>Overall Grade</strong> (highest attempt):</label></td>
+                <td><div class="dco d2l-grades-score"><label>50</label><label> / </label><label>50</label><label> - </label><label>100 %</label></div></td>
+              </tr>
+            </table>
+        "#;
+        let (attempts, overall) = parse_submissions_html(subs);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].attempt_id, 257389);
+        assert_eq!(attempts[0].label, "Attempt 1");
+        assert_eq!(attempts[0].score, "50/50  100%");
+        assert_eq!(overall.as_deref(), Some("50/50  100%"));
+
+        let res_html = r#"
+            <label>Written 25 October 2024 10:47 AM</label>
+            <label>Attempt 1 of Unlimited</label>
+            <td><label>Attempt Score</label></td><td><div class="dco d2l-grades-score"><label>50</label><label> / </label><label>50</label><label> - </label><label>100 %</label></div></td>
+            <div class="dco updated-submission-question-header">
+              <td class="dlay_l"><label><strong>Question 1</strong></label></td>
+              <td class="dlay_r"><label>5 / 5 points</label></td>
+              <d2l-html-block html="Calculate 101 x 1000"></d2l-html-block>
+              <label>___<span class="ds_d">101000</span>___</label>
+              <d2l-icon icon="tier1:check" alt="Correct Response"></d2l-icon>
+            </div>
+        "#;
+        let res = parse_attempt_result_html(res_html, 818881, 454014, 257389);
+        assert_eq!(res.attempt_score, "50/50  100%");
+        assert_eq!(res.questions.len(), 1);
+        assert_eq!(res.questions[0].prompt, "Calculate 101 x 1000");
+        assert_eq!(res.questions[0].answers, vec!["101000"]);
+        assert_eq!(res.questions[0].correct, Some(true));
+    }
+}

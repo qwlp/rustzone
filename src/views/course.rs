@@ -1,1699 +1,437 @@
-#[allow(unused_imports)]
+//! Course detail shell: animated tabs (Content, Activity, Files, Grades), offline sync, and Files/Activity/Grades tabs.
 use crate::{
-    CourseTab, PaletteItem, RustZone, View,
-    api::{Course, Module, format_iso_short},
-    cache::{CourseViewMode, ResourceViewMode},
-    scroll,
+    CourseTab, RustZone,
+    api::{DeadlineKind, DeadlineUrgency, format_iso_short, now_unix_secs, strip_html_plain},
+    cache::ResourceViewMode,
+    motion,
     theme::palette,
     ui::{
-        Hint, button, caption, divider_color, fs, icon, icon_button, icon_control, pill, r_lg,
-        r_md, r_pill, r_sm, tint,
+        button, button_icon, caption, contrast_text, divider_color, divider_subtle, font_ui, icon,
+        icon_button, pill, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
+    views::{kind_icon_and_color, topic_icon_and_color},
 };
-#[allow(unused_imports)]
-use super::{kind_icon_and_color, topic_icon_and_color};
-use gpui::{div, img, prelude::*, px, rgb, *};
-#[allow(unused_imports)]
-use std::{sync::Arc, time::Duration};
+use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text};
+use std::sync::Arc;
 
 impl RustZone {
-    pub fn module_rows(
-        &self,
-        module: &Module,
-        depth: usize,
-        rows: &mut Vec<AnyElement>,
-        cx: &mut Context<Self>,
-    ) {
-        let id = module.module_id;
-        let expanded = self.expanded.contains(&id);
-        let active = self.module == Some(id)
-            && self.course_tab == CourseTab::Content
-            && self.reader.is_none()
-            && self.doc_preview.is_none()
-            && self.assignment.is_none();
-        let active_topic_id = self
-            .reader
-            .as_ref()
-            .map(|r| r.topic.topic_id)
-            .or_else(|| self.doc_preview.as_ref().map(|p| p.topic.topic_id))
-            .or_else(|| {
-                self.assignment
-                    .as_ref()
-                    .and_then(|a| a.topic.as_ref())
-                    .map(|t| t.topic_id)
-            });
-        let title: SharedString = module.title.clone().into();
-        let has_children = !module.topics.is_empty() || !module.modules.is_empty();
-        let mut row = div()
-            .id(("module", id))
-            .h(px(36.))
-            .pl(px(8. + depth as f32 * 14.))
-            .pr_2()
-            .mb(px(2.))
-            .rounded(r_md())
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_size(fs(12.))
-            .font_weight(if active || depth == 0 {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .cursor_pointer()
-            .when(active, |s| {
-                s.bg(tint(palette().accent, 0x20))
-                    .text_color(rgb(palette().accent))
-            })
-            .hover(|s| {
-                if active {
-                    s.bg(tint(palette().accent, 0x2a))
-                } else {
-                    s.bg(tint(palette().foreground, 0x0d))
-                }
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_module(Some(id), cx)));
-
-        if has_children {
-            row = row.child(
-                icon_control(
-                    ("expand", id),
-                    "Expand or collapse",
-                    icon("chevron")
-                        .size(px(11.))
-                        .text_color(rgb(palette().muted))
-                        .with_transformation(Transformation::rotate(percentage(if expanded {
-                            0.25
-                        } else {
-                            0.
-                        }))),
-                )
-                .size(px(18.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if !this.expanded.remove(&id) {
-                        this.expanded.insert(id);
-                    }
-                    cx.notify();
-                })),
-            );
-        } else {
-            row = row.child(div().w(px(18.)));
-        }
-
-        row = row.child(
-            icon(if module.is_locked {
-                "lock"
-            } else if expanded || active {
-                "folder_open"
-            } else {
-                "folder"
-            })
-            .size(px(14.))
-            .text_color(rgb(if active {
-                palette().accent
-            } else {
-                palette().muted
-            })),
-        );
-
-        rows.push(
-            row.child(div().flex_1().min_w_0().truncate().child(title))
-                .child(caption(module.count().to_string()))
-                .into_any_element(),
-        );
-
-        if expanded {
-            for topic in &module.topics {
-                let t = Arc::new(topic.clone());
-                let kind = topic.kind();
-                let (ico, col) = topic_icon_and_color(topic, &kind);
-                let is_open = active_topic_id == Some(topic.topic_id);
-                let is_cached = self.cached_topics.contains(&topic.topic_id);
-                rows.push(
-                    div()
-                        .id(("tree-topic", topic.topic_id))
-                        .min_h(px(32.))
-                        .pl(px(28. + depth as f32 * 14.))
-                        .pr_2()
-                        .py(px(4.))
-                        .mb(px(1.))
-                        .rounded(r_sm())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(fs(12.))
-                        .cursor_pointer()
-                        .when(is_open, |s| {
-                            s.bg(tint(palette().accent, 0x20))
-                                .text_color(rgb(palette().accent))
-                                .font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!is_open, |s| s.text_color(rgb(palette().foreground)))
-                        .hover(|s| {
-                            if is_open {
-                                s.bg(tint(palette().accent, 0x2a))
-                            } else {
-                                s.bg(tint(palette().foreground, 0x0d))
-                            }
-                        })
-                        .child(icon(ico).size(px(13.)).text_color(rgb(col)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(topic.title.clone()),
-                        )
-                        .when(is_cached, |s| {
-                            s.child(
-                                icon("check")
-                                    .size(px(11.))
-                                    .text_color(rgb(palette().green)),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.module = Some(id);
-                            this.course_tab = CourseTab::Content;
-                            this.resource(Arc::clone(&t), true, cx);
-                        }))
-                        .into_any_element(),
-                );
-            }
-            for child in &module.modules {
-                self.module_rows(child, depth + 1, rows, cx);
-            }
-        }
-    }
-
-    pub(super) fn resource_display_title(&self, row: &crate::ResourceRow) -> String {
-        let title = row.title.as_ref();
-        title
-            .split_once('_')
-            .filter(|(prefix, _)| {
-                prefix.chars().any(|c| c.is_ascii_digit())
-                    && self
-                        .course
-                        .as_ref()
-                        .is_some_and(|course| course.label().starts_with(prefix))
-            })
-            .map(|(_, title)| title)
-            .unwrap_or(title)
-            .replace('_', " ")
-    }
-
-    pub fn resource_row(
-        &self,
-        index: usize,
-        row: &crate::ResourceRow,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.resource_file_row(index, row, false, cx)
-    }
-
-    pub fn resource_compact_row(
-        &self,
-        index: usize,
-        row: &crate::ResourceRow,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.resource_file_row(index, row, true, cx)
-    }
-
-    fn resource_file_row(
-        &self,
-        index: usize,
-        row: &crate::ResourceRow,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let topic = &row.topic;
-        let chosen = topic.clone();
-        let download = topic.clone();
-        let id = topic.topic_id;
-        let course_id = self.course.as_ref().map(|course| course.id).unwrap_or(0);
-        let selected = self.keyboard_nav && index == self.selected_index && !self.searching;
-        let pinned = self.state.is_topic_pinned(course_id, id);
-        let saving = self.downloading.contains(&id);
-        let (file_icon, file_color) = topic_icon_and_color(topic, &row.kind);
-        let readable_title = self.resource_display_title(row);
-        let modified = topic
-            .last_modified_date
-            .as_deref()
-            .map(format_iso_short)
-            .unwrap_or_default();
-        let details = format!(
-            "{}\n{}{}",
-            row.title,
-            row.folder,
-            if modified.is_empty() {
-                String::new()
-            } else {
-                format!("\nModified {modified}")
-            }
-        );
-        let kind = match row.kind.as_ref() {
-            "ASSIGNMENT" => "Assignment",
-            "LINK" => "Link",
-            "HTML" | "HTM" => "Page",
-            other => other,
+    pub fn course_view(&self) -> El {
+        let p = palette();
+        let Some(course) = &self.course else {
+            return col().w_full().h_full().center().child(caption("No course selected"));
         };
-        let mut actions = div()
-            .flex_shrink_0()
-            .w(px(68.))
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_1()
-            .when(!selected && !pinned && !saving, |actions| {
-                actions
-                    .invisible()
-                    .group_hover("file-row", |style| style.visible())
-            })
-            .child(
-                icon_control(
-                    ("pin-topic", id),
-                    if pinned { "Unpin · P" } else { "Pin · P" },
-                    icon(if pinned { "star_filled" } else { "star" })
-                        .size(px(14.))
-                        .text_color(rgb(if pinned {
-                            palette().accent
-                        } else {
-                            palette().muted
-                        })),
-                )
-                .size(px(30.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.state.toggle_pin_topic(course_id, id);
-                    this.rebuild_rows_preserving_location();
-                    cx.notify();
-                })),
-            );
-        if topic.file() {
-            actions = actions.child(
-                icon_control(
-                    ("save", id),
-                    if row.is_cached {
-                        "Saved offline · Download again"
-                    } else {
-                        "Save offline · D"
-                    },
-                    icon("download")
-                        .size(px(15.))
-                        .text_color(rgb(palette().muted)),
-                )
-                .size(px(30.))
-                .when(topic.is_locked || saving, |action| action.opacity(0.4))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.resource(download.clone(), false, cx);
-                })),
-            );
-        }
-        div()
-            .id(("resource", id))
-            .group("file-row")
-            .w_full()
-            .h(px(if compact { 34. } else { 46. }))
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_4()
-            .when(selected, |row| row.bg(tint(palette().accent, 0x16)))
-            .when(!topic.is_locked, |row| row.cursor_pointer())
-            .hover(|row| row.bg(tint(palette().foreground, 0x08)))
-            .tooltip(move |_, cx| cx.new(|_| Hint(details.clone().into())).into())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected_index = index;
-                this.keyboard_nav = false;
-                this.resource(chosen.clone(), true, cx);
-            }))
-            .child(
-                icon(file_icon)
-                    .size(px(if compact { 19. } else { 23. }))
-                    .text_color(rgb(file_color)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(fs(13.))
-                    .text_color(rgb(if topic.is_locked {
-                        palette().muted
-                    } else {
-                        palette().foreground
-                    }))
-                    .truncate()
-                    .child(readable_title),
-            )
-            .child(
-                div()
-                    .w(fs(90.))
-                    .flex_shrink_0()
-                    .text_size(fs(11.))
-                    .text_color(rgb(if saving {
-                        palette().accent
-                    } else {
-                        palette().muted
-                    }))
-                    .child(if saving {
-                        "Saving…".to_owned()
-                    } else {
-                        kind.to_owned()
-                    }),
-            )
-            .when(
-                self.state.resource_sort == crate::cache::ResourceSort::Modified
-                    && self.viewport_width >= 1100.,
-                |row| {
-                    row.child(
-                        div()
-                            .w(fs(100.))
-                            .flex_shrink_0()
-                            .text_size(fs(11.))
-                            .text_color(rgb(palette().muted))
-                            .child(modified.chars().take(10).collect::<String>()),
-                    )
-                },
-            )
-            .child(actions)
-            .into_any_element()
-    }
-
-    pub fn resource_card(
-        &self,
-        index: usize,
-        row: &crate::ResourceRow,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let topic = &row.topic;
-        let chosen = topic.clone();
-        let download = topic.clone();
-        let id = topic.topic_id;
-        let course_id = self.course.as_ref().map(|course| course.id).unwrap_or(0);
-        let pinned = self.state.is_topic_pinned(course_id, id);
-        let selected = self.keyboard_nav && index == self.selected_index && !self.searching;
-        let saving = self.downloading.contains(&id);
-        let (file_icon, file_color) = topic_icon_and_color(topic, &row.kind);
-        let title = self.resource_display_title(row);
-        let details = format!("{}\n{}", row.title, row.folder);
-        let kind = match row.kind.as_ref() {
-            "ASSIGNMENT" => "Assignment",
-            "LINK" => "Link",
-            "HTML" | "HTM" => "Page",
-            other => other,
-        }
-        .to_owned();
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .when(!selected && !pinned && !saving, |actions| {
-                actions
-                    .invisible()
-                    .group_hover("file-tile", |style| style.visible())
-            })
-            .child(
-                icon_control(
-                    ("pin-card", id),
-                    if pinned { "Unpin · P" } else { "Pin · P" },
-                    icon(if pinned { "star_filled" } else { "star" })
-                        .size(px(14.))
-                        .text_color(rgb(if pinned {
-                            palette().accent
-                        } else {
-                            palette().muted
-                        })),
-                )
-                .size(px(28.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.state.toggle_pin_topic(course_id, id);
-                    this.rebuild_rows_preserving_location();
-                    cx.notify();
-                })),
-            );
-        if topic.file() {
-            actions = actions.child(
-                icon_control(
-                    ("save-card", id),
-                    if row.is_cached {
-                        "Saved offline · Download again"
-                    } else {
-                        "Save offline · D"
-                    },
-                    icon("download")
-                        .size(px(15.))
-                        .text_color(rgb(palette().muted)),
-                )
-                .size(px(28.))
-                .when(topic.is_locked || saving, |action| action.opacity(0.4))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.resource(download.clone(), false, cx);
-                })),
-            );
-        }
-        div()
-            .id(("resource-card", id))
-            .group("file-tile")
-            .flex_1()
-            .min_w_0()
-            .h(px(84.) + fs(20.) * 3. + fs(16.))
-            .p_4()
-            .border_b_1()
-            .border_color(tint(palette().foreground, 0x18))
-            .when(selected, |tile| tile.bg(tint(palette().accent, 0x12)))
-            .hover(|tile| tile.bg(tint(palette().foreground, 0x08)))
-            .when(!topic.is_locked, |tile| tile.cursor_pointer())
-            .tooltip(move |_, cx| cx.new(|_| Hint(details.clone().into())).into())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected_index = index;
-                this.keyboard_nav = false;
-                this.resource(chosen.clone(), true, cx);
-            }))
-            .child(
-                div()
-                    .h(px(32.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(file_icon).size(px(26.)).text_color(rgb(file_color)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(fs(11.))
-                            .text_color(rgb(file_color))
-                            .truncate()
-                            .child(if saving { "Saving…".to_owned() } else { kind }),
-                    )
-                    .child(actions),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .h(fs(20.) * 3.)
-                    .flex_shrink_0()
-                    .text_size(fs(13.))
-                    .line_height(fs(20.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_normal()
-                    .line_clamp(3)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .h(fs(16.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(fs(11.))
-                            .text_color(rgb(palette().muted))
-                            .truncate()
-                            .child(row.folder.clone()),
-                    )
-                    .when(row.is_cached, |footer| {
-                        footer.child(
-                            icon_control(
-                                ("cached-card", id),
-                                "Saved offline",
-                                icon("check").size(px(13.)).text_color(rgb(palette().green)),
-                            )
-                            .size(px(18.)),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    pub fn course_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let course = self.course.as_ref().unwrap();
         let course_id = course.id;
-        let show_tree = self.course_tab == CourseTab::Content && self.state.sidebar_open
-            && self.state.content_view_mode != crate::cache::ContentViewMode::Tree;
-        let sidebar_width = self.state.sidebar_width.clamp(180., 520.);
-        let mut nodes = vec![];
-        if show_tree && let Some(toc) = &self.toc {
-            for module in &toc.modules {
-                self.module_rows(module, 0, &mut nodes, cx);
-            }
-        }
-        let (done_topics, total_topics) = self
-            .toc
-            .as_ref()
-            .map(|toc| toc.completion())
-            .unwrap_or((0, 0));
-        let progress_pct = if total_topics > 0 {
-            (done_topics as f32 / total_topics as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let sync_state = self
-            .course_sync
-            .as_ref()
-            .filter(|s| s.course_id == course_id)
-            .cloned();
 
-        let tree = div()
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .child(
-                div()
-                    .w(px(sidebar_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(palette().sidebar))
-                    .when(total_topics > 0, |s| {
-                        let bar_w = (sidebar_width - 32.0).max(80.0);
-                        s.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_4()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(tint(palette().foreground, 0x0e))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(caption(format!(
-                                            "{done_topics} / {total_topics} completed"
-                                        )))
-                                        .when(done_topics < total_topics, |s| {
-                                            s.child(
-                                                div()
-                                                    .id("sidebar-next-unread")
-                                                    .cursor_pointer()
-                                                    .text_size(fs(11.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(palette().accent))
-                                                    .hover(|s| s.underline())
-                                                    .child("Next unread →")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.jump_next_unread(cx);
-                                                    })),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(4.))
-                                        .rounded(r_pill())
-                                        .bg(tint(palette().foreground, 0x16))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(px(bar_w * progress_pct))
-                                                .bg(rgb(palette().green))
-                                                .with_animation(
-                                                    ("progress-enter", done_topics),
-                                                    crate::motion::entrance(),
-                                                    move |bar, t| bar.w(px(bar_w * progress_pct * t)),
-                                                ),
-                                        ),
-                                ),
-                        )
-                    })
-                    .child(
-                        self.smooth_surface(
-                            scroll::Area::Modules,
-                            div()
-                                .id("module-tree")
-                                .track_scroll(&self.module_scroll)
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .p_3()
-                                .children(nodes),
-                            cx,
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sidebar-resize-handle")
-                    .w(px(5.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_col_resize()
-                    .bg(if self.resizing_sidebar {
-                        tint(palette().accent, 0x66)
+        let tab_btn = |key: &str, label: &str, icon_name: &str, tab: CourseTab| {
+            let active = self.course_tab == tab;
+            let fg = if active {
+                contrast_text(p.accent)
+            } else {
+                rgb(p.muted)
+            };
+            motion::interactive(
+                row()
+                    .key(key)
+                    .role("tab")
+                    .px(12.0)
+                    .py(6.0)
+                    .items_center()
+                    .gap(6.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(if active {
+                        rgb(p.accent)
                     } else {
-                        tint(palette().foreground, 0x0e)
+                        Color::TRANSPARENT
                     })
-                    .hover(|s| s.bg(tint(palette().accent, 0x55)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            if event.click_count >= 2 {
-                                this.state.sidebar_width = 272.0;
-                                this.state.save();
-                                this.resizing_sidebar = false;
-                            } else {
-                                this.resizing_sidebar = true;
-                            }
-                            cx.notify();
-                        }),
-                    ),
-            );
-
-        if self.reader.is_some() {
-            return div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .when(show_tree, |s| s.child(tree))
-                .child(self.reader_view(cx))
-                .into_any_element();
-        }
-        if self.doc_preview.is_some() {
-            return div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .when(show_tree, |s| s.child(tree))
-                .child(self.doc_preview_view(cx))
-                .into_any_element();
-        }
-        if self.assignment.is_some() {
-            return div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .when(show_tree, |s| s.child(tree))
-                .child(self.assignment_view(cx))
-                .into_any_element();
-        }
-        let online = format!("/d2l/le/content/{}/Home", course.id);
-        let activity_count = self.activity_cache.get(&course_id).map(|v| v.len()).unwrap_or(0)
-            + self.news_cache.get(&course_id).map(|v| v.len()).unwrap_or(0);
-        let activity_badge = (activity_count > 0).then_some(activity_count);
-        let grades_count = self.grades_cache.get(&course_id).map(|v| v.len());
-        let file_count = self.toc.as_ref().map(|t| {
-            fn count_files(m: &Module) -> usize {
-                m.topics
-                    .iter()
-                    .filter(|t| !matches!(t.kind().as_str(), "HTML" | "HTM"))
-                    .count()
-                    + m.modules.iter().map(count_files).sum::<usize>()
-            }
-            t.modules.iter().map(count_files).sum::<usize>()
-        });
-
-        let tab_btn = |id: &'static str,
-                       ico: &'static str,
-                       label: &'static str,
-                       count: Option<usize>,
-                       active: bool| {
-            div()
-                .id(id)
-                .px_3()
-                .pb_2()
-                .pt_1()
-                .border_b_2()
-                .border_color(if active {
-                    rgb(palette().accent).into()
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_color(rgb(if active {
-                    palette().foreground
-                } else {
-                    palette().muted
-                }))
-                .text_size(fs(13.))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .cursor_pointer()
-                .hover(|s| s.text_color(rgb(palette().foreground)))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(icon(ico).size(px(14.)).text_color(rgb(if active {
-                    palette().accent
-                } else {
-                    palette().muted
-                })))
-                .child(label)
-                .when_some(count, |s, n| {
-                    s.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(r_pill())
-                            .bg(if active {
-                                tint(palette().accent, 0x24)
-                            } else {
-                                tint(palette().foreground, 0x10)
-                            })
-                            .font_family(palette().font.clone())
-                            .text_size(fs(10.))
-                            .text_color(rgb(if active {
-                                palette().accent
-                            } else {
-                                palette().muted
-                            }))
-                            .child(n.to_string()),
-                    )
-                })
-        };
-
-        let tab_bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(tint(palette().foreground, 0x12))
-            .mb_5()
-            .child(
-                tab_btn(
-                    "tab-content",
-                    "book",
-                    "Content",
-                    None,
-                    self.course_tab == CourseTab::Content,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_course_tab(CourseTab::Content, cx);
-                })),
-            )
-            .child(
-                tab_btn(
-                    "tab-activity",
-                    "bell",
-                    "Activity Feed",
-                    activity_badge,
-                    self.course_tab == CourseTab::Activity,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_course_tab(CourseTab::Activity, cx);
-                })),
-            )
-            .child(
-                tab_btn(
-                    "tab-files",
-                    "layers",
-                    "All Files",
-                    file_count,
-                    self.course_tab == CourseTab::Files,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_course_tab(CourseTab::Files, cx);
-                })),
-            )
-            .child(
-                tab_btn(
-                    "tab-grades",
-                    "award",
-                    "Grades",
-                    grades_count,
-                    self.course_tab == CourseTab::Grades,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_course_tab(CourseTab::Grades, cx);
-                })),
-            );
-
-        let body_content: AnyElement = match self.course_tab {
-            CourseTab::Content => self.course_content_pane(cx),
-            CourseTab::Activity => self.course_activity_view(course_id, cx),
-            CourseTab::Files => {
-                let downloadable_count = self
-                    .rows
-                    .iter()
-                    .filter(|r| !r.topic.is_locked && r.topic.file())
-                    .count();
-                let view_mode = self.state.resource_view_mode;
-                let sort_mode = self.state.resource_sort;
-                let files_w = self.viewport_width.min(1560.0);
-                let cols = (((files_w - 56.) + 16.) / (f32::from(fs(280.)) + 16.)).floor().clamp(1., 5.) as usize;
-                let item_count = match view_mode {
-                    ResourceViewMode::Grid => self.rows.len().div_ceil(cols),
-                    ResourceViewMode::List | ResourceViewMode::Compact => self.rows.len(),
-                };
-                let list = uniform_list(
-                    match view_mode {
-                        ResourceViewMode::List => "resources-list",
-                        ResourceViewMode::Compact => "resources-compact",
-                        ResourceViewMode::Grid => "resources-grid",
-                    },
-                    item_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        this.visible_rows = range.len();
-                        match view_mode {
-                            ResourceViewMode::List => range
-                                .filter_map(|ix| {
-                                    this.rows.get(ix).map(|row| this.resource_row(ix, row, cx))
-                                })
-                                .collect::<Vec<_>>(),
-                            ResourceViewMode::Compact => range
-                                .filter_map(|ix| {
-                                    this.rows
-                                        .get(ix)
-                                        .map(|row| this.resource_compact_row(ix, row, cx))
-                                })
-                                .collect::<Vec<_>>(),
-                            ResourceViewMode::Grid => range
-                                .map(|row_ix| {
-                                    let start = row_ix * cols;
-                                    let mut grid_row = div().w_full().pt_3().flex().gap_4();
-                                    for col in 0..cols {
-                                        let ix = start + col;
-                                        if let Some(r) = this.rows.get(ix) {
-                                            grid_row = grid_row.child(this.resource_card(ix, r, cx));
-                                        } else {
-                                            grid_row = grid_row.child(div().flex_1().min_w_0());
-                                        }
-                                    }
-                                    grid_row.into_any_element()
-                                })
-                                .collect::<Vec<_>>(),
-                        }
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .track_scroll(self.resource_scroll.clone());
-
-                let mut res_view_switcher = div().flex().items_center().gap_1();
-                for (mode, name, hint) in [
-                    (ResourceViewMode::List, "list", "List view"),
-                    (ResourceViewMode::Compact, "compact", "Compact view"),
-                    (ResourceViewMode::Grid, "grid", "Grid view"),
-                ] {
-                    let active = view_mode == mode;
-                    res_view_switcher = res_view_switcher.child(
-                        icon_control(("res-view", mode as usize), hint,
-                            icon(name).size(px(17.)).text_color(rgb(if active { palette().accent } else { palette().muted })))
-                            .size(px(32.)).when(active, |control| control.bg(tint(palette().accent, 0x18)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.resource_view_mode = mode;
-                                this.state.save();
-                                this.resource_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                                cx.notify();
-                            }))
-                    );
-                }
-
-                let filter_bar = if self.resource_filters_open && self.available_kinds.len() > 1 {
-                    let mut bar = div().flex().items_center().gap_2().py_3().flex_wrap();
-                    let all_active = self.resource_filter.is_none();
-                    bar = bar.child(
-                        div()
-                            .id("filter-all")
-                            .px_3()
-                            .py(px(5.))
-                            .rounded(r_pill())
-                            .bg(if all_active {
-                                tint(palette().accent, 0x26)
-                            } else {
-                                tint(palette().foreground, 0x0a)
-                            })
-                            .text_size(fs(11.))
-                            .font_weight(if all_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(rgb(if all_active {
-                                palette().accent
-                            } else {
-                                palette().muted
-                            }))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(tint(palette().foreground, 0x14)))
-                            .child(if self.hidden_html_count > 0 {
-                                "Files"
-                            } else {
-                                "All"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.resource_filter = None;
-                                this.rebuild_rows();
-                                cx.notify();
-                            })),
-                    );
-                    for (ix, kind) in self.available_kinds.iter().enumerate() {
-                        let k = kind.clone();
-                        let active = self.resource_filter.as_deref() == Some(k.as_str());
-                        let (ico, col) = if k == "OFFLINE" { ("check", palette().green) } else { kind_icon_and_color(&k) };
-                        let chip_label = if k == "HTML" && self.hidden_html_count > 0 {
-                            format!("Pages ({})", self.hidden_html_count)
-                        } else if k == "HTML" {
-                            "Pages".to_owned()
-                        } else {
-                            k.clone()
-                        };
-                        bar = bar.child(
-                            div()
-                                .id(("filter-kind", ix))
-                                .px_3()
-                                .py(px(5.))
-                                .rounded(r_pill())
-                                .bg(if active {
-                                    tint(col, 0x28)
-                                } else {
-                                    tint(palette().foreground, 0x0a)
-                                })
-                                .font_family(palette().font.clone())
-                                .text_size(fs(11.))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(rgb(if active { col } else { palette().muted }))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tint(col, 0x1e)))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(icon(ico).size(px(14.)).text_color(rgb(col)))
-                                .child(chip_label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.resource_filter.as_deref() == Some(k.as_str()) {
-                                        this.resource_filter = None;
-                                    } else {
-                                        this.resource_filter = Some(k.clone());
-                                    }
-                                    this.rebuild_rows();
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    Some(bar)
-                } else {
-                    None
-                };
-
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
+                    .hover_fill(if active {
+                        rgb(p.accent)
+                    } else {
+                        tint(p.foreground, 0x10)
+                    })
+                    .motion(motion::SNAPPY)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.set_course_tab(tab))
+                    .child(icon(icon_name, 13.5, fg))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .pb_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(caption(format!("{} items", self.rows.len()))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(crate::ui::button_icon("res-type-filter", "filter", self.resource_filter.as_deref().unwrap_or("All types").to_owned())
-                                        .px_3().py(px(6.))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.resource_filters_open = !this.resource_filters_open;
-                                            cx.notify();
-                                        })))
-                                    .child(
-                                        div()
-                                            .id("res-sort-btn")
-                                            .px_3()
-                                            .py(px(6.))
-                                            .rounded(r_pill())
-                                            .bg(rgb(palette().raised))
-                                            .hover(|s| {
-                                                s.bg(tint(palette().foreground, 0x16))
-                                                    .text_color(rgb(palette().foreground))
-                                            })
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .text_size(fs(12.))
-                                            .text_color(rgb(palette().muted))
-                                            .tooltip(|_, cx| {
-                                                cx.new(|_| Hint("Cycle resource sort order".into()))
-                                                    .into()
-                                            })
-                                            .child(icon("sort").size(px(15.)).text_color(rgb(palette().muted)))
-                                            .child(sort_mode.label())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.resource_sort =
-                                                    this.state.resource_sort.next();
-                                                this.state.save();
-                                                this.rebuild_rows();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(res_view_switcher)
-                                    .when(downloadable_count > 0 && self.client.is_some(), |s| {
-                                        s.child(
-                                            div()
-                                                .id("download-module")
-                                                .px_3()
-                                                .py(px(6.))
-                                                .rounded(r_pill())
-                                                .bg(tint(palette().accent, 0x22))
-                                                .hover(|s| s.bg(tint(palette().accent, 0x32)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .text_size(fs(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(palette().accent))
-                                                .child(icon("download").size(px(15.)).text_color(rgb(palette().accent)))
-                                                .child("Save all")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.download_visible_resources(cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .when_some(filter_bar, |s, bar| s.child(bar))
-                    .when(
-                        self.rows.is_empty() && !self.loading && self.error.is_none(),
-                        |s| s.child(div().py_8().child(caption("No resources found"))),
-                    )
-                    .child(self.smooth_surface(scroll::Area::Resources, list, cx))
-                    .into_any_element()
-            }
-            CourseTab::Grades => self.course_grades_list(course_id, cx),
-        };
-
-        let panel = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .when(!show_tree && (self.course_tab != CourseTab::Content || self.state.content_view_mode != crate::cache::ContentViewMode::Tree),
-                |s| s.max_w(px(1560.)).mx_auto())
-            .flex()
-            .flex_col()
-            .px_7()
-            .pt_6()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_4()
-                    .mb_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_size(fs(24.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(course.title().to_owned()),
-                                    )
-                                    .child(pill(course.label().to_owned(), palette().muted)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(if let Some(sync) = sync_state {
-                                div()
-                                    .id("course-sync-cancel")
-                                    .px_3()
-                                    .py(px(6.))
-                                    .rounded(r_md())
-                                    .bg(tint(palette().yellow, 0x22))
-                                    .hover(|s| s.bg(tint(palette().red, 0x28)))
-                                    .cursor_pointer()
-                                    .text_size(fs(12.))
-                                    .text_color(rgb(palette().yellow))
-                                    .child(format!(
-                                        "Syncing {}/{} · Cancel",
-                                        sync.completed, sync.total
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_course_offline_sync(cx);
-                                    }))
-                            } else {
-                                div()
-                                    .id("course-sync-offline")
-                                    .px_3()
-                                    .py(px(6.))
-                                    .rounded(r_md())
-                                    .bg(tint(palette().accent, 0x1e))
-                                    .hover(|s| s.bg(tint(palette().accent, 0x30)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_size(fs(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette().accent))
-                                    .child(
-                                        icon("download")
-                                            .size(px(13.))
-                                            .text_color(rgb(palette().accent)),
-                                    )
-                                    .child("Sync Offline")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_course_offline_sync(cx);
-                                    }))
-                            })
-                            .child(
-                                icon_control(
-                                    "course-online",
-                                    "Open course in LearningZone",
-                                    icon("external")
-                                        .size(px(14.))
-                                        .text_color(tint(palette().foreground, 0xc8)),
-                                )
-                                .size(px(32.))
-                                .rounded(r_md())
-                                .bg(rgb(palette().raised))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_url(&online, cx);
-                                })),
-                            ),
+                        text(label)
+                            .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
+                            .color(fg),
                     ),
             )
-            .child(tab_bar)
-            .child(body_content)
-            .with_animation(
-                ("content-enter", self.navigation),
-                Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                |panel, t| {
-                    panel.opacity(0.6 + t * 0.4)
-                },
-            );
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .when(show_tree, |s| s.child(tree))
-            .child(panel)
-            .into_any_element()
-    }
-
-    /// Default Brightspace Lessons view: displays the selected module's rich overview HTML
-    /// (including banner images, headings, bullet points) followed by clickable sub-modules & items.
-    pub(super) fn course_content_overview(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(toc) = &self.toc else {
-            return div()
-                .py_8()
-                .child(caption(if self.loading {
-                    "Loading course content…"
-                } else {
-                    "No content available."
-                }))
-                .into_any_element();
         };
-        let module = self
-            .module
-            .and_then(|id| toc.modules.iter().find_map(|m| m.find(id)))
-            .or_else(|| toc.modules.first());
-        let Some(module) = module else {
-            return div()
-                .py_8()
-                .child(caption("No modules found for this course."))
-                .into_any_element();
-        };
-        let mod_id = module.module_id;
-        let mut page = div()
-            .id("course-content-scroll")
-            .track_scroll(&self.feed_scroll)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .pb_8()
-            .pr_2();
 
-        // Module heading + quick jump to first topic
-        let first_topic = module.topics.first().cloned().map(Arc::new);
-        page = page.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .pb_3()
-                .border_b_1()
-                .border_color(divider_color())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(fs(20.))
-                                .font_weight(FontWeight::BOLD)
-                                .child(module.title.clone()),
-                        )
-                        .child(pill(format!("{} items", module.count()), palette().muted)),
-                )
-                .when_some(first_topic, |s, t| {
-                    s.child(
-                        div()
-                            .id(("start-module", mod_id))
-                            .px_3()
-                            .py(px(6.))
-                            .rounded(r_md())
-                            .bg(tint(palette().accent, 0x22))
-                            .hover(|s| s.bg(tint(palette().accent, 0x32)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(fs(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette().accent))
-                            .child("Start")
-                            .child(icon("arrow").size(px(13.)).text_color(rgb(palette().accent)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resource(Arc::clone(&t), true, cx);
-                            })),
-                    )
-                }),
-        );
-
-        // Build left (description) and right (sub-sections + items) columns so wide screens
-        // show the module overview and its files side-by-side instead of leaving empty void.
-        let mut desc_col = None;
-        if let Some(doc) = self.module_desc_cache.get(&mod_id) {
-            let mut col = div()
-                .flex_shrink_0()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_3();
-            for block in &doc.blocks {
-                match block {
-                    crate::reader::Block::Heading { level, text } => {
-                        let line: String = text.iter().map(|s| s.text.as_str()).collect();
-                        let size = match level {
-                            1 => 20.,
-                            2 => 17.,
-                            _ => 15.,
-                        };
-                        col = col.child(
-                            div()
-                                .flex_shrink_0()
-                                .pt_2()
-                                .text_size(fs(size))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(line),
-                        );
-                    }
-                    crate::reader::Block::Paragraph(spans) => {
-                        let line: String = spans.iter().map(|s| s.text.as_str()).collect();
-                        if !line.trim().is_empty() {
-                            col = col.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(fs(13.))
-                                    .line_height(fs(21.))
-                                    .text_color(rgb(palette().foreground))
-                                    .child(line),
-                            );
-                        }
-                    }
-                    crate::reader::Block::Item {
-                        marker,
-                        depth,
-                        text,
-                    } => {
-                        let line: String = text.iter().map(|s| s.text.as_str()).collect();
-                        col = col.child(
-                            div()
-                                .flex_shrink_0()
-                                .pl(px(12. + *depth as f32 * 14.))
-                                .flex()
-                                .items_start()
-                                .gap_2()
-                                .text_size(fs(13.))
-                                .line_height(fs(21.))
-                                .child(
-                                    div()
-                                        .text_color(rgb(palette().accent))
-                                        .child(marker.clone()),
-                                )
-                                .child(div().flex_1().min_w_0().child(line)),
-                        );
-                    }
-                    crate::reader::Block::Image { url, alt } => {
-                        if let Some(path) = self.page_images.get(url) {
-                            col = col.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .max_w(px(540.))
-                                    .rounded(r_lg())
-                                    .overflow_hidden()
-                                    .border_1()
-                                    .border_color(tint(palette().foreground, 0x14))
-                                    .max_h(px(220.))
-                                    .child(
-                                        img(Arc::<std::path::Path>::from(path.as_path()))
-                                            .w_full()
-                                            .max_h(px(220.))
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
-                            );
-                        } else if !alt.is_empty() {
-                            col = col.child(caption(alt.clone()));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            desc_col = Some(col);
-        }
-
-        let mut right_col = div().flex().flex_col().gap_5();
-        let has_right = !module.modules.is_empty() || !module.topics.is_empty();
-
-        // Sub-modules grid (if any)
-        if !module.modules.is_empty() {
-            let mut sub_col = div().flex_shrink_0().flex().flex_col().gap_2();
-            sub_col = sub_col.child(caption("Sub-sections"));
-            for sub in &module.modules {
-                let sub_id = sub.module_id;
-                sub_col = sub_col.child(
-                    div()
-                        .id(("submod-card", sub_id))
-                        .flex_shrink_0()
-                        .px_4()
-                        .py_3()
-                        .rounded(r_md())
-                        .bg(rgb(palette().raised))
-                        .border_1()
-                        .border_color(tint(palette().foreground, 0x10))
-                        .hover(|s| s.border_color(tint(palette().accent, 0xaa)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .size(px(32.))
-                                        .flex_shrink_0()
-                                        .rounded(r_sm())
-                                        .bg(tint(palette().accent, 0x1e))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            icon("folder_open")
-                                                .size(px(16.))
-                                                .text_color(rgb(palette().accent)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(fs(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(sub.title.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(caption(format!("{} items", sub.count())))
-                                .child(
-                                    icon("chevron")
-                                        .size(px(14.))
-                                        .text_color(rgb(palette().muted)),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_module(Some(sub_id), cx);
-                        })),
-                );
-            }
-            right_col = right_col.child(sub_col);
-        }
-
-        // Topics inside this module
-        if !module.topics.is_empty() {
-            let mut items_col = div().flex_shrink_0().flex().flex_col().gap_1();
-            items_col = items_col.child(div().mb_1().child(caption("Items in this section")));
-            for topic in &module.topics {
-                let t = Arc::new(topic.clone());
-                let dl = Arc::clone(&t);
-                let tid = topic.topic_id;
-                let kind = topic.kind();
-                let (ico, col_hex) = topic_icon_and_color(topic, &kind);
-                let is_cached = self.cached_topics.contains(&tid);
-                let is_done = topic.is_completed();
-                let is_new = self.new_topics.contains(&tid);
-                items_col = items_col.child(
-                    div()
-                        .id(("mod-topic", tid))
-                        .flex_shrink_0()
-                        .px_3()
-                        .py(px(10.))
-                        .rounded(r_md())
-                        .hover(|s| s.bg(rgb(palette().raised)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .id(("mod-done", tid))
-                                .size(px(20.))
-                                .flex_shrink_0()
-                                .rounded(r_pill())
-                                .border_1()
-                                .border_color(if is_done {
-                                    rgb(palette().green)
-                                } else {
-                                    tint(palette().foreground, 0x26)
-                                })
-                                .bg(if is_done {
-                                    tint(palette().green, 0x24)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .when(is_done, |s| {
-                                    s.child(
-                                        icon("check")
-                                            .size(px(11.))
-                                            .text_color(rgb(palette().green)),
-                                    )
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.toggle_topic_completed(tid);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .flex_shrink_0()
-                                .rounded(r_sm())
-                                .bg(tint(col_hex, 0x1e))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(ico).size(px(15.)).text_color(rgb(col_hex))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(fs(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .child(topic.title.clone()),
-                        )
-                        .when(is_new, |s| s.child(pill("NEW", palette().green)))
-                        .child(pill(kind, col_hex))
-                        .when(topic.file(), |s| {
-                            s.child(
-                                icon_control(
-                                    ("mod-save", topic.topic_id),
-                                    if is_cached {
-                                        "Saved offline"
-                                    } else {
-                                        "Save offline"
-                                    },
-                                    icon(if is_cached { "check" } else { "download" })
-                                        .size(px(14.))
-                                        .text_color(rgb(if is_cached {
-                                            palette().green
-                                        } else {
-                                            palette().muted
-                                        })),
-                                )
-                                .size(px(30.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.resource(Arc::clone(&dl), false, cx);
-                                })),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resource(Arc::clone(&t), true, cx);
-                        })),
-                );
-            }
-            right_col = right_col.child(items_col);
-        }
-
-        let avail_w = self.viewport_width
-            - if self.state.sidebar_open {
-                self.state.sidebar_width
+        let sync_control = if let Some(sync) = &self.course_sync
+            && sync.course_id == course_id
+        {
+            let pct = if sync.total > 0 {
+                (sync.completed as f32 / sync.total as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-        let two_col = avail_w >= 1120.0 && desc_col.is_some() && has_right;
-        if two_col {
-            page = page.child(
-                div()
-                    .flex_shrink_0()
+            row()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    col()
+                        .w(140.0)
+                        .gap(4.0)
+                        .child(caption(format!(
+                            "Syncing {}/{}…",
+                            sync.completed, sync.total
+                        )))
+                        .child(
+                            el().w_full()
+                                .h(4.0)
+                                .radius(2.0)
+                                .fill(tint(p.foreground, 0x18))
+                                .child(
+                                    el().h(4.0)
+                                        .w_frac(pct)
+                                        .radius(2.0)
+                                        .fill(rgb(p.accent))
+                                        .motion(motion::SMOOTH),
+                                ),
+                        ),
+                )
+                .child(
+                    button("course/cancel-sync", "Cancel")
+                        .on_press(|s: &mut RustZone| s.cancel_course_offline_sync()),
+                )
+        } else {
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    button_icon("course/sync", "download", "Sync offline")
+                        .on_press(|s: &mut RustZone| s.start_course_offline_sync()),
+                )
+                .child(
+                    icon_button("course/web", "external", "Open in LearningZone")
+                        .on_press(move |s: &mut RustZone| {
+                            s.open_url(&format!("/d2l/home/{course_id}"));
+                        }),
+                )
+        };
+
+        let tab_bar = row()
+            .key("course/tabbar")
+            .w_full()
+            .px(20.0)
+            .py(10.0)
+            .items_center()
+            .justify_between()
+            .fill(rgb(p.panel))
+            .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(tab_btn("tab/activity", "Activity", "bell", CourseTab::Activity))
+                    .child(tab_btn("tab/content", "Content", "layers", CourseTab::Content))
+                    .child(tab_btn("tab/files", "Files", "folder", CourseTab::Files))
+                    .child(tab_btn("tab/quizzes", "Quizzes", "clipboard-check", CourseTab::Quizzes))
+                    .child(tab_btn("tab/grades", "Grades", "award", CourseTab::Grades)),
+            )
+            .child(sync_control);
+
+        let (tab_key, tab_body) = match self.course_tab {
+            CourseTab::Content => ("course-tab/content", self.content_browser_view()),
+            CourseTab::Activity => (
+                "course-tab/activity",
+                self.course_activity_view(course_id),
+            ),
+            CourseTab::Files => ("course-tab/files", self.course_files_view(course_id)),
+            CourseTab::Quizzes => ("course-tab/quizzes", self.course_quizzes_view(course_id)),
+            CourseTab::Grades => ("course-tab/grades", self.course_grades_list(course_id)),
+        };
+
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(tab_bar)
+            .child(
+                col()
+                    .key(tab_key)
                     .w_full()
-                    .flex()
-                    .items_start()
-                    .gap_8()
-                    .when_some(desc_col, |s, d| s.child(d.flex_1()))
-                    .child(right_col.w(px(440.)).flex_shrink_0()),
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .transition(motion::view_transition())
+                    .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                    .child(tab_body),
+            )
+    }
+
+    fn course_files_view(&self, course_id: u64) -> El {
+        let p = palette();
+
+        let mut filters = row().items_center().gap(6.0).flex_wrap();
+        let all_on = self.resource_filter.is_none();
+        filters = filters.child(motion::interactive(
+            el().key("files/filter-all")
+                .px(10.0)
+                .py(4.5)
+                .radius(r_pill())
+                .continuous_corners()
+                .fill(if all_on { rgb(p.accent) } else { rgb(p.panel) })
+                .border(1.0, if all_on { rgb(p.accent) } else { tint(p.foreground, 0x16) })
+                .motion(motion::SNAPPY)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustZone| {
+                    s.resource_filter = None;
+                    s.rebuild_rows();
+                })
+                .child(
+                    text("All")
+                        .font(font_ui(11.5, if all_on { 600.0 } else { 500.0 }))
+                        .color(if all_on { contrast_text(p.accent) } else { rgb(p.muted) }),
+                ),
+        ));
+        for kind in &self.available_kinds {
+            let active = self.resource_filter.as_deref() == Some(kind.as_str());
+            let k = kind.clone();
+            filters = filters.child(motion::interactive(
+                el().key(format!("files/filter-{kind}"))
+                    .px(10.0)
+                    .py(4.5)
+                    .radius(r_pill())
+                    .continuous_corners()
+                    .fill(if active { rgb(p.accent) } else { rgb(p.panel) })
+                    .border(1.0, if active { rgb(p.accent) } else { tint(p.foreground, 0x16) })
+                    .motion(motion::SNAPPY)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| {
+                        s.resource_filter = Some(k.clone());
+                        s.rebuild_rows();
+                    })
+                    .child(
+                        text(kind.as_str())
+                            .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
+                            .color(if active { contrast_text(p.accent) } else { rgb(p.muted) }),
+                    ),
+            ));
+        }
+
+        let controls = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
+            .child(filters)
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        button(
+                            "files/sort",
+                            format!("Sort: {}", self.state.resource_sort.label()),
+                        )
+                        .on_press(|s: &mut RustZone| {
+                            s.state.resource_sort = s.state.resource_sort.next();
+                            s.state.save();
+                            s.rebuild_rows();
+                        }),
+                    )
+                    .child(
+                        button(
+                            "files/layout",
+                            match self.state.resource_view_mode {
+                                ResourceViewMode::List => "List",
+                                ResourceViewMode::Compact => "Compact",
+                                ResourceViewMode::Grid => "Grid",
+                            },
+                        )
+                        .on_press(|s: &mut RustZone| {
+                            s.state.resource_view_mode = match s.state.resource_view_mode {
+                                ResourceViewMode::List => ResourceViewMode::Compact,
+                                ResourceViewMode::Compact => ResourceViewMode::Grid,
+                                ResourceViewMode::Grid => ResourceViewMode::List,
+                            };
+                            s.state.save();
+                        }),
+                    )
+                    .child(
+                        button_icon("files/download-all", "download", "Download all")
+                            .on_press(|s: &mut RustZone| s.download_visible_resources()),
+                    ),
+            );
+
+        let mut body = col().w_full().gap(6.0);
+        if self.rows.is_empty() {
+            body = body.child(
+                col()
+                    .w_full()
+                    .py(56.0)
+                    .center()
+                    .gap(8.0)
+                    .child(icon("folder", 28.0, rgb(p.muted)))
+                    .child(caption("No files match the current filter.")),
             );
         } else {
-            if let Some(d) = desc_col {
-                page = page.child(d.w_full().max_w(px(820.)).flex_shrink_0());
-            }
-            if has_right {
-                page = page.child(right_col.max_w(px(820.)).flex_shrink_0());
+            let compact = self.state.resource_view_mode == ResourceViewMode::Compact;
+            for r in &self.rows {
+                let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
+                let topic_open = Arc::clone(&r.topic);
+                let topic_dl = Arc::clone(&r.topic);
+                let tid = r.topic.topic_id;
+                let title_note = r.title.clone();
+                let is_dl = self.downloading.contains(&tid);
+                let is_cached = r.is_cached;
+
+                body = body.child(motion::interactive(
+                    row()
+                        .key(format!("file-row/{tid}"))
+                        .w_full()
+                        .px(14.0)
+                        .py(if compact { 7.0 } else { 11.0 })
+                        .items_center()
+                        .justify_between()
+                        .gap(12.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(1.0, divider_subtle())
+                        .hover_fill(rgb(p.raised))
+                        .hover_border(tint(color, 0x55))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(10.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    el().size(28.0, 28.0)
+                                        .radius(r_sm())
+                                        .continuous_corners()
+                                        .fill(tint(color, 0x22))
+                                        .center()
+                                        .child(icon(ic, 14.0, rgb(color))),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(1.0)
+                                        .child(
+                                            text(r.title.as_str())
+                                                .font(font_ui(13.0, 500.0))
+                                                .color(rgb(p.foreground))
+                                                .truncate(),
+                                        )
+                                        .child(if !compact {
+                                            caption(r.folder.clone())
+                                        } else {
+                                            el()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(pill(r.kind.clone(), color))
+                                .child(if r.is_cached {
+                                    pill("Cached", p.green)
+                                } else if is_dl {
+                                    pill("Downloading…", p.yellow)
+                                } else {
+                                    el()
+                                })
+                                .child(
+                                    icon_button(
+                                        format!("file-note/{tid}"),
+                                        "file_text",
+                                        "Notes",
+                                    )
+                                    .on_press(move |s: &mut RustZone| {
+                                        s.open_note_editor(course_id, tid, title_note.clone());
+                                    }),
+                                )
+                                .child(
+                                    icon_button(
+                                        format!("file-dl/{tid}"),
+                                        if r.is_cached { "folder_open" } else { "download" },
+                                        if r.is_cached { "Show in folder" } else { "Download" },
+                                    )
+                                    .on_press(move |s: &mut RustZone| {
+                                        s.resource(Arc::clone(&topic_dl), false, is_cached);
+                                    }),
+                                ),
+                        ),
+                ));
             }
         }
 
-        self.smooth_surface(scroll::Area::Feed, page, cx)
-            .into_any_element()
+        col()
+            .key("scroll/resources")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(
+                col()
+                    .w_full()
+                    .px(24.0)
+                    .py(18.0)
+                    .gap(14.0)
+                    .child(controls)
+                    .child(body),
+            )
     }
 
-    /// Course posts with a plain announcements and deadlines sidebar.
-    fn course_activity_view(&self, course_id: u64, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.query.to_lowercase();
-        let posts: Vec<_> = self
-            .activity_cache
-            .get(&course_id)
-            .into_iter()
-            .flatten()
-            .filter(|post| {
-                query.is_empty()
-                    || post.author.to_lowercase().contains(&query)
-                    || post.text.to_lowercase().contains(&query)
-                    || post
-                        .attachments
-                        .iter()
-                        .any(|file| file.name.to_lowercase().contains(&query))
-            })
-            .collect();
+    fn course_activity_view(&self, course_id: u64) -> El {
+        let p = palette();
+        let divider = tint(p.foreground, 0x24);
+        let posts = self.activity_cache.get(&course_id).cloned().unwrap_or_default();
+        let deadlines = self.deadlines_cache.get(&course_id).cloned().unwrap_or_default();
         let news: Vec<_> = self
             .news_cache
             .get(&course_id)
-            .into_iter()
-            .flatten()
-            .filter(|item| {
-                query.is_empty()
-                    || item.title.to_lowercase().contains(&query)
-                    || item.body.text.to_lowercase().contains(&query)
-            })
-            .collect();
-        let deadlines = self
-            .deadlines_cache
-            .get(&course_id)
             .cloned()
-            .unwrap_or_default();
-        let has_side = !news.is_empty() || !deadlines.is_empty();
-        let wide = self.viewport_width >= 1180.;
-        let divider = tint(palette().foreground, 0x28);
-        let section_heading = |name: &'static str, label: &'static str| {
-            div()
-                .flex_shrink_0()
-                .flex()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| !n.is_hidden)
+            .collect();
+
+        let section_heading = |icon_name: &'static str, label: &'static str| {
+            row()
+                .w_full()
                 .items_center()
-                .gap_2()
-                .text_size(fs(14.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette().foreground))
-                .pb_3()
-                .border_b_2()
-                .border_color(tint(palette().accent, 0x70))
-                .child(icon(name).size(px(14.)).text_color(rgb(palette().muted)))
-                .child(label)
+                .gap(8.0)
+                .pb(10.0)
+                .border_sides([0.0, 0.0, 2.0, 0.0], tint(p.accent, 0x70))
+                .child(icon(icon_name, 14.0, rgb(p.muted)))
+                .child(
+                    text(label)
+                        .font(font_ui(14.0, 700.0))
+                        .color(rgb(p.foreground)),
+                )
         };
-        let mut feed = div().flex_1().min_w_0().flex().flex_col().gap_6();
+
+        // Left column: Activity feed with date dividers, author avatars, attachments, and "Read post"
+        let mut feed = col().grow(1.0).min_w(0.0).gap(20.0);
         if posts.is_empty() {
-            feed = feed.child(caption(if self.loading {
-                "Loading posts…"
-            } else {
-                "No posts to show."
-            }));
+            feed = feed.child(
+                col()
+                    .w_full()
+                    .py(48.0)
+                    .center()
+                    .gap(8.0)
+                    .child(icon("bell", 26.0, rgb(p.muted)))
+                    .child(caption(if self.loading {
+                        "Loading posts…"
+                    } else {
+                        "No posts to show."
+                    })),
+            );
         } else {
             feed = feed.child(section_heading("list", "Latest posts"));
         }
+
         let mut previous_day = String::new();
         for (ix, post) in posts.into_iter().enumerate() {
             let date = post
@@ -1704,554 +442,575 @@ impl RustZone {
             let day = date.split(' ').next().unwrap_or_default();
             if !day.is_empty() && day != previous_day {
                 feed = feed.child(
-                    div()
-                        .flex()
+                    row()
+                        .w_full()
                         .items_center()
-                        .gap_3()
+                        .gap(10.0)
+                        .child(icon("calendar", 13.0, rgb(p.accent)))
                         .child(
-                            icon("calendar")
-                                .size(px(13.))
-                                .text_color(rgb(palette().accent)),
+                            text(day)
+                                .font(font_ui(11.5, 600.0))
+                                .color(rgb(p.accent)),
                         )
-                        .child(
-                            div()
-                                .text_size(fs(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette().accent))
-                                .child(day.to_owned()),
-                        )
-                        .child(div().flex_1().h(px(1.)).bg(divider)),
+                        .child(el().grow(1.0).h(1.0).fill(divider)),
                 );
                 previous_day = day.to_owned();
             }
-            let initials = post
+
+            let initials: String = post
                 .author
                 .split_whitespace()
-                .filter_map(|word| word.chars().next())
+                .filter_map(|w| w.chars().next())
                 .take(2)
                 .collect::<String>()
                 .to_uppercase();
-            let avatar =
-                if let Some(path) = post.author_image.as_ref().filter(|path| path.is_file()) {
-                    div()
-                        .size(px(44.))
-                        .flex_shrink_0()
-                        .rounded(r_pill())
-                        .overflow_hidden()
-                        .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
-                } else {
-                    div()
-                        .size(px(44.))
-                        .flex_shrink_0()
-                        .rounded(r_pill())
-                        .bg(tint(palette().accent, 0x28))
-                        .text_color(rgb(palette().accent))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(fs(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(initials)
-                };
-            let read_title = format!("{} · {}", post.author, date);
+
+            let avatar = if let Some(path) = post.author_image.as_ref()
+                && let Some(img) = self.cached_image(path).filter(|i| i.size().is_some())
+            {
+                el().size(42.0, 42.0)
+                    .radius(r_pill())
+                    .continuous_corners()
+                    .clip_rounded(r_pill())
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
+            } else {
+                el().size(42.0, 42.0)
+                    .radius(r_pill())
+                    .continuous_corners()
+                    .fill(tint(p.accent, 0x26))
+                    .center()
+                    .child(
+                        text(initials)
+                            .font(font_ui(13.5, 700.0))
+                            .color(rgb(p.accent)),
+                    )
+            };
+
+            let time_label = date
+                .split_once(' ')
+                .map(|(_, t)| t)
+                .unwrap_or(&date)
+                .to_owned();
+            let read_title = format!("{} — {}", post.author, date);
             let read_html = post.html.clone();
             let read_url = format!("/d2l/home/{course_id}");
-            let text = if post.html.trim().is_empty() {
+            let body_text = if post.html.trim().is_empty() {
                 post.text.clone()
             } else {
-                crate::api::strip_html_plain(&post.html)
+                strip_html_plain(&post.html)
             };
-            let mut entry = div()
-                .id(("activity-post", ix))
+
+            let mut entry = col()
+                .key(format!("activity/{}", post.id))
                 .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .pb_6()
-                .border_b_1()
-                .border_color(divider)
+                .pb(20.0)
+                .gap(12.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider)
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
+                    row()
+                        .w_full()
                         .items_center()
-                        .gap_3()
-                        .py_2()
+                        .gap(12.0)
                         .child(avatar)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
                                 .child(
-                                    div()
-                                        .text_size(fs(15.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .whitespace_normal()
-                                        .child(post.author.clone()),
+                                    text(post.author.as_str())
+                                        .font(font_ui(14.5, 700.0))
+                                        .color(rgb(p.foreground))
+                                        .wrap(),
                                 )
-                                .child(caption(
-                                    date.split_once(' ')
-                                        .map(|(_, time)| time)
-                                        .unwrap_or(&date)
-                                        .to_owned(),
-                                )),
+                                .child(caption(time_label)),
                         ),
                 );
-            for paragraph in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+
+            for para in body_text.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
                 entry = entry.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .pl(px(60.))
-                        .text_size(fs(13.))
-                        .line_height(fs(22.))
-                        .whitespace_normal()
-                        .child(paragraph.to_owned()),
+                    col().w_full().pl(54.0).child(
+                        text(para)
+                            .w_full()
+                            .font(font_ui(13.0, 400.0).lh(21.0))
+                            .color(rgb(p.foreground))
+                            .wrap()
+                            .selectable(true),
+                    ),
                 );
             }
+
             if !post.attachments.is_empty() {
-                let mut files = div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .pl(px(60.))
-                    .gap_1();
-                for (aix, attachment) in post.attachments.iter().enumerate() {
-                    let (name, color) = kind_icon_and_color(&attachment.kind);
-                    let attachment = attachment.clone();
-                    files = files.child(
-                        div()
-                            .id(("post-att", ix * 100 + aix))
+                let mut files = col().w_full().pl(54.0).gap(6.0);
+                for (aix, att) in post.attachments.iter().enumerate() {
+                    let (ic, color) = kind_icon_and_color(&att.kind);
+                    let att_clone = att.clone();
+                    files = files.child(motion::interactive(
+                        row()
+                            .key(format!("post-att/{ix}/{aix}"))
                             .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_start()
-                            .gap_3()
-                            .px_3()
-                            .py_3()
-                            .bg(tint(palette().accent, 0x12))
-                            .rounded(r_md())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(tint(palette().accent, 0x20)))
-                            .tooltip(|_, cx| cx.new(|_| Hint("Open attachment".into())).into())
-                            .child(icon(name).size(px(17.)).mt(px(2.)).text_color(rgb(color)))
+                            .px(12.0)
+                            .py(10.0)
+                            .items_center()
+                            .gap(10.0)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(tint(p.accent, 0x14))
+                            .border(1.0, tint(p.accent, 0x2a))
+                            .hover_fill(tint(p.accent, 0x24))
+                            .cursor(Cursor::Pointer)
+                            .help("Open attachment in app")
+                            .on_press(move |s: &mut RustZone| {
+                                s.open_activity_attachment(att_clone.clone());
+                            })
+                            .child(icon(ic, 16.0, rgb(color)))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(fs(13.))
-                                    .line_height(fs(20.))
-                                    .whitespace_normal()
-                                    .child(attachment.name.clone()),
+                                text(att.name.as_str())
+                                    .font(font_ui(13.0, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap(),
                             )
-                            .child(
-                                icon("open")
-                                    .size(px(15.))
-                                    .mt(px(2.))
-                                    .text_color(rgb(palette().accent)),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_activity_attachment(attachment.clone(), cx);
-                            })),
-                    );
+                            .child(icon("open", 14.0, rgb(p.accent))),
+                    ));
                 }
                 entry = entry.child(files);
             }
+
             entry = entry.child(
-                div()
-                    .flex_shrink_0()
-                    .pl(px(60.))
-                    .flex()
+                row()
+                    .w_full()
+                    .pl(54.0)
                     .justify_end()
-                    .child(
-                        div()
-                            .id(("read-post", ix))
-                            .flex()
+                    .child(motion::interactive(
+                        row()
+                            .key(format!("read-post/{ix}"))
+                            .px(8.0)
+                            .py(4.0)
                             .items_center()
-                            .gap_2()
-                            .py_1()
-                            .text_size(fs(11.))
-                            .text_color(rgb(palette().muted))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgb(palette().foreground)))
-                            .child(icon("book").size(px(14.)).text_color(rgb(palette().muted)))
-                            .child("Read post")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.read_announcement(
+                            .gap(6.0)
+                            .radius(r_sm())
+                            .hover_fill(tint(p.foreground, 0x10))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| {
+                                s.read_announcement(
                                     read_title.clone(),
                                     read_html.clone(),
                                     read_url.clone(),
-                                    cx,
                                 );
-                            })),
-                    ),
+                            })
+                            .child(icon("book", 13.5, rgb(p.muted)))
+                            .child(caption("Read post")),
+                    )),
             );
+
             feed = feed.child(entry);
         }
 
-        let mut sidebar = div().min_w_0().flex().flex_col().gap_6();
+        // Right rail: Course Deadlines + Course Announcements
+        let has_side = !deadlines.is_empty() || !news.is_empty();
+        let mut sidebar = col().w(290.0).gap(24.0);
+
         if !deadlines.is_empty() {
-            let mut dates = div()
+            let now = now_unix_secs();
+            let mut dl_col = col()
                 .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_4()
+                .gap(10.0)
                 .child(section_heading("calendar", "Deadlines"));
-            for (ix, deadline) in deadlines.into_iter().enumerate() {
-                let is_assignment = deadline.kind == crate::api::DeadlineKind::Assignment;
-                let urgency = deadline.urgency(crate::api::now_unix_secs());
+            for (ix, dl) in deadlines.into_iter().enumerate() {
+                let is_assignment = dl.kind == DeadlineKind::Assignment;
+                let urgency = dl.urgency(now);
                 let due_color = match urgency {
-                    crate::api::DeadlineUrgency::Overdue => palette().red,
-                    crate::api::DeadlineUrgency::DueSoon => palette().yellow,
-                    crate::api::DeadlineUrgency::ThisWeek => palette().accent,
-                    _ => palette().muted,
+                    DeadlineUrgency::DueSoon => p.yellow,
+                    DeadlineUrgency::ThisWeek => p.accent,
+                    DeadlineUrgency::Overdue
+                    | DeadlineUrgency::Later
+                    | DeadlineUrgency::NoDueDate => p.muted,
                 };
-                let due = deadline
+                let due = dl
                     .due_date
                     .as_deref()
                     .map(format_iso_short)
                     .unwrap_or_else(|| "No due date".into());
-                dates = dates.child(
-                    div()
-                        .id(("course-dl", ix))
+                let dl_id = dl.id;
+
+                dl_col = dl_col.child(motion::interactive(
+                    row()
+                        .key(format!("course-dl/{ix}"))
                         .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .flex()
+                        .px(10.0)
+                        .py(9.0)
                         .items_start()
-                        .gap_3()
-                        .py_3()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(tint(palette().foreground, 0x08)))
-                        .child(
-                            icon(if is_assignment { "award" } else { "clock" })
-                                .size(px(16.))
-                                .mt(px(2.))
-                                .text_color(rgb(due_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(fs(13.))
-                                        .line_height(fs(21.))
-                                        .whitespace_normal()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(deadline.title.clone()),
-                                )
-                                .child(caption(due).text_color(rgb(due_color))),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .gap(10.0)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .hover_fill(tint(p.foreground, 0x10))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| {
                             if is_assignment {
-                                this.open_assignment(course_id, deadline.id, None, cx);
+                                s.open_assignment(course_id, dl_id, None);
                             } else {
-                                this.open_url(&deadline.url, cx);
+                                s.open_quiz(course_id, dl_id);
                             }
-                        })),
-                );
+                        })
+                        .child(icon(
+                            if is_assignment { "award" } else { "clock" },
+                            15.0,
+                            rgb(due_color),
+                        ))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(
+                                    text(dl.title.as_str())
+                                        .font(font_ui(12.5, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .wrap(),
+                                )
+                                .child(
+                                    text(due)
+                                        .font(font_ui(11.5, 500.0))
+                                        .color(rgb(due_color)),
+                                ),
+                        ),
+                ));
             }
-            sidebar = sidebar.child(dates);
+            sidebar = sidebar.child(dl_col);
         }
+
         if !news.is_empty() {
-            let mut announcements = div()
+            let mut news_col = col()
                 .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_4()
+                .gap(12.0)
                 .child(section_heading("bell", "Announcements"));
-            for item in news {
-                let title = item.title.clone();
-                let html = if item.body.html.is_empty() {
-                    format!("<p>{}</p>", item.body.text)
-                } else {
-                    item.body.html.clone()
-                };
-                let url = format!("/d2l/lms/news/main.d2l?ou={course_id}");
-                let body = if item.body.text.trim().is_empty() {
-                    crate::api::strip_html_plain(&item.body.html)
-                } else {
-                    item.body.text.clone()
-                };
+            for (ix, item) in news.into_iter().take(6).enumerate() {
                 let date = item
                     .start_date
                     .as_deref()
                     .map(format_iso_short)
                     .unwrap_or_default();
-                announcements = announcements.child(
-                    div()
-                        .id(("course-news", item.id))
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .pb_4()
-                        .border_b_1()
-                        .border_color(divider)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(tint(palette().foreground, 0x08)))
-                        .tooltip(|_, cx| cx.new(|_| Hint("Read announcement".into())).into())
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(fs(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .whitespace_normal()
-                                        .child(item.title.clone()),
-                                )
-                                .child(
-                                    icon("open")
-                                        .size(px(14.))
-                                        .mt(px(2.))
-                                        .text_color(rgb(palette().muted)),
-                                ),
-                        )
-                        .child(caption(date))
-                        .when(!body.trim().is_empty(), |section| {
-                            section.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(fs(12.))
-                                    .line_height(fs(20.))
-                                    .whitespace_normal()
-                                    .text_color(tint(palette().foreground, 0xc0))
-                                    .child(body),
+                let body: String = strip_html_plain(&item.body.html).chars().take(150).collect();
+                let title = item.title.clone();
+                let html = item.body.html.clone();
+                let url = format!("/d2l/home/{course_id}");
+
+                let mut card = col()
+                    .key(format!("course-news/{ix}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .gap(5.0)
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
+                    .hover_fill(tint(p.foreground, 0x10))
+                    .cursor(Cursor::Pointer)
+                    .help("Read announcement")
+                    .on_press(move |s: &mut RustZone| {
+                        s.read_announcement(title.clone(), html.clone(), url.clone());
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .items_start()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                text(item.title.as_str())
+                                    .font(font_ui(13.0, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap(),
                             )
+                            .child(icon("open", 13.0, rgb(p.muted))),
+                    )
+                    .child(caption(date));
+
+                if !body.trim().is_empty() {
+                    card = card.child(
+                        text(body)
+                            .font(font_ui(12.0, 400.0))
+                            .color(tint(p.foreground, 0xc0))
+                            .max_lines(3),
+                    );
+                }
+                news_col = news_col.child(motion::interactive(card));
+            }
+            sidebar = sidebar.child(news_col);
+        }
+
+        let mut layout = row()
+            .w_full()
+            .px(28.0)
+            .py(22.0)
+            .items_start()
+            .gap(28.0)
+            .child(feed);
+        if has_side {
+            layout = layout.child(sidebar);
+        }
+
+        col()
+            .key("scroll/activity")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(layout)
+    }
+
+    fn course_grades_list(&self, course_id: u64) -> El {
+        let p = palette();
+        let mut list = col().w_full().gap(8.0);
+        match self.grades_cache.get(&course_id) {
+            Some(grades) if !grades.is_empty() => {
+                for (ix, g) in grades.iter().enumerate() {
+                    let score = g.display_score();
+                    let color = match g.ratio() {
+                        Some(r) if r >= 0.7 => p.green,
+                        Some(r) if r >= 0.4 => p.yellow,
+                        Some(_) => p.red,
+                        None => p.muted,
+                    };
+                    let comment = g
+                        .comments
+                        .as_ref()
+                        .map(|c| {
+                            if !c.text.trim().is_empty() {
+                                c.text.trim().to_owned()
+                            } else {
+                                crate::api::strip_html_plain(&c.html)
+                            }
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.read_announcement(title.clone(), html.clone(), url.clone(), cx);
-                        })),
+                        .filter(|s| !s.is_empty());
+
+                    let mut card = col()
+                        .key(format!("cgrade/{course_id}/{ix}"))
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(6.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(1.0, divider_subtle())
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(12.0)
+                                .child(
+                                    text(g.grade_object_name.as_str())
+                                        .font(font_ui(13.5, 600.0))
+                                        .color(rgb(p.foreground))
+                                        .truncate(),
+                                )
+                                .child(pill(score, color)),
+                        );
+                    if let Some(c) = comment {
+                        card = card.child(
+                            text(c)
+                                .font(font_ui(12.5, 400.0))
+                                .color(rgb(p.muted))
+                                .wrap(),
+                        );
+                    }
+                    list = list.child(card);
+                }
+            }
+            _ => {
+                list = list.child(
+                    col()
+                        .w_full()
+                        .py(56.0)
+                        .center()
+                        .gap(8.0)
+                        .child(icon("award", 28.0, rgb(p.muted)))
+                        .child(caption("No grades published for this course yet.")),
                 );
             }
-            sidebar = sidebar.child(announcements);
         }
-        let layout = if wide && has_side {
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .items_start()
-                .gap_8()
-                .pb_10()
-                .child(feed)
-                .child(sidebar.w(fs(240.)).flex_shrink_0().pl_6())
-        } else {
-            div()
-                .w_full()
-                .max_w(px(880.))
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap_8()
-                .pb_10()
-                .child(feed.flex_shrink_0())
-                .when(has_side, |layout| {
-                    layout.child(sidebar.w_full().flex_shrink_0())
-                })
-        };
-        let list = div()
-            .id("course-activity-scroll")
-            .track_scroll(&self.feed_scroll)
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .pr_2()
-            .child(layout);
-        self.smooth_surface(scroll::Area::Feed, list, cx)
-            .into_any_element()
+
+        col()
+            .key("scroll/course-grades")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(col().w_full().px(24.0).py(20.0).child(list))
     }
 
-    fn course_grades_list(&self, course_id: u64, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.query.to_lowercase();
-        let grades = self.grades_cache.get(&course_id).cloned().unwrap_or_default();
-        let filtered: Vec<_> = grades
-            .into_iter()
-            .filter(|g| {
-                query.is_empty() || g.grade_object_name.to_lowercase().contains(&query)
-            })
-            .collect();
-        let mut list = div()
-            .id("course-grades-scroll")
-            .track_scroll(&self.feed_scroll)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pb_6();
-        let ratios: Vec<f64> = filtered.iter().filter_map(|g| g.ratio()).collect();
-        let avg_ratio = if ratios.is_empty() {
-            None
-        } else {
-            Some(ratios.iter().sum::<f64>() / ratios.len() as f64)
-        };
-        if let Some(avg) = avg_ratio {
-            let pct = (avg * 100.0).round() as u32;
-            let bar_col = if avg >= 0.7 {
-                palette().green
-            } else if avg >= 0.4 {
-                palette().yellow
-            } else {
-                palette().red
-            };
+    fn course_quizzes_view(&self, course_id: u64) -> El {
+        let p = palette();
+        let mut list = col().w_full().max_w(860.0).gap(10.0);
+
+        if self.course_quizzes_loading.contains(&course_id)
+            && !self.course_quizzes.contains_key(&course_id)
+        {
             list = list.child(
-                div()
-                    .p_4()
-                    .mb_2()
-                    .rounded(r_md())
-                    .bg(rgb(palette().raised))
-                    .border_1()
-                    .border_color(tint(bar_col, 0x44))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(fs(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Course Grade Summary"),
-                            )
-                            .child(caption(format!(
-                                "{} of {} items scored",
-                                ratios.len(),
-                                filtered.len()
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(120.))
-                                    .h(px(8.))
-                                    .rounded(r_pill())
-                                    .bg(tint(palette().foreground, 0x16))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(120.0 * (avg as f32).clamp(0.0, 1.0)))
-                                            .bg(rgb(bar_col)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(fs(16.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(bar_col))
-                                    .child(format!("{pct}%")),
-                            ),
-                    ),
+                col()
+                    .w_full()
+                    .py(56.0)
+                    .center()
+                    .gap(8.0)
+                    .child(icon("clock", 26.0, rgb(p.accent)))
+                    .child(caption("Loading quizzes…")),
             );
-        }
-        if filtered.is_empty() {
-            list = list.child(div().py_8().child(caption(if self.loading {
-                "Loading grades…"
-            } else {
-                "No grades published for this course yet."
-            })));
-        }
-        for (ix, grade) in filtered.iter().enumerate() {
-            let score = grade.display_score();
-            let ratio = grade.ratio();
-            let score_color = match ratio {
-                Some(r) if r >= 0.7 => palette().green,
-                Some(r) if r >= 0.4 => palette().yellow,
-                Some(_) => palette().red,
-                None => palette().foreground,
-            };
-            let comment = grade
-                .comments
-                .as_ref()
-                .map(|c| c.text.trim())
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned);
-            list = list.child(
-                div()
-                    .id(("grade-row", ix))
-                    .p_4()
-                    .rounded(r_md())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(rgb(palette().border))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
+        } else if let Some(items) = self.course_quizzes.get(&course_id)
+            && !items.is_empty()
+        {
+            let mut active: Vec<&crate::quiz::QuizListItem> = Vec::new();
+            let mut past: Vec<&crate::quiz::QuizListItem> = Vec::new();
+            for item in items {
+                match item.availability {
+                    crate::quiz::QuizAvailability::Open
+                    | crate::quiz::QuizAvailability::NotYetOpen => active.push(item),
+                    _ => past.push(item),
+                }
+            }
+
+            let render_quiz_row = |q: &crate::quiz::QuizListItem| {
+                let qid = q.quiz_id;
+                let (status_lbl, status_col) = match q.availability {
+                    crate::quiz::QuizAvailability::Open => ("Open", p.green),
+                    crate::quiz::QuizAvailability::NotYetOpen => ("Upcoming", p.yellow),
+                    crate::quiz::QuizAvailability::Closed => ("Closed", p.muted),
+                    crate::quiz::QuizAvailability::Inactive => ("Unavailable", p.muted),
+                    crate::quiz::QuizAvailability::NoAttemptsLeft => ("Completed", p.muted),
+                };
+                let attempts_str = if q.unlimited_attempts {
+                    "∞".into()
+                } else {
+                    q.attempts_allowed.unwrap_or(1).to_string()
+                };
+                let mut meta = row().items_center().gap(14.0).flex_wrap();
+                if let Some(due) = q.due_date.as_deref() {
+                    meta = meta.child(
+                        row()
                             .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(fs(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(grade.grade_object_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(fs(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(score_color))
-                                    .child(score),
-                            ),
-                    )
-                    .when_some(comment, |s, text| {
-                        s.child(
-                            div()
-                                .text_size(fs(12.))
-                                .text_color(rgb(palette().muted))
-                                .child(text),
+                            .gap(5.0)
+                            .child(icon("calendar", 12.0, rgb(p.yellow)))
+                            .child(caption(format_iso_short(due))),
+                    );
+                } else if let Some(end) = q.end_date.as_deref() {
+                    meta = meta.child(
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .child(icon("calendar", 12.0, rgb(p.muted)))
+                            .child(caption(format_iso_short(end))),
+                    );
+                }
+                if let Some(mins) = q.time_limit_minutes {
+                    meta = meta.child(
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .child(icon("clock", 12.0, rgb(p.muted)))
+                            .child(caption(format!("{mins}m"))),
+                    );
+                }
+                meta = meta.child(
+                    row()
+                        .items_center()
+                        .gap(5.0)
+                        .child(icon("layers", 12.0, rgb(p.muted)))
+                        .child(caption(attempts_str)),
+                );
+
+                motion::interactive(
+                    row()
+                        .key(format!("course-quiz/{qid}"))
+                        .w_full()
+                        .px(16.0)
+                        .py(13.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(12.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(1.0, divider_subtle())
+                        .hover_fill(rgb(p.raised))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.open_quiz(course_id, qid))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(12.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(icon("clipboard-check", 16.0, rgb(status_col)))
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(4.0)
+                                        .child(
+                                            text(q.name.as_str())
+                                                .w_full()
+                                                .font(font_ui(13.5, 600.0))
+                                                .color(rgb(p.foreground))
+                                                .wrap(),
+                                        )
+                                        .child(meta),
+                                ),
                         )
-                    }),
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(if q.requires_password {
+                                    icon("lock", 13.0, rgb(p.muted))
+                                } else {
+                                    el()
+                                })
+                                .child(pill(status_lbl, status_col)),
+                        ),
+                )
+            };
+
+            let has_active = !active.is_empty();
+            if has_active {
+                list = list.child(caption(format!("Active ({})", active.len())));
+                for q in active {
+                    list = list.child(render_quiz_row(q));
+                }
+            }
+            if !past.is_empty() {
+                list = list.child(
+                    col()
+                        .w_full()
+                        .pt(if has_active { 8.0 } else { 0.0 })
+                        .child(caption(format!("Past Quizzes ({})", past.len()))),
+                );
+                for q in past {
+                    list = list.child(render_quiz_row(q));
+                }
+            }
+        } else {
+            list = list.child(
+                col()
+                    .w_full()
+                    .py(56.0)
+                    .center()
+                    .gap(8.0)
+                    .child(icon("clipboard-check", 28.0, rgb(p.muted)))
+                    .child(caption("No quizzes in this course.")),
             );
         }
-        self.smooth_surface(scroll::Area::Feed, list, cx)
-            .into_any_element()
-    }
 
+        col()
+            .key("scroll/course-quizzes")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(col().w_full().px(24.0).py(20.0).child(list))
+    }
 }

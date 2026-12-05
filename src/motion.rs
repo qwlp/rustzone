@@ -1,49 +1,63 @@
-use gpui::{prelude::*, *};
-use std::time::Duration;
+//! Spring physics and transition presets powered by Rune's render-thread motion engine.
+use rune::{Curve, Easing, Edge, El, Spring, Transition};
 
-/// Preserves the usual div builder API and caller styling across controls.
-#[derive(IntoElement)]
-pub struct Control {
-    element: Stateful<Div>,
+/// Crisp, responsive spring for interactive controls, active tabs, and selection indicators.
+pub const SNAPPY: Spring = Spring::new(0.24, 0.08);
+
+/// Smooth, zero-overshoot spring for layout panels, sidebars, and drawers.
+pub const SMOOTH: Spring = Spring::new(0.32, 0.0);
+
+/// Organic pop spring for modals, command palette, and toast notifications.
+pub const POP: Spring = Spring::new(0.30, 0.14);
+
+/// Fast hover enter / smooth exit curves for buttons and list rows.
+pub fn hover_enter() -> Curve {
+    Curve::tween(0.11, Easing::EASE_OUT)
 }
 
-pub fn control(element: Stateful<Div>) -> Control {
-    Control { element }
+pub fn hover_exit() -> Curve {
+    Curve::tween(0.18, Easing::EASE_OUT)
 }
 
-impl Styled for Control {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.element.style()
-    }
+/// Tactile press scale for buttons and cards.
+pub const BTN_PRESS_SCALE: f32 = 0.965;
+pub const CARD_PRESS_SCALE: f32 = 0.988;
+
+/// Subtle vertical rise + fade for switching main views and detail panels.
+pub fn view_transition() -> Transition {
+    Transition::opacity().combined(Transition::offset(0.0, 10.0))
 }
 
-impl InteractiveElement for Control {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.element.interactivity()
-    }
+/// Crisp scale + fade for modals and command palette.
+pub fn modal_transition() -> Transition {
+    Transition::opacity().combined(Transition::scale(0.95))
 }
 
-impl StatefulInteractiveElement for Control {}
-
-impl ParentElement for Control {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.element.extend(elements);
-    }
+/// Backdrop dimmer fade.
+pub fn backdrop_transition() -> Transition {
+    Transition::opacity()
 }
 
-impl RenderOnce for Control {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        // Preserve positioning and hover handlers supplied by the caller. Moving a
-        // control on hover also moves its hitbox and can repeatedly enter/leave it.
-        self.element
-    }
+/// Slide-in from trailing edge for outline/inspector panels.
+pub fn side_panel_transition() -> Transition {
+    Transition::opacity().combined(Transition::move_edge(Edge::Trailing))
 }
 
-pub fn entrance() -> Animation {
-    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint())
+/// Toast notification pop-in from bottom.
+pub fn toast_transition() -> Transition {
+    Transition::opacity()
+        .combined(Transition::offset(0.0, 14.0))
+        .combined(Transition::scale(0.96))
 }
 
-pub fn fade(panel: Div, t: f32) -> Div {
-    // Entrance effects must not change layout or scroll viewport bounds.
-    panel.opacity(0.65 + 0.35 * t)
+/// Attaches standard smooth hover/press physics to an interactive control.
+pub fn interactive(el: El) -> El {
+    el.press_scale(BTN_PRESS_SCALE)
+        .hover_motion(hover_enter(), hover_exit())
+}
+
+/// Attaches subtle card press physics and hover motion.
+pub fn interactive_card(el: El) -> El {
+    el.press_scale(CARD_PRESS_SCALE)
+        .hover_motion(hover_enter(), hover_exit())
 }

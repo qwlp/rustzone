@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-cargo test --locked -j "${CARGO_BUILD_JOBS:-3}"
-cargo clippy --locked -j "${CARGO_BUILD_JOBS:-3}" -- -D warnings
+cargo test --locked -j "${CARGO_BUILD_JOBS:-$(nproc)}"
+cargo clippy --locked -j "${CARGO_BUILD_JOBS:-$(nproc)}" -- -D warnings

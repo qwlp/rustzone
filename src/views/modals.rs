@@ -1,1901 +1,783 @@
-#[allow(unused_imports)]
+//! Animated frosted-backdrop modals: Command Palette, Settings, Sign-in/Cookie, Note Editor, Lightbox, and Help.
 use crate::{
-    CourseTab, PaletteItem, RustZone, View,
-    api::{Course, Module, format_iso_short},
-    cache::{CourseViewMode, ResourceViewMode},
-    scroll,
+    NoteEditor, PaletteAction, PaletteItem, RustZone, View, cache, motion, platform,
     theme::palette,
     ui::{
-        Hint, button, caption, divider_color, divider_subtle, fs, icon, icon_button, icon_control,
-        pill, r_lg, r_md, r_pill, r_sm, tint,
+        button, button_accent, button_icon, caption, contrast_text, divider_color, divider_subtle,
+        font_mono, font_ui, h_divider, icon, icon_button, kbd, modal_shadow, pill, r_lg, r_md,
+        r_pill, r_sm, rgb, scroll_spec, tint,
     },
 };
-#[allow(unused_imports)]
-use super::{kind_icon_and_color, topic_icon_and_color};
-use gpui::{div, img, prelude::*, px, rgb, *};
-#[allow(unused_imports)]
-use std::{sync::Arc, time::Duration};
+use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text, text_input};
+
+fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El) -> El {
+    el().key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::BLACK.alpha(0.52))
+        .backdrop_blur(8.0)
+        .transition(motion::backdrop_transition())
+        .transition_motion(motion::SNAPPY, motion::SNAPPY)
+        .modal(true, dismiss)
+        .child(card)
+}
 
 impl RustZone {
-    pub fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current_size = palette().font_size;
-        let is_auto_size = self.state.ui_font_size.is_none();
-        let is_auto_theme = self.state.theme_override.is_none();
-
-        let mut theme_rows = div().flex().flex_col().gap_2();
-        for (row_ix, chunk) in self.available_themes.chunks(3).enumerate() {
-            let mut row = div().flex_shrink_0().flex().gap_2();
-            for (col_ix, entry) in chunk.iter().enumerate() {
-                let name = entry.name.clone();
-                let active = self.state.theme_override.as_deref() == Some(name.as_str());
-                row = row.child(
-                    div()
-                        .id(("theme-opt", row_ix * 3 + col_ix))
-                        .flex_1()
-                        .min_w_0()
-                        .px_3()
-                        .py(px(10.))
-                        .rounded(r_md())
-                        .bg(rgb(if active {
-                            palette().raised
-                        } else {
-                            palette().panel
-                        }))
-                        .border_1()
-                        .border_color(if active {
-                            tint(palette().accent, 0xcc)
-                        } else {
-                            tint(palette().foreground, 0x12)
-                        })
-                        .hover(|s| s.border_color(tint(palette().accent, 0x99)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(20.))
-                                .flex_shrink_0()
-                                .rounded(r_sm())
-                                .bg(rgb(entry.background))
-                                .border_1()
-                                .border_color(tint(entry.foreground, 0x33))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .size(px(8.))
-                                        .rounded(px(99.))
-                                        .bg(rgb(entry.accent)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(fs(12.))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(rgb(if active {
-                                    palette().accent
-                                } else {
-                                    palette().foreground
-                                }))
-                                .truncate()
-                                .child(name.clone()),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_theme_override(Some(name.clone()), cx);
-                        })),
-                );
-            }
-            for _ in chunk.len()..3 {
-                row = row.child(div().flex_1().min_w_0());
-            }
-            theme_rows = theme_rows.child(row);
-        }
-
-        div()
-            .id("settings-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(hsla(0., 0., 0., 0.72))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_modal = false;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("settings-dialog")
-                    .occlude()
-                    .w(px(680.))
-                    .max_h(px(760.))
-                    .p_6()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(divider_color())
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .pb_3()
-                            .border_b_1()
-                            .border_color(divider_color())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        icon("settings")
-                                            .size(px(18.))
-                                            .text_color(rgb(palette().accent)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(fs(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Settings"),
-                                    ),
-                            )
-                            .child(
-                                icon_button("close-settings", "close", "Close · Esc").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.settings_modal = false;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    // Typography (UI Font Size + Reader Font)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .p_4()
-                            .rounded(r_md())
-                            .bg(rgb(palette().raised))
-                            .border_1()
-                            .border_color(divider_color())
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            // UI Font Size
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(fs(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(crate::ui::label_icon("type", "UI Font Size")),
-                                            )
-                                            .child(caption(if is_auto_size {
-                                                format!("{current_size:.0} px · Automatic")
-                                            } else {
-                                                format!("{current_size:.0} px · Custom override")
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .rounded(r_md())
-                                                    .bg(rgb(palette().panel))
-                                                    .border_1()
-                                                    .border_color(divider_color())
-                                                    .child(
-                                                        crate::ui::icon_button(
-                                                            "ui-font-dec",
-                                                            "minus",
-                                                            "Decrease UI font size",
-                                                        )
-                                                        .size(px(30.))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.adjust_ui_font_size(-1.0, cx);
-                                                        })),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(46.))
-                                                            .flex()
-                                                            .justify_center()
-                                                            .text_size(fs(12.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child(format!("{current_size:.0}px")),
-                                                    )
-                                                    .child(
-                                                        crate::ui::icon_button(
-                                                            "ui-font-inc",
-                                                            "plus",
-                                                            "Increase UI font size",
-                                                        )
-                                                        .size(px(30.))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.adjust_ui_font_size(1.0, cx);
-                                                        })),
-                                                    ),
-                                            )
-                                            .when(!is_auto_size, |s| {
-                                                s.child(
-                                                    crate::ui::button_icon(
-                                                        "ui-font-reset",
-                                                        "refresh",
-                                                        "Auto",
-                                                    )
-                                                    .px_3()
-                                                    .py(px(5.))
-                                                    .text_color(rgb(palette().accent))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.reset_ui_font_size(cx);
-                                                    })),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            // Reader Font Size & Style
-                            .child(
-                                div()
-                                    .pt_3()
-                                    .border_t_1()
-                                    .border_color(divider_subtle())
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(fs(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(crate::ui::label_icon("book", "Reader Font")),
-                                            )
-                                            .child(caption(format!(
-                                                "{:.0} px · {}",
-                                                self.state.reader_font_size,
-                                                if self.state.reader_prose_font {
-                                                    "Prose sans-serif"
-                                                } else {
-                                                    "Omarchy monospace"
-                                                }
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .rounded(r_md())
-                                                    .bg(rgb(palette().panel))
-                                                    .border_1()
-                                                    .border_color(divider_color())
-                                                    .child(
-                                                        crate::ui::icon_button(
-                                                            "reader-sz-dec",
-                                                            "minus",
-                                                            "Decrease reader font size",
-                                                        )
-                                                        .size(px(30.))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.adjust_reader_zoom(-1.0, cx);
-                                                        })),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(46.))
-                                                            .flex()
-                                                            .justify_center()
-                                                            .text_size(fs(12.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child(format!(
-                                                                "{:.0}px",
-                                                                self.state.reader_font_size
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        crate::ui::icon_button(
-                                                            "reader-sz-inc",
-                                                            "plus",
-                                                            "Increase reader font size",
-                                                        )
-                                                        .size(px(30.))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.adjust_reader_zoom(1.0, cx);
-                                                        })),
-                                                    ),
-                                            )
-                                            .child(
-                                                button(
-                                                    "reader-font-style",
-                                                    if self.state.reader_prose_font {
-                                                        "Prose"
-                                                    } else {
-                                                        "Mono"
-                                                    },
-                                                )
-                                                .px_3()
-                                                .py(px(5.))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_prose_font(cx);
-                                                })),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // Theme Override Picker
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(fs(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(crate::ui::label_icon("layers", "Theme")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("theme-auto")
-                                            .px_3()
-                                            .py(px(5.))
-                                            .rounded(r_md())
-                                            .border_1()
-                                            .border_color(if is_auto_theme {
-                                                tint(palette().accent, 0x66)
-                                            } else {
-                                                divider_color()
-                                            })
-                                            .bg(if is_auto_theme {
-                                                tint(palette().accent, 0x20)
-                                            } else {
-                                                rgb(palette().raised)
-                                            })
-                                            .text_size(fs(11.))
-                                            .font_weight(if is_auto_theme {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(rgb(if is_auto_theme {
-                                                palette().accent
-                                            } else {
-                                                palette().muted
-                                            }))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(tint(palette().accent, 0x24)))
-                                            .child("Follow Omarchy (Auto)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_theme_override(None, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-themes-scroll")
-                                    .track_scroll(&self.settings_scroll)
-                                    .h(px(212.))
-                                    .p_2()
-                                    .rounded(r_md())
-                                    .bg(rgb(palette().background))
-                                    .border_1()
-                                    .border_color(divider_color())
-                                    .overflow_y_scroll()
-                                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                                    .child(theme_rows.flex_shrink_0()),
-                            ),
-                    )
-                    // Notifications & Storage / Cache Manager
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .p_4()
-                            .rounded(r_md())
-                            .bg(rgb(palette().raised))
-                            .border_1()
-                            .border_color(divider_color())
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(fs(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(crate::ui::label_icon("bell", "Desktop Notifications")),
-                                            )
-                                            .child(caption(
-                                                if cfg!(target_os = "macos") {
-                                                    "Send macOS notifications on new grades, slides, or posts"
-                                                } else {
-                                                    "Notify via notify-send on new grades, slides, or posts"
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("toggle-notifications")
-                                            .flex_shrink_0()
-                                            .px_3()
-                                            .py(px(5.))
-                                            .rounded(r_md())
-                                            .cursor_pointer()
-                                            .bg(if self.state.notifications_enabled {
-                                                tint(palette().green, 0x24)
-                                            } else {
-                                                rgb(palette().raised)
-                                            })
-                                            .text_size(fs(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(if self.state.notifications_enabled {
-                                                palette().green
-                                            } else {
-                                                palette().muted
-                                            }))
-                                            .child(if self.state.notifications_enabled {
-                                                "Enabled"
-                                            } else {
-                                                "Off"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.notifications_enabled =
-                                                    !this.state.notifications_enabled;
-                                                this.state.save();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pt_3()
-                                    .border_t_1()
-                                    .border_color(divider_subtle())
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(fs(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(crate::ui::label_icon("archive", "Storage & Cache")),
-                                            )
-                                            .child(caption(format!(
-                                                "Previews {} ({}) · Cache {} · Downloads {} ({})",
-                                                crate::cache::format_bytes(
-                                                    self.cache_stats.previews_bytes
-                                                ),
-                                                self.cache_stats.previews_count,
-                                                crate::cache::format_bytes(
-                                                    self.cache_stats.resources_bytes
-                                                ),
-                                                crate::cache::format_bytes(
-                                                    self.cache_stats.downloads_bytes
-                                                ),
-                                                self.cache_stats.downloads_count,
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("clear-preview-cache")
-                                            .flex_shrink_0()
-                                            .px_3()
-                                            .py(px(5.))
-                                            .rounded(r_md())
-                                            .bg(tint(palette().red, 0x1e))
-                                            .hover(|s| s.bg(tint(palette().red, 0x30)))
-                                            .cursor_pointer()
-                                            .text_size(fs(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette().red))
-                                            .child(crate::ui::label_icon("trash", "Clear previews"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_preview_cache(cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    pub fn cookie_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let has_profile = crate::auth::has_saved_profile();
-        let keyring_ok = crate::auth::keyring_available();
-        let masked_pass: String = "•".repeat(self.cred_password.chars().count());
-        let user_active = self.cred_field == Some(crate::CredField::Username);
-        let pass_active = self.cred_field == Some(crate::CredField::Password);
-        div()
-            .id("cookie-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(hsla(0., 0., 0., 0.65))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.cookie_modal = false;
-                this.cred_field = None;
-                this.cred_password.clear();
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("cookie-dialog")
-                    .w(px(580.))
-                    .p_6()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(rgb(palette().accent))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(fs(17.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Sign in to DMU LearningZone"),
-                            )
-                            .child(
-                                icon_button("close-cookie-modal", "close", "Close · Esc").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.cookie_modal = false;
-                                        this.cred_field = None;
-                                        this.cred_password.clear();
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(fs(13.))
-                            .line_height(fs(20.))
-                            .text_color(rgb(palette().muted))
-                            .child("Save your DMU login in the system keyring so RustZone renews expired LearningZone sessions automatically in the background (only opening a popup if Microsoft asks for MFA)."),
-                    )
-                    .when(keyring_ok, |s| {
-                        s.child(
-                            div()
-                                .p_4()
-                                .rounded(r_md())
-                                .bg(rgb(palette().raised))
-                                .border_1()
-                                .border_color(rgb(palette().border))
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(fs(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child("Auto Sign-In (System Keyring)"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(fs(12.))
-                                                .text_color(rgb(if self.has_saved_credentials {
-                                                    palette().green
-                                                } else {
-                                                    palette().muted
-                                                }))
-                                                .child(if self.has_saved_credentials {
-                                                    "Saved in keyring"
-                                                } else {
-                                                    "Not configured"
-                                                }),
-                                        ),
-                                )
-                                .when(!self.has_saved_credentials, |s| {
-                                    s.child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .id("cred-user-input")
-                                                    .flex_1()
-                                                    .px_3()
-                                                    .py_2()
-                                                    .rounded(r_md())
-                                                    .bg(rgb(palette().panel))
-                                                    .border_1()
-                                                    .border_color(rgb(if user_active {
-                                                        palette().accent
-                                                    } else {
-                                                        palette().border
-                                                    }))
-                                                    .text_size(fs(13.))
-                                                    .text_color(rgb(
-                                                        if self.cred_username.is_empty() {
-                                                            palette().muted
-                                                        } else {
-                                                            palette().foreground
-                                                        },
-                                                    ))
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cred_field =
-                                                            Some(crate::CredField::Username);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.cred_username.is_empty() {
-                                                        if user_active {
-                                                            "DMU username|".to_owned()
-                                                        } else {
-                                                            "DMU username (e.g. p1234567)".to_owned()
-                                                        }
-                                                    } else if user_active {
-                                                        format!("{}|", self.cred_username)
-                                                    } else {
-                                                        self.cred_username.clone()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("cred-pass-input")
-                                                    .flex_1()
-                                                    .px_3()
-                                                    .py_2()
-                                                    .rounded(r_md())
-                                                    .bg(rgb(palette().panel))
-                                                    .border_1()
-                                                    .border_color(rgb(if pass_active {
-                                                        palette().accent
-                                                    } else {
-                                                        palette().border
-                                                    }))
-                                                    .text_size(fs(13.))
-                                                    .text_color(rgb(
-                                                        if self.cred_password.is_empty() {
-                                                            palette().muted
-                                                        } else {
-                                                            palette().foreground
-                                                        },
-                                                    ))
-                                                    .cursor_text()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cred_field =
-                                                            Some(crate::CredField::Password);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if self.cred_password.is_empty() {
-                                                        if pass_active {
-                                                            "Password|".to_owned()
-                                                        } else {
-                                                            "DMU password".to_owned()
-                                                        }
-                                                    } else if pass_active {
-                                                        format!("{masked_pass}|")
-                                                    } else {
-                                                        masked_pass
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                crate::ui::button_icon("save-creds-btn", "key", "Save & Auto Sign In")
-                                                    .bg(rgb(palette().accent))
-                                                    .text_color(rgb(palette().background))
-                                                    .border_color(rgb(palette().accent))
-                                                    .when(self.auth_in_progress, |s| s.opacity(0.6))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.save_dmu_credentials(cx);
-                                                    })),
-                                            )
-                                            .child(caption("Tab to switch · Enter to save")),
-                                    )
-                                })
-                                .when(self.has_saved_credentials, |s| {
-                                    s.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(
-                                                crate::ui::button_icon(
-                                                    "auto-signin-now-btn", "key",
-                                                    if self.auth_in_progress {
-                                                        "Signing in…"
-                                                    } else {
-                                                        "Auto Sign In Now"
-                                                    },
-                                                )
-                                                .bg(rgb(palette().accent))
-                                                .text_color(rgb(palette().background))
-                                                .border_color(rgb(palette().accent))
-                                                .when(self.auth_in_progress, |s| s.opacity(0.6))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.start_browser_login(true, cx);
-                                                })),
-                                            )
-                                            .child(
-                                                crate::ui::button_icon("clear-creds-btn", "trash", "Forget Saved Login")
-                                                    .text_color(rgb(palette().muted))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.clear_dmu_credentials(cx);
-                                                    })),
-                                            ),
-                                    )
-                                }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(
-                                crate::ui::button_icon(
-                                    "browser-sso-btn", "external",
-                                    if self.auth_in_progress {
-                                        "Waiting for DMU sign-in…"
-                                    } else {
-                                        "Sign in with Popup"
-                                    },
-                                )
-                                .when(!self.has_saved_credentials && !keyring_ok, |s| {
-                                    s.bg(rgb(palette().accent))
-                                        .text_color(rgb(palette().background))
-                                        .border_color(rgb(palette().accent))
-                                })
-                                .when(self.auth_in_progress, |s| s.opacity(0.6))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_browser_login(false, cx);
-                                })),
-                            )
-                            .child(
-                                crate::ui::button_icon("paste-cookie-btn", "clipboard", "Paste Cookie").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.paste_cookie_from_clipboard(cx);
-                                    }),
-                                ),
-                            )
-                            .when(has_profile && !self.auth_in_progress, |s| {
-                                s.child(
-                                    crate::ui::button_icon("clear-auth-profile", "trash", "Clear Browser Profile")
-                                        .text_color(rgb(palette().muted))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            match crate::auth::clear_saved_profile() {
-                                                Ok(()) => {
-                                                    this.status =
-                                                        "Cleared saved browser sign-in profile"
-                                                            .into();
-                                                    this.cookie_modal_error = None;
-                                                }
-                                                Err(e) => {
-                                                    this.cookie_modal_error = Some(e.to_string());
-                                                }
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(caption(format!(
-                        "Session file: {}",
-                        self.cookie_file.display()
-                    )))
-                    .when_some(self.cookie_modal_error.clone(), |s, err| {
-                        s.child(
-                            div()
-                                .p_3()
-                                .bg(rgb(palette().raised))
-                                .text_size(fs(12.))
-                                .text_color(rgb(palette().red))
-                                .child(err),
-                        )
-                    }),
-            )
-            .with_animation(
-                "cookie_modal-enter",
-                crate::motion::entrance(),
-                |backdrop, t| backdrop.opacity(t),
-            )
-            .into_any_element()
-    }
-
     pub fn palette_results(&self) -> Vec<PaletteItem> {
-        let q = self.palette_query.trim().to_lowercase();
-        let mut out = Vec::new();
+        let q = self.palette_query().trim().to_lowercase();
+        let mut items = Vec::new();
 
-        // Quick actions
-        let actions = [
-            ("Go to Courses", "Navigation", crate::PaletteAction::View(View::Courses)),
-            (
-                "Go to Deadlines & Assessments",
-                "Navigation",
-                crate::PaletteAction::View(View::Deadlines),
-            ),
-            (
-                "Go to Announcements",
-                "Navigation",
-                crate::PaletteAction::View(View::Announcements),
-            ),
-            (
-                "Go to All Grades",
-                "Navigation",
-                crate::PaletteAction::View(View::Grades),
-            ),
-            (
-                "Refresh Session & Live Data",
-                "Action",
-                crate::PaletteAction::Refresh,
-            ),
-            (
-                "Sign in with DMU (Browser SSO)",
-                "Action",
-                crate::PaletteAction::BrowserLogin,
-            ),
-            (
-                "Update Session Cookie",
-                "Action",
-                crate::PaletteAction::CookieModal,
-            ),
-            (
-                "Toggle Reader Prose / Monospace Font",
-                "Action",
-                crate::PaletteAction::ToggleProseFont,
-            ),
+        let builtins = [
+            ("Courses", "View all enrolled modules", "View", PaletteAction::View(View::Courses)),
+            ("Deadlines", "Upcoming assignments & quizzes", "View", PaletteAction::View(View::Deadlines)),
+            ("Announcements", "Course news feed", "View", PaletteAction::View(View::Announcements)),
+            ("Grades", "All grades overview", "View", PaletteAction::View(View::Grades)),
+            ("Refresh data", "Sync courses & content now", "Action", PaletteAction::Refresh),
+            ("Sign in with Browser", "Open DMU SSO sign-in popup", "Auth", PaletteAction::BrowserLogin),
+            ("Paste Session Cookie", "Manually update session cookie", "Auth", PaletteAction::CookieModal),
+            ("Settings", "Themes, font size, keyring, cache", "App", PaletteAction::Settings),
         ];
-        for (title, subtitle, action) in actions {
-            if q.is_empty() || title.to_lowercase().contains(&q) {
-                out.push(PaletteItem {
+        for (title, sub, badge, action) in builtins {
+            if q.is_empty()
+                || title.to_lowercase().contains(&q)
+                || sub.to_lowercase().contains(&q)
+            {
+                items.push(PaletteItem {
                     title: title.into(),
-                    subtitle: subtitle.into(),
-                    badge: "CMD".into(),
+                    subtitle: sub.into(),
+                    badge: badge.into(),
                     action,
                 });
             }
         }
 
-        // Courses
-        for course in &self.courses {
+        for c in &self.courses {
             if q.is_empty()
-                || course.name.to_lowercase().contains(&q)
-                || course.code.to_lowercase().contains(&q)
+                || c.title().to_lowercase().contains(&q)
+                || c.label().to_lowercase().contains(&q)
             {
-                out.push(PaletteItem {
-                    title: course.title().to_owned(),
-                    subtitle: course.label().to_owned(),
-                    badge: "COURSE".into(),
-                    action: crate::PaletteAction::Course(course.id),
+                items.push(PaletteItem {
+                    title: c.title().to_owned(),
+                    subtitle: c.label().to_owned(),
+                    badge: "Course".into(),
+                    action: PaletteAction::Course(c.id),
                 });
             }
         }
 
-        // Saved Study Notes
-        for (cid, tid, text) in crate::cache::list_notes() {
-            let preview: String = text.lines().next().unwrap_or("").chars().take(80).collect();
-            if q.is_empty() || text.to_lowercase().contains(&q) || "note".contains(&q) {
-                let course_name = self
+        if !q.is_empty() {
+            for (cid, toc) in &self.content_cache {
+                let cname = self
                     .courses
                     .iter()
-                    .find(|c| c.id == cid)
+                    .find(|c| c.id == *cid)
                     .map(|c| c.title().to_owned())
-                    .unwrap_or_else(|| format!("Course {cid}"));
-                out.push(PaletteItem {
-                    title: format!("Note: {preview}"),
-                    subtitle: course_name,
-                    badge: "NOTE".into(),
-                    action: crate::PaletteAction::Topic(cid, tid),
-                });
-            }
-        }
-
-        // Cached topics across all courses (only when query is non-empty so list stays fast & relevant)
-        if !q.is_empty() {
-            fn collect_topics(
-                course_id: u64,
-                course_title: &str,
-                module: &Module,
-                q: &str,
-                out: &mut Vec<PaletteItem>,
-            ) {
-                if out.len() >= 60 {
-                    return;
-                }
-                for topic in &module.topics {
-                    if topic.title.to_lowercase().contains(q)
-                        || module.title.to_lowercase().contains(q)
-                    {
-                        out.push(PaletteItem {
-                            title: topic.title.clone(),
-                            subtitle: format!("{course_title} · {}", module.title),
-                            badge: topic.kind(),
-                            action: crate::PaletteAction::Topic(course_id, topic.topic_id),
-                        });
-                        if out.len() >= 60 {
-                            return;
+                    .unwrap_or_default();
+                for m in &toc.modules {
+                    for t in &m.topics {
+                        if t.title.to_lowercase().contains(&q) {
+                            items.push(PaletteItem {
+                                title: t.title.clone(),
+                                subtitle: format!("{cname} / {}", m.title),
+                                badge: t.kind(),
+                                action: PaletteAction::Topic(*cid, t.topic_id),
+                            });
+                            if items.len() >= 40 {
+                                return items;
+                            }
                         }
                     }
                 }
-                for child in &module.modules {
-                    collect_topics(course_id, course_title, child, q, out);
-                }
             }
-            for course in &self.courses {
-                if let Some(toc) = self.content_cache.get(&course.id) {
-                    for module in &toc.modules {
-                        collect_topics(course.id, course.title(), module, &q, &mut out);
-                    }
-                }
+        }
+        items
+    }
+
+    pub fn palette_modal(&self) -> El {
+        let p = palette();
+        let results = self.palette_results();
+        let selected = self.palette_selected.min(results.len().saturating_sub(1));
+
+        let mut list = col().w_full().padding(8.0).gap(4.0);
+        if results.is_empty() {
+            list = list.child(
+                col()
+                    .w_full()
+                    .py(32.0)
+                    .center()
+                    .child(caption("No matching commands or topics")),
+            );
+        } else {
+            for (ix, item) in results.iter().enumerate() {
+                let active = ix == selected;
+                let act = item.action.clone();
+                list = list.child(motion::interactive(
+                    row()
+                        .key(format!("pal/item/{ix}"))
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(10.0)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .fill(if active {
+                            tint(p.accent, 0x26)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(tint(p.foreground, 0x12))
+                        .motion(motion::SNAPPY)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.run_palette_action(act.clone()))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text(item.title.as_str())
+                                        .font(font_ui(13.0, if active { 600.0 } else { 500.0 }))
+                                        .color(rgb(p.foreground))
+                                        .truncate(),
+                                )
+                                .child(caption(item.subtitle.clone())),
+                        )
+                        .child(pill(item.badge.clone(), if active { p.accent } else { p.muted })),
+                ));
             }
         }
 
-        out.truncate(24);
-        out
-    }
-
-    pub fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.palette_results();
-        let count = items.len();
-        let selected = self.palette_selected.min(count.saturating_sub(1));
-        let list_height = if count == 0 {
-            64.
-        } else {
-            (count.min(8) as f32) * 56.
-        };
-        let list_el: AnyElement = if count == 0 {
-            div()
-                .h(px(64.))
-                .px_4()
-                .flex()
-                .items_center()
-                .child(caption("No matching courses, resources or commands."))
-                .into_any_element()
-        } else {
-            let items = Arc::new(items);
-            let ul = uniform_list(
-                "palette-list",
-                count,
-                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .filter_map(|ix| {
-                            let item = items.get(ix)?;
-                            let action = item.action.clone();
-                            let active = ix == selected;
-                            let (ico, color) = match &item.action {
-                                crate::PaletteAction::Course(_) => ("cap", palette().accent),
-                                crate::PaletteAction::Topic(_, _) => {
-                                    kind_icon_and_color(&item.badge)
-                                }
-                                crate::PaletteAction::View(View::Deadlines) => {
-                                    ("calendar", palette().accent)
-                                }
-                                crate::PaletteAction::View(View::Announcements) => {
-                                    ("bell", palette().accent)
-                                }
-                                crate::PaletteAction::View(View::Grades) => {
-                                    ("award", palette().accent)
-                                }
-                                crate::PaletteAction::View(_) => ("grid", palette().accent),
-                                crate::PaletteAction::Refresh => ("refresh", palette().accent),
-                                crate::PaletteAction::BrowserLogin
-                                | crate::PaletteAction::CookieModal => ("key", palette().accent),
-                                crate::PaletteAction::ToggleProseFont => ("book", palette().accent),
-                            };
-                            Some(
-                                div()
-                                    .id(("palette-item", ix))
-                                    .w_full()
-                                    .h(px(56.))
-                                    .px_4()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .cursor_pointer()
-                                    .bg(rgb(if active {
-                                        palette().raised
-                                    } else {
-                                        palette().panel
-                                    }))
-                                    .hover(|s| s.bg(rgb(palette().raised)))
-                                    .child(icon(ico).size(px(15.)).text_color(rgb(if active {
-                                        palette().accent
-                                    } else {
-                                        color
-                                    })))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(fs(13.))
-                                                    .text_color(rgb(if active {
-                                                        palette().accent
-                                                    } else {
-                                                        palette().foreground
-                                                    }))
-                                                    .truncate()
-                                                    .child(item.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(fs(11.))
-                                                    .text_color(rgb(palette().muted))
-                                                    .truncate()
-                                                    .child(item.subtitle.clone()),
-                                            ),
-                                    )
-                                    .child(pill(item.badge.clone(), color))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_palette_action(action.clone(), cx);
-                                    }))
-                                    .into_any_element(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .w_full()
-            .h_full()
-            .track_scroll(self.palette_scroll.clone());
-
-            div()
-                .w_full()
-                .h(px(list_height))
-                .flex()
-                .flex_col()
-                .child(self.smooth_surface(scroll::Area::Palette, ul, cx))
-                .into_any_element()
-        };
-
-        div()
-            .id("palette-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(hsla(0., 0., 0., 0.6))
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(90.))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.palette_open = false;
-                cx.notify();
-            }))
+        let card = col()
+            .key("modal/palette-card")
+            .w(580.0)
+            .h(480.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .clip_rounded(r_lg())
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
             .child(
-                div()
-                    .id("palette-dialog")
-                    .w(px(620.))
-                    .rounded(r_lg())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(rgb(palette().border))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .py(13.0)
+                    .items_center()
+                    .gap(10.0)
+                    .child(icon("search", 16.0, rgb(p.accent)))
                     .child(
-                        div()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(rgb(palette().border))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(icon("search").size(px(16.)).text_color(rgb(palette().accent)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(fs(14.))
-                                    .text_color(rgb(if self.palette_query.is_empty() {
-                                        palette().muted
-                                    } else {
-                                        palette().foreground
-                                    }))
-                                    .child(if self.palette_query.is_empty() {
-                                        "Jump to course, resource, or command…".into()
-                                    } else {
-                                        format!("{}│", self.palette_query)
-                                    }),
-                            )
-                            .child(caption("Esc")),
+                        text_input(&self.palette_edit, font_ui(14.5, 400.0))
+                            .key("palette/input")
+                            .label("Command palette search")
+                            .single_line()
+                            .grow(1.0)
+                            .color(rgb(p.foreground))
+                            .placeholder("Jump to course, topic, or command…", rgb(p.muted))
+                            .on_edit(|s: &mut RustZone| &mut s.palette_edit),
                     )
-                    .child(list_el),
+                    .child(kbd("Esc")),
             )
-            .with_animation(
-                "palette_modal-enter",
-                crate::motion::entrance(),
-                |backdrop, t| backdrop.opacity(t),
-            )
-            .into_any_element()
-    }
-
-    pub fn note_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(editor) = &self.note_editor else {
-            return div().into_any_element();
-        };
-        let title = editor.title.clone();
-        let content = editor.content.clone();
-        let cursor = editor.cursor;
-        let selection = editor.selection_range();
-        let is_dirty = editor.is_dirty();
-        let word_count = editor.word_count();
-        let line_count = editor.line_count();
-        let line_ranges = editor.line_ranges();
-        let scroll = editor.scroll.clone();
-        let m = crate::platform::MOD_PREFIX;
-
-        let stats_text = if content.is_empty() {
-            "Markdown · Saved locally".to_string()
-        } else {
-            let w_label = if word_count == 1 { "word" } else { "words" };
-            let l_label = if line_count == 1 { "line" } else { "lines" };
-            format!("{word_count} {w_label} · {line_count} {l_label}")
-        };
-
-        let save_path_hint = if cfg!(target_os = "macos") {
-            "Saved locally in ~/Library/Application Support/rustzone/notes/"
-        } else {
-            "Saved locally in ~/.local/state/rustzone/notes/"
-        };
-
-        let caret = || {
-            div()
-                .w(px(2.))
-                .h(fs(16.))
-                .rounded(px(1.))
-                .bg(rgb(palette().accent))
-                .flex_shrink_0()
-        };
-
-        let editor_body: AnyElement = if content.is_empty() {
-            div()
-                .w_full()
-                .min_h(px(280.))
-                .flex()
-                .items_start()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(caret())
-                        .child(
-                            div()
-                                .text_size(fs(13.))
-                                .line_height(fs(21.))
-                                .text_color(rgb(palette().muted))
-                                .child("Write your study notes in Markdown…"),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            let mut lines_col = div()
-                .w_full()
-                .min_h(px(280.))
-                .flex()
-                .flex_col()
-                .gap(px(1.));
-
-            for (line_ix, (line_start, line_end)) in line_ranges.into_iter().enumerate() {
-                let line_text = &content[line_start..line_end];
-                let cursor_on_line = cursor >= line_start && cursor <= line_end;
-                let cursor_at_end = cursor_on_line && cursor == line_end;
-
-                let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-
-                if let Some((sel_start, sel_end)) = selection {
-                    let s = sel_start.max(line_start);
-                    let e = sel_end.min(line_end);
-                    if s < e {
-                        highlights.push((
-                            (s - line_start)..(e - line_start),
-                            HighlightStyle {
-                                background_color: Some(tint(palette().accent, 0x38).into()),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                }
-
-                // When the cursor is in the middle of a line (not at line_end),
-                // highlight the character at the cursor without shifting text horizontally.
-                if cursor_on_line && !cursor_at_end && selection.is_none() {
-                    let rel = cursor - line_start;
-                    if let Some(ch) = line_text[rel..].chars().next() {
-                        let end = rel + ch.len_utf8();
-                        highlights.push((
-                            rel..end,
-                            HighlightStyle {
-                                background_color: Some(tint(palette().accent, 0x44).into()),
-                                underline: Some(UnderlineStyle {
-                                    thickness: px(2.),
-                                    color: Some(rgb(palette().accent).into()),
-                                    wavy: false,
-                                }),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                }
-
-                let line_selected_empty = line_text.is_empty()
-                    && selection.is_some_and(|(s, e)| s <= line_start && e > line_start);
-
-                let line_el = if line_text.is_empty() {
-                    div()
-                        .id(("note-line", line_ix))
-                        .w_full()
-                        .min_h(fs(21.))
-                        .flex()
-                        .items_center()
-                        .when(line_selected_empty, |d| {
-                            d.bg(tint(palette().accent, 0x22)).rounded(px(2.))
-                        })
-                        .when(cursor_at_end && selection.is_none(), |d| d.child(caret()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(ed) = &mut this.note_editor {
-                                    ed.move_to(line_end, false);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                } else {
-                    let styled = StyledText::new(line_text.to_string()).with_highlights(highlights);
-                    div()
-                        .id(("note-line", line_ix))
-                        .w_full()
-                        .min_h(fs(21.))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(fs(13.))
-                                .line_height(fs(21.))
-                                .text_color(rgb(palette().foreground))
-                                .child(styled),
-                        )
-                        .when(cursor_at_end && selection.is_none(), |d| d.child(caret()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(ed) = &mut this.note_editor {
-                                    ed.move_to(line_end, false);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                };
-
-                lines_col = lines_col.child(line_el);
-            }
-
-            lines_col.into_any_element()
-        };
-
-        div()
-            .id("note-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.72))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.save_and_close_note_editor(cx);
-            }))
+            .child(h_divider())
             .child(
-                div()
-                    .id("note-dialog")
-                    .occlude()
-                    .w(px(640.))
-                    .max_w(px(720.))
-                    .rounded(r_lg())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(divider_color())
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px_5()
-                            .py_4()
-                            .border_b_1()
-                            .border_color(divider_color())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        icon("file_text")
-                                            .size(px(17.))
-                                            .text_color(rgb(palette().accent)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(1.))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_size(fs(15.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child("Study Note"),
-                                                    )
-                                                    .when(is_dirty, |d| {
-                                                        d.child(pill("Unsaved", palette().accent))
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(fs(11.))
-                                                    .text_color(rgb(palette().muted))
-                                                    .truncate()
-                                                    .child(title),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                icon_button("close-note", "close", "Save & close · Esc")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_and_close_note_editor(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p_5()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("note-textbox")
-                                    .w_full()
-                                    .h(px(320.))
-                                    .p_4()
-                                    .rounded(r_md())
-                                    .bg(rgb(palette().background))
-                                    .border_1()
-                                    .border_color(tint(palette().accent, 0x66))
-                                    .font_family(palette().font.clone())
-                                    .overflow_y_scroll()
-                                    .track_scroll(&scroll)
-                                    .cursor_text()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Some(ed) = &mut this.note_editor {
-                                                let end = ed.content.len();
-                                                ed.move_to(end, false);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(editor_body),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .px_1()
-                                    .child(
-                                        div()
-                                            .text_size(fs(11.))
-                                            .text_color(rgb(palette().muted))
-                                            .truncate()
-                                            .child(format!(
-                                                "{m}A Select · {m}C/X/V Copy/Cut/Paste · {m}Z Undo · Tab Indent"
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_5()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(divider_color())
-                            .bg(rgb(palette().raised))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .id("note-stats")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(fs(11.))
-                                    .text_color(rgb(palette().muted))
-                                    .truncate()
-                                    .tooltip(move |_, cx| cx.new(|_| Hint(save_path_hint.into())).into())
-                                    .child(stats_text),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(!content.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .id("note-clear")
-                                                .px_3()
-                                                .py(px(6.))
-                                                .rounded(r_md())
-                                                .bg(rgb(palette().panel))
-                                                .border_1()
-                                                .border_color(divider_subtle())
-                                                .hover(|s| {
-                                                    s.border_color(tint(palette().red, 0x66))
-                                                        .text_color(rgb(palette().red))
-                                                })
-                                                .cursor_pointer()
-                                                .text_size(fs(12.))
-                                                .text_color(rgb(palette().muted))
-                                                .child("Clear")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(ed) = &mut this.note_editor {
-                                                        ed.clear();
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id("note-save")
-                                            .px_4()
-                                            .py(px(6.))
-                                            .rounded(r_md())
-                                            .bg(tint(palette().accent, 0x24))
-                                            .border_1()
-                                            .border_color(tint(palette().accent, 0x55))
-                                            .hover(|s| s.bg(tint(palette().accent, 0x36)))
-                                            .cursor_pointer()
-                                            .text_size(fs(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette().accent))
-                                            .child(crate::ui::label_icon(
-                                                "save",
-                                                format!("Save · {m}S"),
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_and_close_note_editor(cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
-            .with_animation(
-                "note_modal-enter",
-                crate::motion::entrance(),
-                |backdrop, t| backdrop.opacity(t),
-            )
-            .into_any_element()
+                col()
+                    .key("scroll/palette")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(scroll_spec())
+                    .child(list),
+            );
+
+        modal_backdrop("modal/palette", |s| s.palette_open = false, card)
     }
 
-    pub fn image_lightbox(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (path, alt) = self.lightbox_image.as_ref()?;
-        Some(
-            div()
-                .id("lightbox-backdrop")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .bg(hsla(0., 0., 0., 0.85))
-                .p_8()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.lightbox_image = None;
-                    cx.notify();
-                }))
+    pub fn settings_modal(&self) -> El {
+        let p = palette();
+
+        // Theme swatches
+        let mut themes_row = row().w_full().gap(8.0).flex_wrap();
+        let auto_active = self.state.theme_override.is_none();
+        themes_row = themes_row.child(motion::interactive(
+            el().key("theme/auto")
+                .px(11.0)
+                .py(7.0)
+                .radius(r_sm())
+                .continuous_corners()
+                .fill(if auto_active { rgb(p.accent) } else { rgb(p.raised) })
+                .border(1.0, if auto_active { rgb(p.accent) } else { divider_subtle() })
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustZone| s.set_theme_override(None))
                 .child(
-                    img(Arc::<std::path::Path>::from(path.as_path()))
-                        .max_w_full()
-                        .max_h(px(720.))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .when(!alt.is_empty(), |s| s.child(caption(alt.clone())))
-                .child(caption("Click anywhere or press Esc to close"))
-                .into_any_element(),
-        )
-    }
-
-    pub fn help_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let m = crate::platform::MOD_PREFIX;
-
-        let kbd = |key: String| {
-            div()
-                .px(px(6.))
-                .py(px(2.))
-                .min_w(px(22.))
-                .rounded(r_sm())
-                .bg(rgb(palette().background))
-                .border_1()
-                .border_color(tint(palette().foreground, 0x24))
-                .font_family(palette().font.clone())
-                .text_size(fs(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette().foreground))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(key)
-        };
-
-        let sep = |text: &'static str| {
-            div()
-                .px(px(1.))
-                .text_size(fs(10.))
-                .text_color(rgb(palette().muted))
-                .flex_shrink_0()
-                .child(text)
-        };
-
-        enum KeyToken {
-            Key(String),
-            Sep(&'static str),
-        }
-
-        let key = |s: &str| KeyToken::Key(s.to_string());
-        let mod_key = |s: &str| KeyToken::Key(format!("{m}{s}"));
-        let slash = || KeyToken::Sep("/");
-        let or_sep = || KeyToken::Sep("or");
-        let dash = || KeyToken::Sep("–");
-
-        let shortcut_row = |label: &'static str, tokens: Vec<KeyToken>| {
-            let mut keys = div().flex().items_center().gap(px(4.)).flex_shrink_0();
-            for token in tokens {
-                keys = match token {
-                    KeyToken::Key(k) => keys.child(kbd(k)),
-                    KeyToken::Sep(s) => keys.child(sep(s)),
-                };
-            }
-            div()
-                .w_full()
-                .py(px(6.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(fs(12.))
-                        .text_color(tint(palette().foreground, 0xd8))
-                        .truncate()
-                        .child(label),
-                )
-                .child(keys)
-        };
-
-        let shortcut_section = |title: &'static str, rows: Vec<(&'static str, Vec<KeyToken>)>| {
-            let mut card = div()
-                .p_4()
-                .rounded(r_md())
-                .bg(rgb(palette().raised))
-                .border_1()
-                .border_color(divider_subtle())
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .pb_2()
-                        .mb_1()
-                        .border_b_1()
-                        .border_color(divider_subtle())
-                        .text_size(fs(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette().accent))
-                        .child(title),
-                );
-            for (ix, (label, tokens)) in rows.into_iter().enumerate() {
-                if ix > 0 {
-                    card = card.child(div().w_full().h(px(1.)).bg(tint(palette().foreground, 0x0c)));
-                }
-                card = card.child(shortcut_row(label, tokens));
-            }
-            card
-        };
-
-        let general = shortcut_section(
-            "GENERAL",
-            vec![
-                ("Quick Jump", vec![mod_key("K")]),
-                ("Filter / Find", vec![key("/"), or_sep(), mod_key("F")]),
-                ("Refresh", vec![mod_key("R")]),
-                ("Settings", vec![mod_key(",")]),
-                ("Keyboard shortcuts", vec![key("?")]),
-                ("Close / Back", vec![key("Esc")]),
-                ("Quit", vec![key("q")]),
-            ],
-        );
-
-        let navigation = shortcut_section(
-            "NAVIGATION",
-            vec![
-                ("Courses", vec![key("h")]),
-                ("Deadlines", vec![key("d")]),
-                ("Announcements", vec![key("a")]),
-                ("Grades", vec![key("g")]),
-                ("Course tabs", vec![key("1"), dash(), key("4")]),
-                (
-                    "Move selection",
-                    vec![key("j"), slash(), key("k"), or_sep(), key("↑"), slash(), key("↓")],
+                    text("System / Omarchy")
+                        .font(font_ui(12.0, 600.0))
+                        .color(if auto_active {
+                            contrast_text(p.accent)
+                        } else {
+                            rgb(p.foreground)
+                        }),
                 ),
-            ],
-        );
-
-        let course_files = shortcut_section(
-            "COURSE & FILES",
-            vec![
-                ("Open / Enter folder", vec![key("Enter"), slash(), key("l")]),
-                ("Parent folder / Back", vec![key("h"), slash(), key("←")]),
-                ("Download file", vec![key("d")]),
-                ("Pin course or file", vec![key("p")]),
-                ("Toggle complete", vec![key("Space")]),
-                ("Yank path / link", vec![key("y")]),
-                ("Toggle sidebar", vec![mod_key("B")]),
-            ],
-        );
-
-        let reader_preview = shortcut_section(
-            "READER & PREVIEW",
-            vec![
-                ("Study Note", vec![mod_key("N")]),
-                ("Prev / Next item", vec![key("["), slash(), key("]")]),
-                ("Next / Prev match", vec![key("n"), slash(), key("Shift+N")]),
-                ("Zoom in / out", vec![mod_key("+"), slash(), mod_key("-")]),
-                ("Reset zoom", vec![mod_key("0")]),
-                ("Reader history", vec![key("Alt+←"), slash(), key("Alt+→")]),
-            ],
-        );
-
-        div()
-            .id("help-backdrop")
-            .occlude()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(hsla(0., 0., 0., 0.72))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.help = false;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("help-dialog")
-                    .occlude()
-                    .w(px(740.))
-                    .max_h(px(760.))
-                    .p_6()
-                    .rounded(r_lg())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(divider_color())
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+        ));
+        for entry in &self.available_themes {
+            let active = self.state.theme_override.as_deref() == Some(entry.name.as_str());
+            let name = entry.name.clone();
+            themes_row = themes_row.child(motion::interactive(
+                row()
+                    .key(format!("theme/{}", entry.name))
+                    .px(10.0)
+                    .py(6.5)
+                    .items_center()
+                    .gap(7.0)
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .fill(if active { tint(p.accent, 0x26) } else { rgb(p.raised) })
+                    .border(1.0, if active { rgb(p.accent) } else { divider_subtle() })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.set_theme_override(Some(name.clone())))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .pb_3()
-                            .border_b_1()
-                            .border_color(divider_color())
-                            .flex()
+                        el().size(12.0, 12.0)
+                            .radius(6.0)
+                            .fill(rgb(entry.accent))
+                            .border(1.0, rgb(entry.foreground)),
+                    )
+                    .child(
+                        text(entry.name.as_str())
+                            .font(font_ui(12.0, 500.0))
+                            .color(rgb(p.foreground)),
+                    ),
+            ));
+        }
+
+        let body = col()
+            .w_full()
+            .padding(20.0)
+            .gap(18.0)
+            // Appearance
+            .child(
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        text("Appearance")
+                            .font(font_ui(13.5, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(themes_row)
+                    .child(
+                        row()
+                            .w_full()
                             .items_center()
                             .justify_between()
+                            .child(caption(format!(
+                                "Interface font size: {:.0} px",
+                                palette().font_size
+                            )))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
+                                row()
+                                    .gap(6.0)
                                     .child(
-                                        icon("help")
-                                            .size(px(18.))
-                                            .text_color(rgb(palette().accent)),
+                                        button("settings/font-minus", "−")
+                                            .on_press(|s: &mut RustZone| s.adjust_ui_font_size(-1.0)),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(fs(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Keyboard Shortcuts"),
+                                        button("settings/font-reset", "Reset")
+                                            .on_press(|s: &mut RustZone| s.reset_ui_font_size()),
+                                    )
+                                    .child(
+                                        button("settings/font-plus", "+")
+                                            .on_press(|s: &mut RustZone| s.adjust_ui_font_size(1.0)),
                                     ),
-                            )
-                            .child(
-                                icon_button("close-help", "close", "Close · Esc").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.help = false;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("help-body")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_4()
-                                    .child(general)
-                                    .child(navigation),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_4()
-                                    .child(course_files)
-                                    .child(reader_preview),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(divider_subtle())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(caption("Shortcuts work whenever no text field is focused."))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(caption("Press"))
-                                    .child(kbd("Esc".into()))
-                                    .child(caption("or"))
-                                    .child(kbd("?".into()))
-                                    .child(caption("to close")),
                             ),
                     ),
             )
-            .with_animation(
-                "help-modal-enter",
-                crate::motion::entrance(),
-                |backdrop, t| backdrop.opacity(t),
+            .child(h_divider())
+            // DMU Keyring Credentials
+            .child(
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text("DMU Auto Sign-in (System Keyring)")
+                                    .font(font_ui(13.5, 700.0))
+                                    .color(rgb(p.foreground)),
+                            )
+                            .child(pill(
+                                if self.has_saved_credentials {
+                                    "Saved"
+                                } else {
+                                    "Not saved"
+                                },
+                                if self.has_saved_credentials {
+                                    p.green
+                                } else {
+                                    p.muted
+                                },
+                            )),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                el().grow(1.0)
+                                    .px(10.0)
+                                    .py(8.0)
+                                    .radius(r_sm())
+                                    .fill(rgb(p.background))
+                                    .border(1.0, divider_color())
+                                    .child(
+                                        text_input(&self.cred_username_edit, font_ui(13.0, 400.0))
+                                            .key("settings/username")
+                                            .label("DMU username")
+                                            .single_line()
+                                            .w_full()
+                                            .color(rgb(p.foreground))
+                                            .placeholder("DMU username (e.g. p1234567)", rgb(p.muted))
+                                            .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
+                                    ),
+                            )
+                            .child(
+                                el().grow(1.0)
+                                    .px(10.0)
+                                    .py(8.0)
+                                    .radius(r_sm())
+                                    .fill(rgb(p.background))
+                                    .border(1.0, divider_color())
+                                    .child(
+                                        text_input(&self.cred_password_edit, font_ui(13.0, 400.0))
+                                            .key("settings/password")
+                                            .label("DMU password")
+                                            .single_line()
+                                            .secure()
+                                            .w_full()
+                                            .color(rgb(p.foreground))
+                                            .placeholder("Password", rgb(p.muted))
+                                            .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(
+                                button_accent("settings/save-creds", "Save credentials")
+                                    .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
+                            )
+                            .child(
+                                button("settings/clear-creds", "Clear")
+                                    .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
+                            )
+                            .child(
+                                button("settings/browser-login", "Sign in via browser")
+                                    .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                            ),
+                    ),
             )
-            .into_any_element()
+            .child(h_divider())
+            // Cache stats
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text("Preview & Download Cache")
+                                    .font(font_ui(13.5, 700.0))
+                                    .color(rgb(p.foreground)),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(12.0)
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(5.0)
+                                            .child(icon("layers", 12.0, rgb(p.muted)))
+                                            .child(caption(cache::format_bytes(
+                                                self.cache_stats.previews_bytes,
+                                            ))),
+                                    )
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(5.0)
+                                            .child(icon("download", 12.0, rgb(p.muted)))
+                                            .child(caption(cache::format_bytes(
+                                                self.cache_stats.downloads_bytes,
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        button_icon("settings/clear-cache", "trash", "Clear previews")
+                            .on_press(|s: &mut RustZone| s.clear_preview_cache()),
+                    ),
+            );
+
+        let card = col()
+            .key("modal/settings-card")
+            .w(640.0)
+            .h(560.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .clip_rounded(r_lg())
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                row()
+                    .w_full()
+                    .px(20.0)
+                    .py(14.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("Settings")
+                            .font(font_ui(16.0, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(
+                        icon_button("settings/close", "close", "Close (Esc)")
+                            .on_press(|s: &mut RustZone| s.settings_modal = false),
+                    ),
+            )
+            .child(h_divider())
+            .child(
+                col()
+                    .key("scroll/settings")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(scroll_spec())
+                    .child(body),
+            );
+
+        modal_backdrop("modal/settings", |s| s.settings_modal = false, card)
+    }
+
+    pub fn cookie_modal(&self) -> El {
+        let p = palette();
+        let mut content = col()
+            .w_full()
+            .padding(20.0)
+            .gap(14.0)
+            .child(
+                text("Sign in to DMU LearningZone with the browser popup, or paste a copied Cookie header from your clipboard.")
+                    .font(font_ui(13.0, 400.0))
+                    .color(rgb(p.muted))
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(10.0)
+                    .child(
+                        button_accent("cookie/browser", "Sign in with Browser")
+                            .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                    )
+                    .child(
+                        button_icon("cookie/paste", "clipboard", "Paste Cookie from Clipboard")
+                            .on_press(|s: &mut RustZone| s.paste_cookie_from_clipboard()),
+                    ),
+            );
+
+        if let Some(err) = &self.cookie_modal_error {
+            content = content.child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .radius(r_sm())
+                    .fill(tint(p.red, 0x22))
+                    .border(1.0, tint(p.red, 0x55))
+                    .child(
+                        text(err.as_str())
+                            .w_full()
+                            .font(font_ui(12.5, 500.0))
+                            .color(rgb(p.red))
+                            .wrap(),
+                    ),
+            );
+        }
+
+        let card = col()
+            .key("modal/cookie-card")
+            .w(500.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                row()
+                    .w_full()
+                    .px(20.0)
+                    .py(14.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("Sign in to LearningZone")
+                            .font(font_ui(15.5, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(
+                        icon_button("cookie/close", "close", "Close (Esc)")
+                            .on_press(|s: &mut RustZone| s.cookie_modal = false),
+                    ),
+            )
+            .child(h_divider())
+            .child(content);
+
+        modal_backdrop("modal/cookie", |s| s.cookie_modal = false, card)
+    }
+
+    pub fn note_modal(&self) -> El {
+        let p = palette();
+        let Some(editor) = &self.note_editor else {
+            return el();
+        };
+        let words = NoteEditor::word_count(&self.note_edit);
+        let lines = NoteEditor::line_count(&self.note_edit);
+        let dirty = editor.is_dirty(&self.note_edit);
+
+        let card = col()
+            .key("modal/note-card")
+            .w(680.0)
+            .h(520.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .clip_rounded(r_lg())
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                row()
+                    .w_full()
+                    .px(20.0)
+                    .py(14.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(icon("file_text", 16.0, rgb(p.accent)))
+                            .child(
+                                text(editor.title.as_str())
+                                    .font(font_ui(15.0, 700.0))
+                                    .color(rgb(p.foreground))
+                                    .truncate(),
+                            )
+                            .child(if dirty {
+                                pill("Unsaved", p.yellow)
+                            } else {
+                                pill("Saved", p.green)
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(
+                                button_accent("note/save", "Save").on_press(|s: &mut RustZone| {
+                                    s.save_and_close_note_editor();
+                                }),
+                            )
+                            .child(
+                                icon_button("note/close", "close", "Save & Close (Esc)")
+                                    .on_press(|s: &mut RustZone| s.save_and_close_note_editor()),
+                            ),
+                    ),
+            )
+            .child(h_divider())
+            .child(
+                col()
+                    .key("scroll/note-editor")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(18.0)
+                    .fill(rgb(p.background))
+                    .scroll(scroll_spec())
+                    .child(
+                        text_input(&self.note_edit, font_mono(13.5, 400.0).lh(21.0))
+                            .key("note/input")
+                            .label("Topic notes")
+                            .w_full()
+                            .grow(1.0)
+                            .color(rgb(p.foreground))
+                            .placeholder("Write study notes for this topic…", rgb(p.muted))
+                            .on_edit(|s: &mut RustZone| &mut s.note_edit),
+                    ),
+            )
+            .child(h_divider())
+            .child(
+                row()
+                    .w_full()
+                    .px(18.0)
+                    .py(10.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(5.0)
+                                    .child(icon("type", 12.0, rgb(p.muted)))
+                                    .child(caption(format!("{words}w"))),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(5.0)
+                                    .child(icon("list", 12.0, rgb(p.muted)))
+                                    .child(caption(format!("{lines}L"))),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(kbd(format!("{}S to save", platform::MOD_PREFIX)))
+                            .child(
+                                button("note/clear", "Clear").on_press(|s: &mut RustZone| {
+                                    s.note_edit.clear();
+                                }),
+                            ),
+                    ),
+            );
+
+        modal_backdrop("modal/note", |s| s.save_and_close_note_editor(), card)
+    }
+
+    pub fn image_lightbox(&self) -> Option<El> {
+        let p = palette();
+        let (path, alt) = self.lightbox_image.as_ref()?;
+        let img = self.cached_image(path).filter(|i| i.size().is_some())?;
+        let card = col()
+            .key("modal/lightbox-card")
+            .max_w(960.0)
+            .max_h(680.0)
+            .padding(16.0)
+            .gap(10.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                el().size(880.0, 580.0)
+                    .radius(r_md())
+                    .clip_rounded(r_md())
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(caption(alt.clone()))
+                    .child(
+                        button("lightbox/close", "Close")
+                            .on_press(|s: &mut RustZone| s.lightbox_image = None),
+                    ),
+            );
+        Some(modal_backdrop(
+            "modal/lightbox",
+            |s| s.lightbox_image = None,
+            card,
+        ))
+    }
+
+    pub fn help_modal(&self) -> El {
+        let p = palette();
+        let m = platform::MOD_PREFIX;
+        let shortcuts = [
+            (format!("{m}K"), "Open command palette"),
+            ("/".into(), "Focus search filter"),
+            ("1 – 4".into(), "Switch top-level view or course tab"),
+            ("R".into(), "Refresh current data"),
+            (format!("{m},"), "Open Settings"),
+            (format!("{m}+ / {m}- / {m}0"), "Zoom PDF or adjust UI font size"),
+            (format!("{m}S"), "Save topic note"),
+            ("j / k".into(), "Next / previous quiz question"),
+            ("1 – 9".into(), "Select quiz option"),
+            ("f".into(), "Flag quiz question"),
+            ("Esc / Backspace".into(), "Close modal, viewer, or return home"),
+            ("?".into(), "Toggle this shortcuts panel"),
+        ];
+
+        let mut rows = col().w_full().padding(20.0).gap(10.0);
+        for (keys, desc) in shortcuts {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(desc)
+                            .font(font_ui(13.0, 400.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(kbd(keys)),
+            );
+        }
+
+        let card = col()
+            .key("modal/help-card")
+            .w(460.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                row()
+                    .w_full()
+                    .px(20.0)
+                    .py(14.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("Keyboard Shortcuts")
+                            .font(font_ui(15.5, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(
+                        icon_button("help/close", "close", "Close (Esc)")
+                            .on_press(|s: &mut RustZone| s.help_open = false),
+                    ),
+            )
+            .child(h_divider())
+            .child(rows);
+
+        let _ = r_pill;
+        modal_backdrop("modal/help", |s| s.help_open = false, card)
     }
 }

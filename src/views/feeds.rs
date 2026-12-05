@@ -1,671 +1,661 @@
-#[allow(unused_imports)]
+//! Global feeds: Deadlines, Announcements, and All Grades views.
 use crate::{
-    CourseTab, DeadlineFilter, PaletteItem, RustZone, View,
-    api::{Course, DeadlineKind, DeadlineUrgency, Module, format_iso_short, now_unix_secs},
-    cache::{CourseViewMode, ResourceViewMode},
-    scroll,
+    DeadlineFilter, RustZone,
+    api::{Deadline, DeadlineKind, DeadlineUrgency, format_iso_short, now_unix_secs, strip_html_plain},
+    motion,
     theme::palette,
-    ui::{Hint, button, caption, fs, icon, icon_button, icon_control, pill, r_lg, r_md, r_pill, r_sm, tint},
+    ui::{
+        button_icon, caption, contrast_text, divider_subtle, font_ui, icon, pill, r_md, r_pill,
+        r_sm, rgb, scroll_spec, tint,
+    },
 };
-#[allow(unused_imports)]
-use super::{kind_icon_and_color, topic_icon_and_color};
-use gpui::{div, prelude::*, px, rgb, *};
-#[allow(unused_imports)]
-use std::{sync::Arc, time::Duration};
+use rune::{Cursor, El, col, el, row, text};
 
 impl RustZone {
-    pub fn deadlines_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.query.to_lowercase();
+    fn is_deadline_done(&self, course_id: u64, d: &Deadline) -> bool {
+        if let Some(grades) = self.grades_cache.get(&course_id) {
+            let needle = d.title.trim().to_lowercase();
+            if grades.iter().any(|g| {
+                let gname = g.grade_object_name.trim().to_lowercase();
+                (gname == needle || gname.contains(&needle) || needle.contains(&gname))
+                    && (g.points_numerator.is_some()
+                        || g.displayed_grade
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-"))
+            }) {
+                return true;
+            }
+        }
+        if d.kind == DeadlineKind::Assignment
+            && let Some(toc) = self.content_cache.get(&course_id)
+        {
+            fn find_done(
+                modules: &[crate::api::Module],
+                folder_id: u64,
+                completed: &std::collections::HashSet<u64>,
+            ) -> bool {
+                for m in modules {
+                    for t in &m.topics {
+                        if t.dropbox_folder_id() == Some(folder_id)
+                            && (t.is_completed() || completed.contains(&t.topic_id))
+                        {
+                            return true;
+                        }
+                    }
+                    if find_done(&m.modules, folder_id, completed) {
+                        return true;
+                    }
+                }
+                false
+            }
+            if find_done(&toc.modules, d.id, &self.state.completed_topics) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn deadline_row(
+        &self,
+        key_prefix: &str,
+        ix: usize,
+        cid: u64,
+        cname: &str,
+        d: &Deadline,
+        now: i64,
+    ) -> El {
+        let p = palette();
+        let done = self.is_deadline_done(cid, d);
+        let urgency = d.urgency(now);
+        let (badge_label, urg_color) = if done {
+            ("Done", p.green)
+        } else {
+            match urgency {
+                DeadlineUrgency::Overdue => ("Past", p.muted),
+                DeadlineUrgency::DueSoon => ("Due within 48h", p.yellow),
+                DeadlineUrgency::ThisWeek => ("This week", p.blue),
+                DeadlineUrgency::Later => ("Upcoming", p.accent),
+                DeadlineUrgency::NoDueDate => ("No due date", p.muted),
+            }
+        };
+        let folder_id = (d.kind == DeadlineKind::Assignment).then_some(d.id);
+        let quiz_id = (d.kind == DeadlineKind::Quiz).then_some(d.id);
+        let url = d.url.clone();
+        let due_str = d
+            .due_date
+            .as_deref()
+            .map(format_iso_short)
+            .unwrap_or_else(|| "No due date".into());
+
+        motion::interactive(
+            row()
+                .key(format!("deadline/{key_prefix}/{cid}/{ix}"))
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .items_center()
+                .justify_between()
+                .gap(14.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle())
+                .hover_fill(rgb(p.raised))
+                .hover_border(tint(urg_color, 0x66))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| {
+                    if let Some(fid) = folder_id {
+                        s.open_assignment(cid, fid, None);
+                    } else if let Some(qid) = quiz_id {
+                        s.open_quiz(cid, qid);
+                    } else if !url.is_empty() {
+                        s.open_url(&url);
+                    }
+                })
+                .child(
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            el().size(32.0, 32.0)
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(tint(urg_color, 0x22))
+                                .center()
+                                .child(icon(
+                                    if done { "check" } else { "clipboard-check" },
+                                    15.0,
+                                    rgb(urg_color),
+                                )),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(d.title.as_str())
+                                        .font(font_ui(13.5, 600.0))
+                                        .color(rgb(p.foreground))
+                                        .truncate(),
+                                )
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(12.0)
+                                        .child(
+                                            row()
+                                                .items_center()
+                                                .gap(5.0)
+                                                .child(icon("book", 12.0, rgb(p.muted)))
+                                                .child(caption(cname.to_owned())),
+                                        )
+                                        .child(
+                                            row()
+                                                .items_center()
+                                                .gap(5.0)
+                                                .child(icon("clock", 12.0, rgb(p.muted)))
+                                                .child(caption(due_str)),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(pill(d.kind.label(), p.accent))
+                        .child(pill(badge_label, urg_color)),
+                ),
+        )
+    }
+
+    pub fn deadlines_view(&self) -> El {
+        let p = palette();
         let now = now_unix_secs();
-        let mut all: Vec<(String, crate::api::Deadline, DeadlineUrgency)> = Vec::new();
-        for course in &self.courses {
-            if let Some(items) = self.deadlines_cache.get(&course.id) {
-                for item in items {
-                    let kind_ok = match self.deadline_filter {
-                        DeadlineFilter::All => true,
-                        DeadlineFilter::Assignments => item.kind == DeadlineKind::Assignment,
-                        DeadlineFilter::Quizzes => item.kind == DeadlineKind::Quiz,
-                    };
-                    if !kind_ok {
-                        continue;
-                    }
-                    if query.is_empty()
-                        || item.title.to_lowercase().contains(&query)
-                        || course.name.to_lowercase().contains(&query)
-                    {
-                        let urgency = item.urgency(now);
-                        all.push((course.title().to_owned(), item.clone(), urgency));
-                    }
+        let q = self.query().trim().to_lowercase();
+
+        let mut upcoming: Vec<(u64, String, Deadline)> = Vec::new();
+        let mut past: Vec<(u64, String, Deadline)> = Vec::new();
+        let mut other: Vec<(u64, String, Deadline)> = Vec::new();
+
+        for (cid, list) in &self.deadlines_cache {
+            let course = self.courses.iter().find(|c| c.id == *cid);
+            let cname = course
+                .map(|c| c.title().to_owned())
+                .unwrap_or_else(|| format!("Course {cid}"));
+            let is_academic_module = course.is_some_and(|c| c.year().is_some());
+
+            for d in list {
+                let kind_ok = match self.deadline_filter {
+                    DeadlineFilter::All => true,
+                    DeadlineFilter::Assignments => d.kind == DeadlineKind::Assignment,
+                    DeadlineFilter::Quizzes => d.kind == DeadlineKind::Quiz,
+                };
+                if !kind_ok {
+                    continue;
+                }
+                if !q.is_empty()
+                    && !d.title.to_lowercase().contains(&q)
+                    && !cname.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let urgency = d.urgency(now);
+                if !is_academic_module || urgency == DeadlineUrgency::NoDueDate {
+                    other.push((*cid, cname.clone(), d.clone()));
+                } else if urgency == DeadlineUrgency::Overdue {
+                    past.push((*cid, cname.clone(), d.clone()));
+                } else {
+                    upcoming.push((*cid, cname.clone(), d.clone()));
                 }
             }
         }
-        all.sort_by(|(_, a, ua), (_, b, ub)| {
-            ua.cmp(ub).then_with(|| match (&a.due_date, &b.due_date) {
-                (Some(da), Some(db)) => da.cmp(db),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.title.cmp(&b.title),
-            })
+
+        // Soonest due first for upcoming; most recently passed first for past; alphabetical for other.
+        upcoming.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
+        past.sort_by(|a, b| b.2.due_date.cmp(&a.2.due_date));
+        other.sort_by(|a, b| {
+            a.1.cmp(&b.1).then_with(|| a.2.title.cmp(&b.2.title))
         });
 
-        let filter_pill = |id: &'static str, label: &'static str, target: DeadlineFilter| {
+        let filter_pill = |key: &str, label: &str, target: DeadlineFilter| {
             let active = self.deadline_filter == target;
-            div()
-                .id(id)
-                .px_3()
-                .py(px(5.))
-                .rounded(r_pill())
-                .cursor_pointer()
-                .text_size(fs(12.))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .bg(if active {
-                    tint(palette().accent, 0x26)
-                } else {
-                    rgb(palette().raised)
-                })
-                .text_color(rgb(if active {
-                    palette().accent
-                } else {
-                    palette().muted
-                }))
-                .hover(|s| s.text_color(rgb(palette().foreground)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.deadline_filter = target;
-                    cx.notify();
-                }))
+            motion::interactive(
+                el().key(key)
+                    .px(11.0)
+                    .py(5.0)
+                    .radius(r_pill())
+                    .continuous_corners()
+                    .fill(if active { rgb(p.accent) } else { rgb(p.panel) })
+                    .border(
+                        1.0,
+                        if active {
+                            rgb(p.accent)
+                        } else {
+                            tint(p.foreground, 0x16)
+                        },
+                    )
+                    .motion(motion::SNAPPY)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.deadline_filter = target)
+                    .child(
+                        text(label)
+                            .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                            .color(if active {
+                                contrast_text(p.accent)
+                            } else {
+                                rgb(p.muted)
+                            }),
+                    ),
+            )
         };
 
-        let mut list = div()
-            .id("deadlines-scroll")
-            .track_scroll(&self.feed_scroll)
-            .flex_1()
-            .min_h_0()
+        let header = row()
             .w_full()
-            .max_w(px(1240.))
-            .mx_auto()
-            .overflow_y_scroll()
-            .p_8()
-            .flex()
-            .flex_col()
-            .gap_3()
+            .items_center()
+            .justify_between()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .mb_2()
+                col()
+                    .gap(3.0)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_size(fs(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Deadlines & Assessments"),
-                            )
-                            .child(caption(format!("{} items", all.len()))),
+                        text("Deadlines")
+                            .font(font_ui(22.0, 700.0))
+                            .color(rgb(p.foreground)),
                     )
                     .child(
-                        div()
-                            .flex()
+                        row()
                             .items_center()
-                            .gap_2()
-                            .child(filter_pill("dl-filter-all", "All", DeadlineFilter::All))
-                            .child(filter_pill(
-                                "dl-filter-assign",
-                                "Assignments",
-                                DeadlineFilter::Assignments,
-                            ))
-                            .child(filter_pill("dl-filter-quiz", "Quizzes", DeadlineFilter::Quizzes))
+                            .gap(14.0)
                             .child(
-                                div()
-                                    .id("export-deadlines-ics")
-                                    .ml_2()
-                                    .px_3()
-                                    .py(px(5.))
-                                    .rounded(r_md())
-                                    .bg(tint(palette().accent, 0x22))
-                                    .hover(|s| s.bg(tint(palette().accent, 0x34)))
-                                    .cursor_pointer()
-                                    .flex()
+                                row()
                                     .items_center()
-                                    .gap_2()
-                                    .text_size(fs(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette().accent))
-                                    .child(
-                                        icon("calendar")
-                                            .size(px(13.))
-                                            .text_color(rgb(palette().accent)),
-                                    )
-                                    .child("Export .ics")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_deadlines_ics(cx);
-                                    })),
+                                    .gap(5.0)
+                                    .child(icon("calendar", 12.5, rgb(p.accent)))
+                                    .child(caption(format!("{}", upcoming.len()))),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(5.0)
+                                    .child(icon("clock", 12.5, rgb(p.muted)))
+                                    .child(caption(format!("{}", past.len()))),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(5.0)
+                                    .child(icon("layers", 12.5, rgb(p.muted)))
+                                    .child(caption(format!("{}", other.len()))),
                             ),
                     ),
-            );
-
-        if all.is_empty() {
-            list = list.child(div().p_6().rounded(r_md()).bg(rgb(palette().panel)).child(
-                caption(if self.loading {
-                    "Loading assignments and quizzes…"
-                } else {
-                    "No assignments or quizzes match this filter."
-                }),
-            ));
-        }
-
-        let mut last_group: Option<DeadlineUrgency> = None;
-        for (ix, (course_title, item, urgency)) in all.into_iter().enumerate() {
-            if last_group != Some(urgency) {
-                last_group = Some(urgency);
-                let group_color = match urgency {
-                    DeadlineUrgency::Overdue => palette().red,
-                    DeadlineUrgency::DueSoon => palette().yellow,
-                    DeadlineUrgency::ThisWeek => palette().accent,
-                    DeadlineUrgency::Later => palette().foreground,
-                    DeadlineUrgency::NoDueDate => palette().muted,
-                };
-                list = list.child(
-                    div()
-                        .mt_3()
-                        .mb_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(7.))
-                                .h(px(7.))
-                                .rounded(r_pill())
-                                .bg(rgb(group_color)),
-                        )
-                        .child(
-                            div()
-                                .text_size(fs(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(group_color))
-                                .child(urgency.label().to_uppercase()),
-                        ),
-                );
-            }
-            let url = item.url.clone();
-            let course_id = item.course_id;
-            let item_id = item.id;
-            let is_assignment = item.kind == DeadlineKind::Assignment;
-            let due_label = item
-                .due_date
-                .as_deref()
-                .map(format_iso_short)
-                .unwrap_or_else(|| "No due date".into());
-            let due_color = match urgency {
-                DeadlineUrgency::Overdue => palette().red,
-                DeadlineUrgency::DueSoon => palette().yellow,
-                DeadlineUrgency::ThisWeek => palette().accent,
-                DeadlineUrgency::Later => palette().foreground,
-                DeadlineUrgency::NoDueDate => palette().muted,
-            };
-            list = list.child(
-                div()
-                    .id(("deadline", ix))
-                    .flex_shrink_0()
-                    .p_4()
-                    .rounded(r_md())
-                    .bg(rgb(palette().raised))
-                    .border_1()
-                    .border_color(if urgency == DeadlineUrgency::Overdue {
-                        tint(palette().red, 0x44)
-                    } else if urgency == DeadlineUrgency::DueSoon {
-                        tint(palette().yellow, 0x44)
-                    } else {
-                        tint(palette().foreground, 0x10)
-                    })
-                    .hover(|s| s.border_color(tint(palette().accent, 0xaa)))
-                    .flex()
+            )
+            .child(
+                row()
                     .items_center()
-                    .gap_4()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_assignment {
-                            if let Some(course) =
-                                this.courses.iter().find(|c| c.id == course_id).cloned()
-                            {
-                                this.open_course(course, cx);
-                            }
-                            this.open_assignment(course_id, item_id, None, cx);
-                        } else {
-                            this.open_url(&url, cx);
-                        }
-                    }))
-                    .child(pill(
-                        item.kind.label(),
-                        match item.kind {
-                            DeadlineKind::Assignment => palette().accent,
-                            DeadlineKind::Quiz => palette().yellow,
-                        },
+                    .gap(8.0)
+                    .child(filter_pill("dl/all", "All", DeadlineFilter::All))
+                    .child(filter_pill(
+                        "dl/assign",
+                        "Assignments",
+                        DeadlineFilter::Assignments,
                     ))
+                    .child(filter_pill("dl/quiz", "Quizzes", DeadlineFilter::Quizzes))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(fs(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(item.title),
-                            )
-                            .child(caption(course_title)),
-                    )
-                    .child(
-                        div()
-                            .text_size(fs(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(due_color))
-                            .child(due_label),
-                    )
-                    .child(
-                        icon_button(("deadline-course", ix), "folder", "Open course").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(course) =
-                                    this.courses.iter().find(|c| c.id == course_id).cloned()
-                                {
-                                    this.open_course(course, cx);
-                                }
-                            }),
-                        ),
+                        button_icon("dl/export", "download", "Export .ics")
+                            .on_press(|s: &mut RustZone| s.export_deadlines_ics()),
                     ),
             );
-        }
 
-        self.smooth_surface(scroll::Area::Feed, list, cx)
-            .into_any_element()
-    }
+        let mut sections = col().w_full().gap(20.0);
 
-    pub fn announcements_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.reader.is_some() {
-            return self.reader_view(cx);
-        }
-        let query = self.query.to_lowercase();
-        let mut all: Vec<(u64, String, crate::api::NewsItem)> = Vec::new();
-        for course in &self.courses {
-            if let Some(items) = self.news_cache.get(&course.id) {
-                for item in items {
-                    if query.is_empty()
-                        || item.title.to_lowercase().contains(&query)
-                        || item.body.text.to_lowercase().contains(&query)
-                        || course.name.to_lowercase().contains(&query)
-                    {
-                        all.push((course.id, course.title().to_owned(), item.clone()));
-                    }
-                }
+        // 1. Upcoming deadlines
+        let mut up_col = col().w_full().gap(8.0);
+        if upcoming.is_empty() {
+            up_col = up_col.child(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .py(18.0)
+                    .items_center()
+                    .gap(10.0)
+                    .radius(r_md())
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(icon("check", 16.0, rgb(p.green)))
+                    .child(caption("No upcoming deadlines for your active modules.")),
+            );
+        } else {
+            for (ix, (cid, cname, d)) in upcoming.iter().enumerate() {
+                up_col = up_col.child(self.deadline_row("up", ix, *cid, cname, d, now));
             }
         }
-        all.sort_by(|(_, _, a), (_, _, b)| b.start_date.cmp(&a.start_date));
-        let unread_count = self.new_announcements.len();
+        sections = sections.child(up_col);
 
-        let mut list = div()
-            .id("announcements-scroll")
-            .track_scroll(&self.feed_scroll)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .max_w(px(1240.))
-            .mx_auto()
-            .overflow_y_scroll()
-            .p_8()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
+        // 2. Past deadlines (collapsible)
+        if !past.is_empty() {
+            let open = self.show_past_deadlines;
+            let mut past_sec = col().w_full().gap(8.0).child(motion::interactive(
+                row()
+                    .key("dl/toggle-past")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
                     .items_center()
                     .justify_between()
-                    .mb_3()
+                    .radius(r_sm())
+                    .hover_fill(tint(p.foreground, 0x0e))
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut RustZone| s.show_past_deadlines = !s.show_past_deadlines)
                     .child(
-                        div()
-                            .flex()
+                        row()
                             .items_center()
-                            .gap_3()
+                            .gap(8.0)
+                            .child(icon("clock", 14.0, rgb(p.muted)))
                             .child(
-                                div()
-                                    .text_size(fs(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Announcements"),
-                            )
-                            .child(caption(format!("{} posts", all.len()))),
+                                text(format!("Past deadlines ({})", past.len()))
+                                    .font(font_ui(13.0, 600.0))
+                                    .color(rgb(p.muted)),
+                            ),
                     )
-                    .when(unread_count > 0, |s| {
-                        s.child(
-                            div()
-                                .id("mark-all-news-read")
-                                .px_3()
-                                .py(px(5.))
-                                .rounded(r_md())
-                                .bg(tint(palette().accent, 0x22))
-                                .hover(|s| s.bg(tint(palette().accent, 0x34)))
-                                .cursor_pointer()
-                                .text_size(fs(12.))
-                                .text_color(rgb(palette().accent))
-                                .child(crate::ui::label_icon("check", format!("Mark {unread_count} new as read")))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    for id in this.new_announcements.drain() {
-                                        this.state.seen_announcements.insert(id);
-                                    }
-                                    this.state.save();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            );
-
-        if all.is_empty() {
-            list = list.child(div().p_6().bg(rgb(palette().panel)).child(caption(
-                if self.loading {
-                    "Loading announcements…"
-                } else {
-                    "No announcements found for your active courses."
-                },
-            )));
+                    .child(caption(if open { "Hide" } else { "Show" })),
+            ));
+            if open {
+                for (ix, (cid, cname, d)) in past.iter().enumerate() {
+                    past_sec = past_sec.child(self.deadline_row("past", ix, *cid, cname, d, now));
+                }
+            }
+            sections = sections.child(past_sec);
         }
 
-        for (ix, (course_id, course_title, item)) in all.into_iter().enumerate() {
-            let item_id = item.id;
-            let is_new = self.new_announcements.contains(&item_id);
-            let title = item.title.clone();
-            let html = if !item.body.html.is_empty() {
-                item.body.html.clone()
-            } else {
-                format!("<p>{}</p>", item.body.text)
-            };
-            let url = format!("/d2l/lms/news/main.d2l?ou={course_id}");
-            let preview: String = item.body.text.chars().take(200).collect();
-            let date = item
-                .start_date
-                .as_deref()
-                .map(format_iso_short)
-                .unwrap_or_default();
-            list = list.child(
-                div()
-                    .id(("global-news", ix))
-                    .p_4()
-                    .rounded(r_md())
-                    .bg(rgb(palette().panel))
-                    .border_1()
-                    .border_color(if is_new {
-                        rgb(palette().accent)
-                    } else {
-                        rgb(palette().border)
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(rgb(palette().accent)))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+        // 3. Other / Non-module & No Due Date (collapsible, collapsed by default)
+        if !other.is_empty() {
+            let open = self.show_other_deadlines;
+            let mut other_sec = col().w_full().gap(8.0).child(motion::interactive(
+                row()
+                    .key("dl/toggle-other")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .items_center()
+                    .justify_between()
+                    .radius(r_sm())
+                    .hover_fill(tint(p.foreground, 0x0e))
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut RustZone| s.show_other_deadlines = !s.show_other_deadlines)
                     .child(
-                        div()
-                            .flex()
+                        row()
                             .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .gap(8.0)
+                            .child(icon("layers", 14.0, rgb(p.muted)))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(pill(course_title, palette().accent))
-                                    .when(is_new, |s| s.child(pill("NEW", palette().green))),
-                            )
-                            .child(caption(date)),
+                                text(format!("Other courses & no due date ({})", other.len()))
+                                    .font(font_ui(13.0, 600.0))
+                                    .color(rgb(p.muted)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(fs(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(item.title),
-                    )
-                    .when(!preview.is_empty(), |s| {
-                        s.child(
-                            div()
-                                .text_size(fs(12.))
-                                .text_color(rgb(palette().muted))
-                                .child(preview),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.new_announcements.remove(&item_id) {
-                            this.state.seen_announcements.insert(item_id);
-                            this.state.save();
-                        }
-                        this.read_announcement(title.clone(), html.clone(), url.clone(), cx);
-                    })),
-            );
+                    .child(caption(if open { "Hide" } else { "Show" })),
+            ));
+            if open {
+                for (ix, (cid, cname, d)) in other.iter().enumerate() {
+                    other_sec =
+                        other_sec.child(self.deadline_row("other", ix, *cid, cname, d, now));
+                }
+            }
+            sections = sections.child(other_sec);
         }
 
-        self.smooth_surface(scroll::Area::Feed, list, cx)
-            .into_any_element()
+        col()
+            .key("scroll/deadlines")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(
+                col()
+                    .w_full()
+                    .px(28.0)
+                    .py(24.0)
+                    .gap(20.0)
+                    .child(header)
+                    .child(sections),
+            )
     }
 
-    /// Cross-course Grades overview with overall average and per-course grade cards.
-    pub fn all_grades_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let query = self.query.to_lowercase();
-        let mut course_blocks: Vec<(Course, Vec<crate::api::GradeValue>, Option<f64>)> = Vec::new();
-        let mut all_ratios = Vec::new();
+    pub fn announcements_view(&self) -> El {
+        let p = palette();
+        let q = self.query().trim().to_lowercase();
+
+        let mut items = Vec::new();
+        for (cid, news) in &self.news_cache {
+            let cname = self
+                .courses
+                .iter()
+                .find(|c| c.id == *cid)
+                .map(|c| c.title().to_owned())
+                .unwrap_or_else(|| format!("Course {cid}"));
+            for n in news {
+                if n.is_hidden {
+                    continue;
+                }
+                if !q.is_empty()
+                    && !n.title.to_lowercase().contains(&q)
+                    && !cname.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                items.push((*cid, cname.clone(), n.clone()));
+            }
+        }
+        items.sort_by(|a, b| b.2.start_date.cmp(&a.2.start_date));
+
+        let mut list = col().w_full().gap(10.0);
+        if items.is_empty() {
+            list = list.child(
+                col()
+                    .w_full()
+                    .py(56.0)
+                    .center()
+                    .gap(8.0)
+                    .child(icon("bell", 28.0, rgb(p.muted)))
+                    .child(caption("No announcements yet.")),
+            );
+        } else {
+            for (cid, cname, item) in items {
+                let unread = self.new_announcements.contains(&item.id);
+                let excerpt = strip_html_plain(&item.body.html);
+                let snippet: String = excerpt.chars().take(180).collect();
+                let date = item
+                    .start_date
+                    .as_deref()
+                    .map(format_iso_short)
+                    .unwrap_or_default();
+                let title = item.title.clone();
+                let html = item.body.html.clone();
+                let id = item.id;
+
+                list = list.child(motion::interactive(
+                    col()
+                        .key(format!("news/{cid}/{id}"))
+                        .w_full()
+                        .px(16.0)
+                        .py(14.0)
+                        .gap(6.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(
+                            1.0,
+                            if unread {
+                                tint(p.accent, 0x55)
+                            } else {
+                                divider_subtle()
+                            },
+                        )
+                        .hover_fill(rgb(p.raised))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| {
+                            s.state.seen_announcements.insert(id);
+                            s.state.save();
+                            s.new_announcements.remove(&id);
+                            s.read_announcement(title.clone(), html.clone(), format!("/d2l/home/{cid}"));
+                        })
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(10.0)
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(8.0)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .child(if unread {
+                                            el().size(7.0, 7.0).radius(4.0).fill(rgb(p.accent))
+                                        } else {
+                                            el()
+                                        })
+                                        .child(
+                                            text(item.title.as_str())
+                                                .font(font_ui(14.0, 600.0))
+                                                .color(rgb(p.foreground))
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(caption(date)),
+                        )
+                        .child(caption(cname))
+                        .child(
+                            text(snippet)
+                                .font(font_ui(12.5, 400.0))
+                                .color(rgb(p.muted))
+                                .max_lines(2),
+                        ),
+                ));
+            }
+        }
+
+        col()
+            .key("scroll/announcements")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(
+                col()
+                    .w_full()
+                    .px(28.0)
+                    .py(24.0)
+                    .gap(20.0)
+                    .child(
+                        col()
+                            .gap(3.0)
+                            .child(
+                                text("Announcements")
+                                    .font(font_ui(22.0, 700.0))
+                                    .color(rgb(p.foreground)),
+                            )
+                            .child(caption("Latest updates from your modules")),
+                    )
+                    .child(list),
+            )
+    }
+
+    pub fn all_grades_view(&self) -> El {
+        let p = palette();
+        let mut sections = col().w_full().gap(18.0);
+        let mut any = false;
 
         for course in &self.courses {
-            if self.year.is_some() && course.year() != self.year {
-                continue;
-            }
             let Some(grades) = self.grades_cache.get(&course.id) else {
                 continue;
             };
-            let filtered: Vec<_> = grades
-                .iter()
-                .filter(|g| {
-                    query.is_empty()
-                        || g.grade_object_name.to_lowercase().contains(&query)
-                        || course.name.to_lowercase().contains(&query)
-                })
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
+            if grades.is_empty() {
                 continue;
             }
-            let ratios: Vec<f64> = filtered.iter().filter_map(|g| g.ratio()).collect();
-            let avg = if ratios.is_empty() {
-                None
-            } else {
-                let sum: f64 = ratios.iter().sum();
-                all_ratios.extend(ratios.iter().copied());
-                Some(sum / ratios.len() as f64)
-            };
-            course_blocks.push((course.clone(), filtered, avg));
-        }
-
-        let overall_avg = if all_ratios.is_empty() {
-            None
-        } else {
-            Some(all_ratios.iter().sum::<f64>() / all_ratios.len() as f64)
-        };
-
-        let mut list = div()
-            .id("all-grades-scroll")
-            .track_scroll(&self.feed_scroll)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .max_w(px(1240.))
-            .mx_auto()
-            .overflow_y_scroll()
-            .p_8()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_size(fs(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("All Grades"),
-                            )
-                            .child(caption(format!(
-                                "{} graded course{}",
-                                course_blocks.len(),
-                                if course_blocks.len() == 1 { "" } else { "s" }
-                            ))),
-                    )
-                    .when_some(overall_avg, |s, avg| {
-                        let pct = (avg * 100.0).round() as u32;
-                        let col = if avg >= 0.7 {
-                            palette().green
-                        } else if avg >= 0.4 {
-                            palette().yellow
-                        } else {
-                            palette().red
-                        };
-                        s.child(
-                            div()
-                                .px_4()
-                                .py_2()
-                                .rounded(r_md())
-                                .bg(tint(col, 0x1e))
-                                .border_1()
-                                .border_color(tint(col, 0x44))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(caption("Overall average"))
-                                .child(
-                                    div()
-                                        .text_size(fs(15.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(col))
-                                        .child(format!("{pct}%")),
-                                ),
-                        )
-                    }),
-            );
-
-        if course_blocks.is_empty() {
-            list = list.child(div().p_6().rounded(r_md()).bg(rgb(palette().panel)).child(
-                caption(if self.loading {
-                    "Loading grades across your courses…"
-                } else {
-                    "No published grades found yet."
-                }),
-            ));
-        }
-
-        for (c_ix, (course, grades, avg)) in course_blocks.into_iter().enumerate() {
-            let open_course = course.clone();
-            let avg_badge = avg.map(|a| {
-                let pct = (a * 100.0).round() as u32;
-                let col = if a >= 0.7 {
-                    palette().green
-                } else if a >= 0.4 {
-                    palette().yellow
-                } else {
-                    palette().red
+            any = true;
+            let mut rows = col().w_full().gap(6.0);
+            for (ix, g) in grades.iter().enumerate() {
+                let score = g.display_score();
+                let color = match g.ratio() {
+                    Some(r) if r >= 0.7 => p.green,
+                    Some(r) if r >= 0.4 => p.yellow,
+                    Some(_) => p.red,
+                    None => p.muted,
                 };
-                pill(format!("Avg {pct}%"), col)
-            });
-            let mut card = div()
-                .id(("grades-course", c_ix))
-                .p_5()
-                .rounded(r_lg())
-                .bg(rgb(palette().panel))
-                .border_1()
-                .border_color(rgb(palette().border))
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
+                rows = rows.child(
+                    row()
+                        .key(format!("grade/{}/{ix}", course.id))
+                        .w_full()
+                        .px(14.0)
+                        .py(10.0)
                         .items_center()
                         .justify_between()
-                        .gap_3()
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(1.0, divider_subtle())
                         .child(
-                            div()
-                                .id(("grades-course-open", c_ix))
-                                .flex_1()
-                                .min_w_0()
-                                .cursor_pointer()
-                                .text_size(fs(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .hover(|s| s.text_color(rgb(palette().accent)))
-                                .truncate()
-                                .child(course.title().to_owned())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_course(open_course.clone(), cx);
-                                    this.set_course_tab(CourseTab::Grades, cx);
-                                })),
+                            text(g.grade_object_name.as_str())
+                                .font(font_ui(13.0, 500.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
                         )
-                        .when_some(avg_badge, |s, b| s.child(b)),
-                );
-            for (g_ix, g) in grades.iter().enumerate() {
-                let ratio = g.ratio();
-                let score_col = match ratio {
-                    Some(r) if r >= 0.7 => palette().green,
-                    Some(r) if r >= 0.4 => palette().yellow,
-                    Some(_) => palette().red,
-                    None => palette().foreground,
-                };
-                card = card.child(
-                    div()
-                        .id(("all-grade-item", c_ix * 1000 + g_ix))
-                        .px_3()
-                        .py_2()
-                        .rounded(r_sm())
-                        .bg(rgb(palette().raised))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(fs(13.))
-                                .truncate()
-                                .child(g.grade_object_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(fs(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(score_col))
-                                .child(g.display_score()),
-                        ),
+                        .child(pill(score, color)),
                 );
             }
-            list = list.child(card);
+            sections = sections.child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        text(course.title())
+                            .font(font_ui(15.0, 600.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(rows),
+            );
         }
 
-        self.smooth_surface(scroll::Area::Feed, list, cx)
-            .into_any_element()
+        if !any {
+            sections = sections.child(
+                col()
+                    .w_full()
+                    .py(56.0)
+                    .center()
+                    .gap(8.0)
+                    .child(icon("award", 28.0, rgb(p.muted)))
+                    .child(caption("No grades loaded yet.")),
+            );
+        }
+
+        col()
+            .key("scroll/grades")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(
+                col()
+                    .w_full()
+                    .px(28.0)
+                    .py(24.0)
+                    .gap(20.0)
+                    .child(
+                        col()
+                            .gap(3.0)
+                            .child(
+                                text("Grades")
+                                    .font(font_ui(22.0, 700.0))
+                                    .color(rgb(p.foreground)),
+                            )
+                            .child(caption("Marks and feedback across all enrolled courses")),
+                    )
+                    .child(sections),
+            )
     }
 }

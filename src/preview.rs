@@ -1,13 +1,12 @@
 use crate::cache;
 use anyhow::{Context, Result, bail};
-use gpui::RenderImage;
-use image::{Frame, RgbaImage};
 use mupdf::{Colorspace, Document as MuDocument, Matrix, TextExtractOptions};
+use rune::Pixels;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
 
 static DECKCRAFT_FONTS_INIT: OnceLock<()> = OnceLock::new();
@@ -51,10 +50,14 @@ impl PdfPageLayout {
             .join(" ")
     }
 
+    pub fn hit_word_exact(&self, nx: f32, ny: f32) -> Option<usize> {
+        self.words.iter().position(|w| {
+            nx >= w.x0 - 0.006 && nx <= w.x1 + 0.006 && ny >= w.y0 - 0.004 && ny <= w.y1 + 0.004
+        })
+    }
+
     pub fn hit_word(&self, nx: f32, ny: f32) -> Option<usize> {
-        if let Some(ix) = self.words.iter().position(|w| {
-            nx >= w.x0 - 0.004 && nx <= w.x1 + 0.004 && ny >= w.y0 - 0.004 && ny <= w.y1 + 0.004
-        }) {
+        if let Some(ix) = self.hit_word_exact(nx, ny) {
             return Some(ix);
         }
         self.words
@@ -247,7 +250,7 @@ pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>
                 x1: ((l.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
                 y1: ((l.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
                 uri: l.uri,
-                dest_page: l.dest.map(|d| d.loc.page_number.max(0) as usize),
+                dest_page: l.dest.map(|d| d.loc.page_number as usize),
             })
             .collect();
 
@@ -260,13 +263,13 @@ pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>
     Ok((total, layouts))
 }
 
-/// Renders a single PDF page directly in-memory via MuPDF into a BGRA `gpui::RenderImage`
+/// Renders a single PDF page directly in-memory via MuPDF into a Rune `Pixels` buffer
 /// at exact physical pixel width `target_width_px` (~3–6ms/page, zero disk I/O).
 pub fn render_page_to_gpu_image(
     doc: &MuDocument,
     page_ix: usize,
     target_width_px: f32,
-) -> Result<Arc<RenderImage>> {
+) -> Result<Pixels> {
     let page = doc
         .load_page(page_ix as i32)
         .map_err(|e| anyhow::anyhow!("MuPDF load_page({page_ix}) failed: {e}"))?;
@@ -279,25 +282,19 @@ pub fn render_page_to_gpu_image(
     let pixmap = page
         .to_pixmap(&matrix, &Colorspace::device_rgb(), true, true)
         .map_err(|e| anyhow::anyhow!("MuPDF to_pixmap failed: {e}"))?;
-    let width = pixmap.width().max(1) as u32;
-    let height = pixmap.height().max(1) as u32;
-    let mut bgra = pixmap.samples().to_vec();
-    // GPUI's RenderImage expects BGRA pixel order.
-    for px_chunk in bgra.chunks_exact_mut(4) {
-        px_chunk.swap(0, 2);
-    }
-    let img = RgbaImage::from_raw(width, height, bgra)
-        .context("MuPDF pixmap buffer dimensions mismatch")?;
-    Ok(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+    let width = pixmap.width().max(1);
+    let height = pixmap.height().max(1);
+    let rgba = pixmap.samples().to_vec();
+    Ok(Pixels::from_rgba(width, height, rgba))
 }
 
-/// Opens a PDF with MuPDF and streams rendered GPU `RenderImage` pages in memory.
+/// Opens a PDF with MuPDF and streams rendered GPU `Pixels` pages in memory.
 pub fn stream_pdf_pages(
     pdf_path: &Path,
     from_page: usize,
     to_page: usize,
     target_width_px: f32,
-    mut on_page: impl FnMut(usize, Arc<RenderImage>) -> bool,
+    mut on_page: impl FnMut(usize, Pixels) -> bool,
 ) -> Result<()> {
     let doc = MuDocument::open(pdf_path)
         .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
@@ -356,6 +353,8 @@ mod tests {
             }],
         };
         assert_eq!(layout.plain_text(), "Hello World");
+        assert_eq!(layout.hit_word_exact(0.15, 0.12), Some(0));
+        assert_eq!(layout.hit_word_exact(0.80, 0.80), None);
         assert_eq!(layout.hit_word(0.15, 0.12), Some(0));
         assert_eq!(layout.hit_word(0.35, 0.12), Some(1));
         assert_eq!(

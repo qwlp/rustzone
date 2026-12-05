@@ -1,197 +1,314 @@
+//! Shared Rune UI primitives, theme color conversions, typography helpers, and controls.
+use crate::assets::icon_by_name;
+use crate::motion;
 use crate::theme::palette;
-use gpui::{div, prelude::*, px, rgb, rgba, *};
+use rune::{Color, Cursor, El, Family, ScrollSpec, Shadow, TextStyle, el, icon as rune_icon, row, text};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
-/// Tasteful, crisp corner radii that scale gently with Hyprland rounding
-/// without looking overly bubbly or falling back to harsh 0px boxes.
-pub fn r_sm() -> Pixels {
-    px(palette().radius.max(4.))
+fn intern_font_name(name: &str) -> &'static str {
+    static CACHE: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(name) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    leaked
 }
 
-pub fn r_md() -> Pixels {
-    px(palette().radius.max(6.))
-}
-
-pub fn r_lg() -> Pixels {
-    px(palette().radius.max(8.))
-}
-
-pub fn r_pill() -> Pixels {
-    px(palette().radius.max(5.))
-}
-
-/// Returns a soft translucent tint of a 24-bit RGB theme color (`alpha` in `0x00..=0xff`).
-pub fn tint(color: u32, alpha: u8) -> Rgba {
-    rgba((color << 8) | u32::from(alpha))
-}
-
-/// Scales a design-time pixel font size proportionally to the active base font size
-/// (the detected Omarchy desktop size or a Settings override).
-pub fn fs(base_px: f32) -> Pixels {
-    let scale = (palette().font_size / 14.0).clamp(0.85, 1.65);
-    px((base_px * scale).round())
-}
-
-/// Crisp hairline color for section, toolbar, and pane dividers.
-pub fn divider_color() -> Rgba {
-    tint(palette().foreground, 0x1c)
-}
-
-/// Softer hairline color for repeated list-row separators.
-pub fn divider_subtle() -> Rgba {
-    tint(palette().foreground, 0x14)
-}
-
-/// Full-width 1px horizontal divider.
-pub fn h_divider() -> Div {
-    div()
-        .w_full()
-        .h(px(1.))
-        .flex_shrink_0()
-        .bg(divider_color())
-}
-
-/// Vertical 1px divider for toolbars and button groups.
-pub fn v_divider(height: f32) -> Div {
-    div()
-        .w(px(1.))
-        .h(px(height))
-        .flex_shrink_0()
-        .bg(divider_color())
-}
-
-pub struct Hint(pub SharedString);
-
-impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py(px(6.))
-            .rounded(r_sm())
-            .text_size(fs(12.))
-            .font_family(palette().font.clone())
-            .bg(rgb(palette().raised))
-            .text_color(rgb(palette().foreground))
-            .border_1()
-            .border_color(tint(palette().foreground, 0x1a))
-            .shadow_md()
-            .child(self.0.clone())
+fn ui_family() -> Family {
+    let f = palette().font.clone();
+    if f.is_empty() || f.eq_ignore_ascii_case("monospace") {
+        Family::SystemMono
+    } else {
+        Family::Named(intern_font_name(&f))
     }
 }
 
-pub fn icon(name: &'static str) -> Svg {
-    svg()
-        .path(format!("icons/{name}.svg"))
-        .size(px(16.))
-        .flex_shrink_0()
-        .text_color(rgb(palette().foreground))
+fn prose_family() -> Family {
+    let f = palette().prose_font.clone();
+    if f.is_empty() || f.eq_ignore_ascii_case("sans-serif") {
+        Family::Sans
+    } else {
+        Family::Named(intern_font_name(&f))
+    }
 }
 
-pub fn icon_button(
-    id: impl Into<ElementId>,
-    name: &'static str,
-    hint: &'static str,
-) -> crate::motion::Control {
-    icon_control(id, hint, icon(name))
+fn srgb_decode(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
-pub fn icon_control(
-    id: impl Into<ElementId>,
-    hint: &'static str,
-    child: impl IntoElement,
-) -> crate::motion::Control {
-    crate::motion::control(
-        div()
-            .id(id)
-            .size(px(36.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .rounded(r_md())
-            .cursor_pointer()
-            .hover(|s| s.bg(tint(palette().foreground, 0x12)))
-            .active(|s| s.opacity(0.7))
-            .tooltip(move |_, cx| cx.new(|_| Hint(hint.into())).into())
+/// Converts a 24-bit sRGB hex color (`0xRRGGBB`) to Rune's linear sRGB `Color`.
+pub fn rgb(hex: u32) -> Color {
+    let r = ((hex >> 16) & 0xff) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xff) as f32 / 255.0;
+    let b = (hex & 0xff) as f32 / 255.0;
+    Color {
+        r: srgb_decode(r),
+        g: srgb_decode(g),
+        b: srgb_decode(b),
+        a: 1.0,
+    }
+}
+
+/// Returns a soft translucent tint of a 24-bit RGB theme color (`alpha` in `0x00..=0xff`).
+pub fn tint(hex: u32, alpha: u8) -> Color {
+    rgb(hex).alpha(f32::from(alpha) / 255.0)
+}
+
+/// Scales a design-time pixel font size proportionally to the active base font size.
+pub fn fs(base_px: f32) -> f32 {
+    let scale = (palette().font_size / 14.0).clamp(0.85, 1.65);
+    (base_px * scale).round()
+}
+
+pub fn r_sm() -> f32 {
+    palette().radius.max(5.0)
+}
+
+pub fn r_md() -> f32 {
+    palette().radius.max(8.0)
+}
+
+pub fn r_lg() -> f32 {
+    palette().radius.max(12.0)
+}
+
+pub fn r_pill() -> f32 {
+    palette().radius.max(6.0)
+}
+
+pub fn font_ui(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(fs(size), weight).family(ui_family())
+}
+
+pub fn font_mono(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(fs(size), weight).family(ui_family())
+}
+
+pub fn font_prose(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(fs(size), weight)
+        .family(prose_family())
+        .lh(fs(size) * 1.6)
+}
+
+pub fn divider_color() -> Color {
+    tint(palette().foreground, 0x1c)
+}
+
+pub fn divider_subtle() -> Color {
+    tint(palette().foreground, 0x14)
+}
+
+pub fn h_divider() -> El {
+    el().w_full().h(1.0).fill(divider_color())
+}
+
+pub fn v_divider(height: f32) -> El {
+    el().w(1.0).h(height).fill(divider_color())
+}
+
+pub fn card_shadow() -> Shadow {
+    Shadow {
+        x: 0.0,
+        y: 4.0,
+        blur: 16.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(0.24),
+        inset: false,
+    }
+}
+
+pub fn modal_shadow() -> Shadow {
+    Shadow {
+        x: 0.0,
+        y: 16.0,
+        blur: 48.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(0.45),
+        inset: false,
+    }
+}
+
+pub fn icon(name: &str, size: f32, color: Color) -> El {
+    rune_icon(icon_by_name(name), size).color(color)
+}
+
+pub fn icon_fg(name: &str) -> El {
+    icon(name, 16.0, rgb(palette().foreground))
+}
+
+pub fn icon_button(key: impl Into<String>, name: &str, hint: &str) -> El {
+    icon_control(key, hint, icon_fg(name))
+}
+
+pub fn icon_control(key: impl Into<String>, hint: &str, child: El) -> El {
+    let p = palette();
+    motion::interactive(
+        el().key(key.into())
+            .role("button")
+            .label(hint)
+            .help(hint)
+            .size(34.0, 34.0)
+            .center()
+            .radius(r_md())
+            .continuous_corners()
+            .cursor(Cursor::Pointer)
+            .hover_fill(tint(p.foreground, 0x14))
+            .press_fill(tint(p.foreground, 0x20))
             .child(child),
     )
 }
 
-pub fn caption(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(fs(12.))
-        .text_color(rgb(palette().muted))
-        .child(text.into())
+pub fn caption(label: impl Into<String>) -> El {
+    text(label.into())
+        .font(font_ui(12.0, 400.0))
+        .color(rgb(palette().muted))
 }
 
-pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> crate::motion::Control {
-    let label = text.into();
-    crate::motion::control(
-        div()
-            .id(id)
-            .px_4()
-            .py(px(8.))
-            .rounded(r_md())
-            .border_1()
-            .border_color(tint(palette().foreground, 0x16))
-            .bg(rgb(palette().raised))
-            .text_size(fs(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .hover(|s| s.bg(tint(palette().foreground, 0x18)))
-            .active(|s| s.opacity(0.75))
-            .when(!label.is_empty(), |button| button.child(label)),
+pub fn button(key: impl Into<String>, label: impl Into<String>) -> El {
+    let p = palette();
+    let label = label.into();
+    let mut b = motion::interactive(
+        row()
+            .key(key.into())
+            .role("button")
+            .px(13.0)
+            .py(7.0)
+            .items_center()
+            .gap(7.0)
+            .radius(r_md())
+            .continuous_corners()
+            .fill(rgb(p.raised))
+            .border(1.0, tint(p.foreground, 0x18))
+            .hover_fill(tint(p.foreground, 0x16))
+            .hover_border(tint(p.foreground, 0x2a))
+            .press_fill(tint(p.foreground, 0x22))
+            .cursor(Cursor::Pointer),
+    );
+    if !label.is_empty() {
+        b = b.child(
+            text(label)
+                .font(font_ui(12.5, 500.0))
+                .color(rgb(p.foreground)),
+        );
+    }
+    b
+}
+
+pub fn button_accent(key: impl Into<String>, label: impl Into<String>) -> El {
+    let p = palette();
+    let fg = contrast_text(p.accent);
+    motion::interactive(
+        row()
+            .key(key.into())
+            .role("button")
+            .px(14.0)
+            .py(7.5)
+            .items_center()
+            .gap(7.0)
+            .radius(r_md())
+            .continuous_corners()
+            .fill(rgb(p.accent))
+            .hover_brightness(1.08)
+            .press_brightness(0.92)
+            .cursor(Cursor::Pointer)
+            .child(text(label.into()).font(font_ui(12.5, 600.0)).color(fg)),
     )
 }
 
-pub fn button_icon(
-    id: impl Into<ElementId>,
-    name: &'static str,
-    text: impl Into<SharedString>,
-) -> crate::motion::Control {
-    let label = text.into();
-    button(id, "")
-        .flex()
+pub fn button_icon(key: impl Into<String>, icon_name: &str, label: impl Into<String>) -> El {
+    let p = palette();
+    let label = label.into();
+    button(key, "")
+        .child(icon(icon_name, 14.0, rgb(p.foreground)))
+        .child(
+            text(label)
+                .font(font_ui(12.5, 500.0))
+                .color(rgb(p.foreground)),
+        )
+}
+
+pub fn button_icon_accent(key: impl Into<String>, icon_name: &str, label: impl Into<String>) -> El {
+    let p = palette();
+    let fg = contrast_text(p.accent);
+    motion::interactive(
+        row()
+            .key(key.into())
+            .role("button")
+            .px(14.0)
+            .py(7.5)
+            .items_center()
+            .gap(7.0)
+            .radius(r_md())
+            .continuous_corners()
+            .fill(rgb(p.accent))
+            .hover_brightness(1.08)
+            .press_brightness(0.92)
+            .cursor(Cursor::Pointer)
+            .child(icon(icon_name, 14.0, fg))
+            .child(text(label.into()).font(font_ui(12.5, 600.0)).color(fg)),
+    )
+}
+
+pub fn label_icon(icon_name: &str, label: impl Into<String>) -> El {
+    let p = palette();
+    row()
         .items_center()
-        .justify_center()
-        .gap_2()
-        .child(TextIcon { name, size: 14. })
-        .child(label)
+        .gap(7.0)
+        .child(icon(icon_name, 14.5, rgb(p.foreground)))
+        .child(
+            text(label.into())
+                .font(font_ui(13.0, 500.0))
+                .color(rgb(p.foreground)),
+        )
 }
 
-pub fn label_icon(name: &'static str, text: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(TextIcon { name, size: 15. })
-        .child(text.into())
+pub fn pill(label: impl Into<String>, color: u32) -> El {
+    el().px(8.0)
+        .py(2.5)
+        .radius(r_pill())
+        .continuous_corners()
+        .fill(tint(color, 0x24))
+        .child(
+            text(label.into())
+                .font(font_ui(10.5, 600.0))
+                .color(rgb(color)),
+        )
 }
 
-// GPUI SVGs require an explicit paint color. Resolve it inside the parent's
-// text-style scope so icons also remain legible on accent-colored buttons.
-#[derive(IntoElement)]
-struct TextIcon {
-    name: &'static str,
-    size: f32,
+pub fn kbd(label: impl Into<String>) -> El {
+    let p = palette();
+    el().px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(tint(p.foreground, 0x10))
+        .border(1.0, tint(p.foreground, 0x1c))
+        .child(
+            text(label.into())
+                .font(font_mono(10.5, 500.0))
+                .color(rgb(p.muted)),
+        )
 }
 
-impl RenderOnce for TextIcon {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        icon(self.name)
-            .size(px(self.size))
-            .text_color(window.text_style().color)
+pub fn contrast_text(bg_hex: u32) -> Color {
+    let r = ((bg_hex >> 16) & 0xff) as f32;
+    let g = ((bg_hex >> 8) & 0xff) as f32;
+    let b = (bg_hex & 0xff) as f32;
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma > 155.0 {
+        rgb(0x111113)
+    } else {
+        rgb(0xf8f8fa)
     }
 }
 
-pub fn pill(text: impl Into<SharedString>, color: u32) -> Div {
-    div()
-        .px(px(8.))
-        .py(px(2.))
-        .rounded(r_pill())
-        .bg(tint(color, 0x22))
-        .font_family(palette().font.clone())
-        .text_size(fs(10.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(color))
-        .child(text.into())
+pub fn scroll_spec() -> ScrollSpec {
+    ScrollSpec::default()
 }

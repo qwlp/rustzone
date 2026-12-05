@@ -31,6 +31,56 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Reveals a local file in the system file manager (selecting it when supported),
+/// falling back to opening its parent directory.
+pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(&abs)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !abs.is_dir()
+            && let Ok(uri) = url::Url::from_file_path(&abs)
+        {
+            let status = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--reply-timeout=1500",
+                    "--dest=org.freedesktop.FileManager1",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                return Ok(());
+            }
+        }
+        let dir = if abs.is_dir() {
+            abs.as_path()
+        } else {
+            abs.parent().unwrap_or(abs.as_path())
+        };
+        open_target(dir)
+    }
+}
+
 /// Copies a local file reference to the OS clipboard so it can be pasted into apps or Finder/file managers.
 pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -86,6 +136,101 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
         let status = child.wait()?;
         anyhow::ensure!(status.success(), "clipboard command exited with {status}");
         Ok(())
+    }
+}
+
+/// Reads copied file paths from the OS clipboard (`text/uri-list` / `gnome-copied-files` /
+/// macOS POSIX file / raw local path) so users can Ctrl+V files directly into assignment submissions.
+pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
+    fn push_path(out: &mut Vec<PathBuf>, p: PathBuf) {
+        if p.is_file() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    let mut out = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = Command::new("osascript")
+            .args([
+                "-e",
+                "try",
+                "-e",
+                "POSIX path of (the clipboard as «class furl»)",
+                "-e",
+                "end try",
+            ])
+            .output()
+            && output.status.success()
+        {
+            let txt = String::from_utf8_lossy(&output.stdout);
+            for line in txt.lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    push_path(&mut out, PathBuf::from(t));
+                }
+            }
+        }
+        return out;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline", "--type", "text/uri-list"]),
+            (
+                "wl-paste",
+                &["--no-newline", "--type", "x-special/gnome-copied-files"],
+            ),
+            (
+                "xclip",
+                &["-o", "-selection", "clipboard", "-t", "text/uri-list"],
+            ),
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+        ];
+
+        for (cmd, args) in candidates {
+            let Ok(output) = Command::new(cmd)
+                .args(*args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if line.is_empty()
+                    || line.starts_with('#')
+                    || line == "copy"
+                    || line == "cut"
+                {
+                    continue;
+                }
+                if line.starts_with("file://") {
+                    if let Ok(url) = url::Url::parse(line)
+                        && let Ok(path) = url.to_file_path()
+                    {
+                        push_path(&mut out, path);
+                    }
+                } else {
+                    let trimmed = line.trim_matches(|c| c == '"' || c == '\'');
+                    let candidate = PathBuf::from(trimmed);
+                    if candidate.is_absolute() && candidate.is_file() {
+                        push_path(&mut out, candidate);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        out
     }
 }
 

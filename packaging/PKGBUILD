@@ -1,8 +1,8 @@
 # Maintainer: Sokpiseth Thin <sokpiseth.thin@gmail.com>
 pkgname=rustzone
-pkgver=0.4.1
+pkgver=0.5.0
 pkgrel=1
-pkgdesc='Native GPUI student client for DMU LearningZone'
+pkgdesc='Native student client for DMU LearningZone'
 arch=('x86_64')
 url='https://github.com/qwlp/rustzone'
 license=('MIT')

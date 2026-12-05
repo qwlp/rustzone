@@ -1,614 +1,545 @@
-use super::kind_icon_and_color;
+//! Courses dashboard view: year filters, continue-reading strip, and responsive animated course cards.
 use crate::{
-    CourseTab, RustZone, View,
-    api::{Course, format_iso_short},
-    scroll,
+    RustZone,
+    api::Course,
+    cache::CourseViewMode,
+    motion,
     theme::palette,
     ui::{
-        Hint, caption, divider_color, divider_subtle, fs, h_divider, icon, icon_button,
-        icon_control, r_md, tint,
+        button, button_accent, caption, card_shadow, contrast_text, divider_subtle, font_ui, icon,
+        pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
+    views::kind_icon_and_color,
 };
-use gpui::{div, img, prelude::*, px, rgb, *};
+use rune::{Color, Cursor, El, SurfaceFit, col, el, row, spacer, text};
 
 impl RustZone {
-    fn course_card(&self, ix: usize, course: &Course, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = course.clone();
-        let files_course = course.clone();
-        let activity_course = course.clone();
+    fn course_card(&self, course: &Course) -> El {
+        let p = palette();
         let id = course.id;
         let pinned = self.state.is_course_pinned(id);
-        let selected = self.keyboard_nav && ix == self.selected_index && !self.searching;
-        let image = self.images.get(&id);
-        let progress = self
-            .content_cache
+        let toc = self.content_cache.get(&id);
+        let (done, total) = toc.map_or((0, 0), |t| t.completion());
+        let unread_news = self
+            .news_cache
             .get(&id)
-            .map(|toc| toc.completion());
-        let photo_size = 88.;
-        let thumbnail = div()
-            .size(px(photo_size))
-            .flex_shrink_0()
-            .rounded(r_md())
-            .overflow_hidden()
-            .bg(tint(palette().foreground, 0x08))
-            .when_some(image, |thumbnail, path| {
-                thumbnail.child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
-            })
-            .when(image.is_none(), |thumbnail| {
-                thumbnail
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("cap").size(px(30.)).text_color(rgb(palette().accent)))
+            .map_or(0, |ns| {
+                ns.iter()
+                    .filter(|n| self.new_announcements.contains(&n.id))
+                    .count()
             });
-        let actions = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button(("course-files", id), "folder_open", "All files")
-                    .size(px(28.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_course(files_course.clone(), cx);
-                        this.set_course_tab(CourseTab::Files, cx);
-                    })),
-            )
-            .child(
-                icon_button(("course-activity", id), "bell", "Activity feed")
-                    .size(px(28.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_course(activity_course.clone(), cx);
-                        this.set_course_tab(CourseTab::Activity, cx);
-                    })),
-            )
-            .child(
-                icon_control(
-                    ("pin-course", id),
-                    if pinned {
-                        "Unpin course · P"
-                    } else {
-                        "Pin course · P"
-                    },
-                    icon(if pinned { "star_filled" } else { "star" })
-                        .size(px(14.))
-                        .text_color(rgb(if pinned {
-                            palette().accent
-                        } else {
-                            palette().muted
-                        })),
+        let img = self.images.get(&id).and_then(|path| self.cached_image(path));
+        let course_open = course.clone();
+
+        // Banner artwork or clean geometric gradient fallback
+        let banner = if let Some(image) = img.filter(|i| i.size().is_some()) {
+            el().w_full()
+                .h(108.0)
+                .clip_rounded(r_md())
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+        } else {
+            let accent_hue = match id % 5 {
+                0 => p.accent,
+                1 => p.blue,
+                2 => p.purple,
+                3 => p.green,
+                _ => p.yellow,
+            };
+            row()
+                .w_full()
+                .h(108.0)
+                .px(16.0)
+                .py(14.0)
+                .items_end()
+                .justify_between()
+                .fill(tint(accent_hue, 0x22))
+                .border_sides([0.0, 0.0, 1.0, 0.0], tint(accent_hue, 0x30))
+                .child(
+                    el().size(38.0, 38.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(tint(accent_hue, 0x32))
+                        .center()
+                        .child(icon("book", 19.0, rgb(accent_hue))),
                 )
-                .size(px(28.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.state.toggle_pin_course(id);
-                    this.rebuild_visible_courses();
-                    cx.notify();
-                })),
-            );
-        div()
-            .id(("course", id))
-            .flex_1()
-            .min_w_0()
-            .h(px(92.) + fs(60.))
-            .px_3()
-            .py_4()
-            .border_b_1()
-            .border_color(divider_subtle())
-            .cursor_pointer()
-            .hover(|style| style.bg(tint(palette().foreground, 0x08)))
-            .when(selected, |tile| tile.bg(tint(palette().accent, 0x12)))
-            .flex()
-            .items_center()
-            .gap_4()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_course(chosen.clone(), cx)))
-            .child(thumbnail)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(caption(
-                        course
-                            .label()
-                            .split('_')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .text_size(fs(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(fs(22.))
-                            .line_clamp(2)
-                            .whitespace_normal()
-                            .child(course.title().to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .when_some(progress, |summary, (complete, total)| {
-                                        summary
-                                            .child(caption(format!("{complete} / {total} complete")))
-                                            .when(total > 0, |summary| {
-                                                summary.child(
-                                                    div()
-                                                        .w_full()
-                                                        .max_w(px(160.))
-                                                        .h(px(3.))
-                                                        .bg(tint(palette().foreground, 0x12))
-                                                        .child(
-                                                            div()
-                                                                .h_full()
-                                                                .w(relative(
-                                                                    complete as f32 / total as f32,
-                                                                ))
-                                                                .bg(rgb(palette().accent)),
-                                                        ),
-                                                )
-                                            })
-                                    }),
-                            )
-                            .child(actions),
-                    ),
-            )
-            .into_any_element()
+                .child(pill(course.code.clone(), accent_hue))
+        };
+
+        let pin_btn = motion::interactive(
+            el().key(format!("course/{id}/pin"))
+                .role("button")
+                .label(if pinned { "Unpin course" } else { "Pin course" })
+                .help(if pinned { "Unpin course" } else { "Pin course" })
+                .size(28.0, 28.0)
+                .center()
+                .radius(r_sm())
+                .continuous_corners()
+                .fill(if pinned {
+                    tint(p.yellow, 0x26)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(tint(p.foreground, 0x18))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| {
+                    s.state.toggle_pin_course(id);
+                    s.state.save();
+                    s.rebuild_visible_courses();
+                })
+                .child(icon(
+                    if pinned { "star_filled" } else { "star" },
+                    14.0,
+                    if pinned { rgb(p.yellow) } else { rgb(p.muted) },
+                )),
+        );
+
+        let mut meta = row().items_center().gap(8.0);
+        if total > 0 {
+            meta = meta.child(caption(format!("{done}/{total} items")));
+        } else {
+            meta = meta.child(caption("Course"));
+        }
+        if unread_news > 0 {
+            meta = meta.child(pill(format!("{unread_news} new"), p.accent));
+        }
+
+        let mut progress_bar = el().h(0.0);
+        if total > 0 {
+            let pct = (done as f32 / total as f32).clamp(0.0, 1.0);
+            progress_bar = el()
+                .w_full()
+                .h(3.0)
+                .radius(2.0)
+                .fill(tint(p.foreground, 0x14))
+                .child(
+                    el().h(3.0)
+                        .w_frac(pct)
+                        .radius(2.0)
+                        .fill(rgb(p.accent))
+                        .motion(motion::SMOOTH),
+                );
+        }
+
+        motion::interactive_card(
+            col()
+                .key(format!("course-card/{id}"))
+                .w(284.0)
+                .radius(r_lg())
+                .continuous_corners()
+                .clip_rounded(r_lg())
+                .fill(rgb(p.panel))
+                .border(1.0, tint(p.foreground, 0x16))
+                .hover_fill(rgb(p.raised))
+                .hover_border(tint(p.accent, 0x66))
+                .box_shadow(card_shadow())
+                .motion(motion::SNAPPY)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
+                .child(banner)
+                .child(
+                    col()
+                        .w_full()
+                        .padding(14.0)
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_start()
+                                .justify_between()
+                                .gap(8.0)
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(3.0)
+                                        .child(
+                                            text(course.title())
+                                                .font(font_ui(13.5, 600.0))
+                                                .color(rgb(p.foreground))
+                                                .max_lines(2),
+                                        )
+                                        .child(
+                                            text(course.label())
+                                                .font(font_ui(11.5, 400.0))
+                                                .color(rgb(p.muted))
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(pin_btn),
+                        )
+                        .child(meta)
+                        .child(progress_bar),
+                ),
+        )
     }
 
-    pub fn dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
-        let total = self.visible_courses_cache.len();
-        let wide = self.viewport_width >= 1100.;
-        let show_side = self.query.is_empty();
-        let mut years: Vec<_> = self.courses.iter().filter_map(Course::year).collect();
-        years.sort_unstable_by(|a, b| b.cmp(a));
-        years.dedup();
-        let mut tabs = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_4()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(divider_color())
-            .mb_6();
-        for year in years.into_iter().map(Some).chain([None]) {
-            let active = self.year == year;
-            let label = year
-                .map(|year| format!("{year}/{}", (year + 1) % 100))
-                .unwrap_or_else(|| "All years".into());
-            tabs = tabs.child(
-                div()
-                    .id(("year", year.unwrap_or(0)))
-                    .px_1()
-                    .py_2()
-                    .text_size(fs(12.))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(rgb(if active {
-                        palette().accent
-                    } else {
-                        palette().muted
-                    }))
-                    .border_b_2()
-                    .border_color(if active {
-                        rgb(palette().accent)
-                    } else {
-                        tint(palette().foreground, 0)
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgb(palette().foreground)))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.year = year;
-                        this.selected_index = 0;
-                        this.navigation += 1;
-                        this.rebuild_visible_courses();
-                        cx.notify();
-                    })),
-            );
-        }
-        let sidebar_width = f32::from(fs(260.)).clamp(320., 440.);
-        let available_width =
-            self.viewport_width.min(1600.) - 64. - if wide && show_side { sidebar_width + 32. } else { 0. };
-        let cols = ((available_width + 16.) / (f32::from(fs(400.)) + 16.))
-            .floor()
-            .clamp(1., 3.) as usize;
-        let row_count = total.div_ceil(cols);
-        let courses = uniform_list(
-            "course-grid",
-            row_count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|row_ix| {
-                        let mut row = div().w_full().flex().gap_4().pb_3();
-                        for col in 0..cols {
-                            let ix = row_ix * cols + col;
-                            row = if let Some(course) = this.visible_courses_cache.get(ix) {
-                                row.child(this.course_card(ix, course, cx))
-                            } else {
-                                row.child(div().flex_1().min_w_0())
-                            };
-                        }
-                        row.into_any_element()
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .track_scroll(self.dashboard_scroll.clone());
-        let heading = |name: &'static str, label: &'static str| {
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(fs(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(icon(name).size(px(16.)).text_color(rgb(palette().accent)))
-                .child(label)
-        };
-        let primary = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(divider_subtle())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(heading("cap", "Your courses").child(caption(total.to_string())))
-                    .child(
-                        crate::ui::button_icon(
-                            "course-sort-btn",
-                            "sort",
-                            self.state.course_sort.label(),
-                        )
-                        .px_2()
-                        .py(px(5.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.course_sort = this.state.course_sort.next();
-                            this.state.save();
-                            this.rebuild_visible_courses();
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .when(total == 0, |primary| {
-                primary.child(div().py_6().child(caption(if self.loading {
-                    "Loading your courses…"
-                } else {
-                    "No courses match. Try another year or search."
-                })))
-            })
-            .child(self.smooth_surface(scroll::Area::Courses, courses, cx));
+    fn course_list_row(&self, course: &Course) -> El {
+        let p = palette();
+        let id = course.id;
+        let pinned = self.state.is_course_pinned(id);
+        let (done, total) = self
+            .content_cache
+            .get(&id)
+            .map_or((0, 0), |t| t.completion());
+        let course_open = course.clone();
 
-        let active_ids: std::collections::HashSet<_> = self
-            .visible_courses_cache
-            .iter()
-            .map(|course| course.id)
-            .collect();
-        let now = crate::api::now_unix_secs();
-        let mut upcoming: Vec<_> = self
-            .deadlines_cache
-            .iter()
-            .filter(|(id, _)| active_ids.contains(id))
-            .flat_map(|(id, deadlines)| {
-                deadlines
-                    .iter()
-                    .filter(|deadline| {
-                        deadline
-                            .due_date
-                            .as_deref()
-                            .and_then(crate::api::parse_iso_unix)
-                            .is_some_and(|due| due >= now)
-                    })
-                    .map(move |deadline| (*id, deadline.clone()))
-            })
-            .collect();
-        upcoming.sort_by(|a, b| a.1.due_date.cmp(&b.1.due_date));
-        let mut agenda = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(divider_subtle())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading("calendar", "Due next"))
-                    .child(
-                        icon_button("dashboard-deadlines", "arrow", "All deadlines · D").on_click(
-                            cx.listener(|this, _, _, cx| this.set_view(View::Deadlines, cx)),
-                        ),
-                    ),
-            );
-        if upcoming.is_empty() {
-            agenda = agenda.child(caption(if self.loading {
-                "Syncing deadlines…"
-            } else {
-                "No upcoming deadlines."
-            }));
-        }
-        for (ix, (course_id, deadline)) in upcoming.into_iter().take(4).enumerate() {
-            let due = deadline
-                .due_date
-                .as_deref()
-                .map(format_iso_short)
-                .unwrap_or_default();
-            let course_title = self
-                .courses
-                .iter()
-                .find(|course| course.id == course_id)
-                .map(|course| course.title().to_owned())
-                .unwrap_or_default();
-            let due_color = if deadline.urgency(now) == crate::api::DeadlineUrgency::DueSoon {
-                palette().yellow
-            } else {
-                palette().muted
-            };
-            agenda = agenda.child(
-                div()
-                    .id(("dashboard-due", ix))
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(divider_subtle())
-                    .cursor_pointer()
-                    .hover(|style| style.bg(tint(palette().foreground, 0x08)))
-                    .child(
-                        icon(if deadline.kind == crate::api::DeadlineKind::Assignment {
-                            "clipboard-check"
-                        } else {
-                            "clock"
-                        })
-                        .size(px(18.))
-                        .text_color(rgb(palette().accent)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(fs(13.))
-                                    .line_height(fs(20.))
-                                    .whitespace_normal()
-                                    .child(deadline.title.clone()),
-                            )
-                            .child(caption(course_title).truncate())
-                            .child(caption(due).text_color(rgb(due_color))),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if deadline.kind == crate::api::DeadlineKind::Assignment {
-                            if let Some(course) = this
-                                .courses
-                                .iter()
-                                .find(|course| course.id == course_id)
-                                .cloned()
-                            {
-                                this.open_course(course, cx);
-                                this.open_assignment(course_id, deadline.id, None, cx);
-                            }
-                        } else {
-                            this.open_url(&deadline.url, cx);
-                        }
-                    })),
-            );
-        }
-        let mut recent = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(divider_subtle())
-                    .child(heading("clock", "Recent")),
-            );
-        let mut shown = 0;
-        for (ix, item) in self
-            .state
-            .recent_topics
-            .iter()
-            .filter(|item| active_ids.contains(&item.course_id))
-            .take(4)
-            .enumerate()
-        {
-            shown += 1;
-            let (name, color) = kind_icon_and_color(&item.kind);
-            let course_id = item.course_id;
-            let topic_id = item.topic_id;
-            let title = item
-                .title
-                .split_once('_')
-                .filter(|(prefix, _)| {
-                    prefix.chars().any(|c| c.is_ascii_digit())
-                        && self
-                            .courses
-                            .iter()
-                            .find(|course| course.id == course_id)
-                            .is_some_and(|course| course.label().starts_with(prefix))
-                })
-                .map(|(_, title)| title)
-                .unwrap_or(&item.title)
-                .replace('_', " ");
-            let attachment = self
-                .activity_cache
-                .get(&course_id)
-                .into_iter()
-                .flatten()
-                .flat_map(|post| &post.attachments)
-                .find(|attachment| {
-                    use std::hash::{Hash, Hasher};
-                    let mut hash = std::collections::hash_map::DefaultHasher::new();
-                    attachment.url.hash(&mut hash);
-                    hash.finish() == topic_id
-                })
-                .cloned();
-            let recent_course = self
-                .courses
-                .iter()
-                .find(|course| course.id == course_id)
-                .cloned();
-            let full_title = item.title.clone();
-            recent = recent.child(
-                div()
-                    .id(("recent", ix))
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(divider_subtle())
-                    .cursor_pointer()
-                    .hover(|style| style.bg(tint(palette().foreground, 0x08)))
-                    .tooltip(move |_, cx| cx.new(|_| Hint(full_title.clone().into())).into())
-                    .child(icon(name).size(px(20.)).text_color(rgb(color)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(fs(12.))
-                                    .line_height(fs(19.))
-                                    .whitespace_normal()
-                                    .line_clamp(2)
-                                    .child(title),
-                            )
-                            .child(caption(item.course_title.clone()).truncate()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let (Some(attachment), Some(course)) = (&attachment, &recent_course) {
-                            this.open_course(course.clone(), cx);
-                            this.open_activity_attachment(attachment.clone(), cx);
-                        } else {
-                            this.jump_to_topic(course_id, topic_id, cx);
-                        }
-                    })),
-            );
-        }
-        if shown == 0 {
-            recent = recent.child(caption("Opened files and pages appear here."));
-        }
-        let sidebar = div()
-            .id("dashboard-sidebar")
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .pb_8()
-            .child(agenda)
-            .child(h_divider())
-            .child(recent);
-        let body = if wide && show_side {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_start()
-                .gap_8()
-                .child(primary.h_full())
+        motion::interactive(
+            row()
+                .key(format!("course-row/{id}"))
+                .w_full()
+                .px(14.0)
+                .py(11.0)
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle())
+                .hover_fill(rgb(p.raised))
+                .hover_border(tint(p.accent, 0x55))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
                 .child(
-                    sidebar
-                        .w(px(sidebar_width))
-                        .h_full()
-                        .flex_shrink_0()
-                        .pl_8()
-                        .border_l_1()
-                        .border_color(divider_color()),
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            el().size(32.0, 32.0)
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(tint(p.accent, 0x22))
+                                .center()
+                                .child(icon("book", 16.0, rgb(p.accent))),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(course.title())
+                                        .font(font_ui(13.5, 600.0))
+                                        .color(rgb(p.foreground))
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(course.label())
+                                        .font(font_ui(11.5, 400.0))
+                                        .color(rgb(p.muted))
+                                        .truncate(),
+                                ),
+                        ),
                 )
-        } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .child(primary)
-                .when(show_side, |body| {
-                    body.child(h_divider()).child(sidebar.flex_1().w_full())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .child(if total > 0 {
+                            caption(format!("{done}/{total}"))
+                        } else {
+                            el()
+                        })
+                        .child(if pinned {
+                            icon("star_filled", 14.0, rgb(p.yellow))
+                        } else {
+                            el()
+                        })
+                        .child(icon("chevron", 14.0, rgb(p.muted))),
+                ),
+        )
+    }
+
+    pub fn dashboard(&self) -> El {
+        let p = palette();
+
+        // Collect distinct academic years
+        let mut years: Vec<u32> = self.courses.iter().filter_map(Course::year).collect();
+        years.sort_unstable();
+        years.dedup();
+        years.reverse();
+
+        let mut year_bar = row().items_center().gap(6.0);
+        let all_active = self.year.is_none();
+        year_bar = year_bar.child(motion::interactive(
+            el().key("year/all")
+                .px(10.0)
+                .py(5.0)
+                .radius(r_pill())
+                .continuous_corners()
+                .fill(if all_active {
+                    rgb(p.accent)
+                } else {
+                    rgb(p.panel)
                 })
-        };
-        div()
-            .flex_1()
-            .min_h_0()
+                .border(
+                    1.0,
+                    if all_active {
+                        rgb(p.accent)
+                    } else {
+                        tint(p.foreground, 0x16)
+                    },
+                )
+                .hover_fill(if all_active {
+                    rgb(p.accent)
+                } else {
+                    tint(p.foreground, 0x14)
+                })
+                .motion(motion::SNAPPY)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustZone| {
+                    s.year = None;
+                    s.rebuild_visible_courses();
+                })
+                .child(
+                    text("All years")
+                        .font(font_ui(12.0, if all_active { 600.0 } else { 500.0 }))
+                        .color(if all_active {
+                            contrast_text(p.accent)
+                        } else {
+                            rgb(p.muted)
+                        }),
+                ),
+        ));
+        for y in years {
+            let active = self.year == Some(y);
+            year_bar = year_bar.child(motion::interactive(
+                el().key(format!("year/{y}"))
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(r_pill())
+                    .continuous_corners()
+                    .fill(if active { rgb(p.accent) } else { rgb(p.panel) })
+                    .border(
+                        1.0,
+                        if active {
+                            rgb(p.accent)
+                        } else {
+                            tint(p.foreground, 0x16)
+                        },
+                    )
+                    .hover_fill(if active {
+                        rgb(p.accent)
+                    } else {
+                        tint(p.foreground, 0x14)
+                    })
+                    .motion(motion::SNAPPY)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| {
+                        s.year = Some(y);
+                        s.rebuild_visible_courses();
+                    })
+                    .child(
+                        text(format!("{y}"))
+                            .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                            .color(if active {
+                                contrast_text(p.accent)
+                            } else {
+                                rgb(p.muted)
+                            }),
+                    ),
+            ));
+        }
+
+        let sort_btn = button(
+            "courses/sort",
+            format!("Sort: {}", self.state.course_sort.label()),
+        )
+        .on_press(|s: &mut RustZone| {
+            s.state.course_sort = s.state.course_sort.next();
+            s.state.save();
+            s.rebuild_visible_courses();
+        });
+
+        let view_toggle = button(
+            "courses/view-mode",
+            match self.state.course_view_mode {
+                CourseViewMode::Grid => "Grid",
+                CourseViewMode::List => "List",
+            },
+        )
+        .on_press(|s: &mut RustZone| {
+            s.state.course_view_mode = match s.state.course_view_mode {
+                CourseViewMode::Grid => CourseViewMode::List,
+                CourseViewMode::List => CourseViewMode::Grid,
+            };
+            s.state.save();
+        });
+
+        let toolbar = row()
             .w_full()
-            .max_w(px(1600.))
-            .mx_auto()
-            .px_8()
-            .pt_6()
-            .pb_6()
-            .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
             .child(
-                div()
-                    .flex_shrink_0()
-                    .mb_3()
-                    .text_size(fs(24.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("Dashboard"),
+                col()
+                    .gap(3.0)
+                    .child(
+                        text("My Courses")
+                            .font(font_ui(22.0, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(caption(format!(
+                        "{} enrolled courses",
+                        self.visible_courses_cache.len()
+                    ))),
             )
-            .child(tabs)
-            .child(body)
-            .into_any_element()
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(year_bar)
+                    .child(sort_btn)
+                    .child(view_toggle),
+            );
+
+        let mut content = col()
+            .w_full()
+            .px(28.0)
+            .py(24.0)
+            .gap(22.0)
+            .child(toolbar);
+
+        // Continue reading / recent topics strip
+        if !self.state.recent_topics.is_empty() {
+            let mut recent_row = row().w_full().gap(10.0).flex_wrap();
+            for item in self.state.recent_topics.iter().take(4) {
+                let (ic, color) = kind_icon_and_color(&item.kind);
+                let cid = item.course_id;
+                let tid = item.topic_id;
+                recent_row = recent_row.child(motion::interactive_card(
+                    row()
+                        .key(format!("recent/{cid}/{tid}"))
+                        .w(260.0)
+                        .px(12.0)
+                        .py(10.0)
+                        .items_center()
+                        .gap(10.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(1.0, tint(p.foreground, 0x16))
+                        .hover_fill(rgb(p.raised))
+                        .hover_border(tint(color, 0x66))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.jump_to_topic(cid, tid))
+                        .child(
+                            el().size(30.0, 30.0)
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(tint(color, 0x22))
+                                .center()
+                                .child(icon(ic, 15.0, rgb(color))),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(item.title.as_str())
+                                        .font(font_ui(12.5, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(item.course_title.as_str())
+                                        .font(font_ui(11.0, 400.0))
+                                        .color(rgb(p.muted))
+                                        .truncate(),
+                                ),
+                        ),
+                ));
+            }
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        text("Continue where you left off")
+                            .font(font_ui(12.0, 600.0))
+                            .color(rgb(p.muted)),
+                    )
+                    .child(recent_row),
+            );
+        }
+
+        // Error or empty state
+        if self.visible_courses_cache.is_empty() {
+            if self.loading {
+                content = content.child(
+                    col()
+                        .w_full()
+                        .py(60.0)
+                        .center()
+                        .gap(10.0)
+                        .child(
+                            text("Loading your LearningZone courses…")
+                                .font(font_ui(14.0, 500.0))
+                                .color(rgb(p.muted)),
+                        ),
+                );
+            } else {
+                let err_text = self.error.clone().unwrap_or_else(|| {
+                    "No courses found. Sign in to DMU LearningZone to load your modules.".into()
+                });
+                content = content.child(
+                    col()
+                        .w_full()
+                        .py(60.0)
+                        .center()
+                        .gap(14.0)
+                        .child(icon("lock", 28.0, rgb(p.muted)))
+                        .child(
+                            text(err_text)
+                                .font(font_ui(13.5, 400.0))
+                                .color(rgb(p.muted))
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(10.0)
+                                .child(
+                                    button_accent("courses/sign-in", "Sign in with Browser")
+                                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                                )
+                                .child(
+                                    button("courses/paste-cookie", "Paste Session Cookie")
+                                        .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                                ),
+                        ),
+                );
+            }
+        } else {
+            let list_el = match self.state.course_view_mode {
+                CourseViewMode::Grid => {
+                    let mut grid = row().w_full().gap(16.0).flex_wrap();
+                    for c in &self.visible_courses_cache {
+                        grid = grid.child(self.course_card(c));
+                    }
+                    grid
+                }
+                CourseViewMode::List => {
+                    let mut stack = col().w_full().gap(8.0);
+                    for c in &self.visible_courses_cache {
+                        stack = stack.child(self.course_list_row(c));
+                    }
+                    stack
+                }
+            };
+            content = content.child(list_el);
+        }
+
+        content = content.child(spacer().h(24.0));
+
+        col()
+            .key("scroll/courses")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(scroll_spec())
+            .child(content)
     }
 }

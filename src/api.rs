@@ -678,8 +678,8 @@ pub fn strip_html_plain(html: &str) -> String {
 
 #[derive(Clone)]
 pub struct Client {
-    agent: ureq::Agent,
-    cookie: String,
+    pub(crate) agent: ureq::Agent,
+    pub(crate) cookie: String,
     pub lp: String,
     pub le: String,
     pub cache: PathBuf,
@@ -822,12 +822,19 @@ impl Client {
         bail!("LearningZone redirected too many times. Refresh your session and try again.")
     }
 
-    fn json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub(crate) fn json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.response(path)?.body_mut().read_json().map_err(|_| {
             anyhow::anyhow!(
                 "LearningZone did not return the expected data. Your session may have expired."
             )
         })
+    }
+
+    pub(crate) fn get_text(&self, path: &str) -> Result<String> {
+        self.response(path)?
+            .body_mut()
+            .read_to_string()
+            .context("Could not read response text")
     }
 
     pub fn courses(&self) -> Result<Vec<Course>> {
@@ -1424,19 +1431,53 @@ impl Client {
     }
 
     pub fn download_feedback(&self, attachment: &FeedbackAttachment) -> Result<PathBuf> {
+        self.download_assignment_file(&attachment.name, &attachment.url, false)
+    }
+
+    /// Returns the Brightspace LE API download URL for a previously submitted dropbox file.
+    pub fn submission_file_url(
+        &self,
+        course_id: u64,
+        folder_id: u64,
+        submission_id: u64,
+        file_id: u64,
+    ) -> String {
+        format!(
+            "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/{submission_id}/files/{file_id}",
+            self.le
+        )
+    }
+
+    /// Downloads a feedback attachment or previous dropbox submission file to either the private
+    /// cache (for in-app preview) or the user's Downloads folder (`to_downloads = true`).
+    pub fn download_assignment_file(
+        &self,
+        name: &str,
+        url: &str,
+        to_downloads: bool,
+    ) -> Result<PathBuf> {
         ensure!(
-            attachment.url.starts_with("/d2l/api/le/") && attachment.url.contains("/feedback/"),
-            "Unsupported feedback file URL"
+            url.starts_with("/d2l/api/le/")
+                && (url.contains("/feedback/") || url.contains("/submissions/")),
+            "Unsupported assignment file URL"
         );
-        let name = crate::cache::sanitize_name(&attachment.name, "feedback", 140);
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        attachment.url.hash(&mut hash);
-        let dir = self.cache.join("feedback").join(hash.finish().to_string());
-        private_dir(&dir)?;
-        let target = dir.join(name);
-        self.download_url_to(&attachment.url, &target, 0o600, false)?;
-        Ok(target)
+        let clean_name = crate::cache::sanitize_name(name, "attachment", 140);
+        if to_downloads {
+            let dir = crate::cache::downloads_dir();
+            fs::create_dir_all(&dir)?;
+            let target = dir.join(&clean_name);
+            self.download_url_to(url, &target, 0o644, false)?;
+            Ok(target)
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            url.hash(&mut hash);
+            let dir = self.cache.join("feedback").join(hash.finish().to_string());
+            private_dir(&dir)?;
+            let target = dir.join(&clean_name);
+            self.download_url_to(url, &target, 0o600, false)?;
+            Ok(target)
+        }
     }
 
     fn download_url_to(

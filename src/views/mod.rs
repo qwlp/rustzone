@@ -5,6 +5,7 @@ mod courses;
 mod feeds;
 mod modals;
 mod preview;
+pub mod quiz;
 
 use crate::theme::palette;
 
