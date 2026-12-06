@@ -1,11 +1,12 @@
 use crate::api::{ActivityPost, Course, Deadline, GradeValue, NewsItem, Toc, Topic, private_dir};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -45,14 +46,14 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
     }
     let temp = path.with_extension("part");
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&temp)?;
         file.write_all(cookie.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         Ok(())
     })();
@@ -69,14 +70,14 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temp = path.with_extension("json.part");
     let data = serde_json::to_vec(value)?;
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&temp)?;
         file.write_all(&data)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         Ok(())
     })();

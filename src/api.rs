@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -709,7 +710,49 @@ fn format_unix_local(unix_secs: i64) -> Option<String> {
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn format_unix_local(unix_secs: i64) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToLocalFileTime, FileTimeToSystemTime};
+
+    // Windows FILETIME counts 100ns intervals since 1601-01-01T00:00:00Z.
+    const UNIX_TO_FILETIME_SECS: i64 = 11_644_473_600;
+    let ticks = u64::try_from(unix_secs.checked_add(UNIX_TO_FILETIME_SECS)?)
+        .ok()?
+        .checked_mul(10_000_000)?;
+    let utc = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    unsafe {
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
+            return None;
+        }
+        if FileTimeToSystemTime(&local, &mut st) == 0 {
+            return None;
+        }
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+    ))
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn format_unix_local(_unix_secs: i64) -> Option<String> {
     None
 }
@@ -856,8 +899,15 @@ pub struct Client {
 
 pub fn private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+fn open_with_mode(opts: &mut fs::OpenOptions, _mode: u32) -> &mut fs::OpenOptions {
+    #[cfg(unix)]
+    opts.mode(_mode);
+    opts
 }
 
 impl Client {
@@ -1267,13 +1317,11 @@ impl Client {
             .limit(2 * 1024 * 1024)
             .read_to_vec()?;
         let temporary = target.with_extension("part");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut file = open_with_mode(&mut opts, 0o600).open(&temporary)?;
         file.write_all(&data)?;
+        drop(file);
         fs::rename(temporary, &target)?;
         Ok(target)
     }
@@ -1631,11 +1679,9 @@ impl Client {
             .with_config()
             .limit(10 * 1024 * 1024)
             .read_to_vec()?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = open_with_mode(&mut opts, 0o600).open(&target)?;
         file.write_all(&bytes)?;
         Ok(target)
     }
@@ -1740,12 +1786,9 @@ impl Client {
         );
         let temp = target.with_extension("part");
         let result = (|| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(mode)
-                .open(&temp)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            let mut file = open_with_mode(&mut opts, mode).open(&temp)?;
             let mut reader = response.body_mut().as_reader().take(512 * 1024 * 1024 + 1);
             let size = std::io::copy(&mut reader, &mut file)?;
             ensure!(
@@ -1753,6 +1796,7 @@ impl Client {
                 "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
             );
             file.sync_all()?;
+            drop(file);
             fs::rename(&temp, target)?;
             Ok(())
         })();
@@ -1787,13 +1831,11 @@ impl Client {
             .limit(20 * 1024 * 1024)
             .read_to_vec()?;
         let temp = target.with_extension("part");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
         file.write_all(&data)?;
+        drop(file);
         fs::rename(temp, &target)?;
         Ok(target)
     }

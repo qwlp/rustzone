@@ -90,6 +90,58 @@ jobs:
           name: rustzone-macos-arm64
           path: target/release/RustZone-*.dmg
 
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Ensure LLVM/libclang and Inno Setup
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            choco install llvm -y --no-progress
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Check
+        run: cargo check --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Release build & package Windows installer + portable zip
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $stage = "target/release/rustzone-$version-x86_64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "target/release/rustzone.exe" "$stage/rustzone.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          $zipPath = "target/release/RustZone-$version-x86_64-portable.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "packaging\rustzone.iss"
+          Get-ChildItem "target/release/RustZone-$version-x86_64*"
+
+      - name: Upload Windows installer & portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustzone-windows-x86_64
+          path: |
+            target/release/RustZone-*-x86_64-setup.exe
+            target/release/RustZone-*-x86_64-portable.zip
+
   android:
     name: Android (arm64-v8a + x86_64)
     runs-on: ubuntu-latest
@@ -125,7 +177,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [linux, macos, android]
+    needs: [linux, macos, windows, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

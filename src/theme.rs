@@ -1,6 +1,6 @@
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
 use std::collections::HashMap;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 use std::{fs, time::SystemTime};
 use std::{
     cell::RefCell,
@@ -49,6 +49,10 @@ impl Default for Theme {
         {
             Self::macos_dark()
         }
+        #[cfg(target_os = "windows")]
+        {
+            Self::windows_dark()
+        }
         #[cfg(target_os = "android")]
         {
             Self {
@@ -72,7 +76,11 @@ impl Default for Theme {
                 font_size: DEFAULT_TEXT_SIZE,
             }
         }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+        #[cfg(all(
+            not(target_os = "macos"),
+            not(target_os = "android"),
+            not(target_os = "windows")
+        ))]
         {
             Self {
                 background: 0x181818,
@@ -120,7 +128,123 @@ fn macos_is_dark_mode() -> bool {
         })
 }
 
+#[cfg(target_os = "windows")]
+fn win_reg_dword(subkey: &str, value: &str) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut std::ffi::c_void,
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS as i32).then_some(data)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_is_dark_mode() -> bool {
+    // AppsUseLightTheme == 0 means Dark Mode, 1 means Light Mode. Default to dark.
+    win_reg_dword(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "AppsUseLightTheme",
+    )
+    .is_none_or(|v| v == 0)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_accent_color() -> Option<u32> {
+    // DWM AccentColor is stored as 0xAABBGGRR; convert to 0xRRGGBB.
+    let abgr = win_reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")?;
+    let r = abgr & 0xff;
+    let g = (abgr >> 8) & 0xff;
+    let b = (abgr >> 16) & 0xff;
+    Some((r << 16) | (g << 8) | b)
+}
+
+#[cfg(target_os = "windows")]
+fn adjust_windows_accent(accent: u32, dark: bool) -> u32 {
+    let r = ((accent >> 16) & 0xff) as f32;
+    let g = ((accent >> 8) & 0xff) as f32;
+    let b = (accent & 0xff) as f32;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if dark && luma < 90.0 {
+        // Lift dark system accents slightly so they stay legible on dark Fluent surfaces.
+        let lift = |c: f32| (c + (255.0 - c) * 0.35).round().clamp(0.0, 255.0) as u32;
+        (lift(r) << 16) | (lift(g) << 8) | lift(b)
+    } else if !dark && luma > 185.0 {
+        // Darken very bright accents slightly so they stay legible on light Fluent surfaces.
+        let dim = |c: f32| (c * 0.68).round().clamp(0.0, 255.0) as u32;
+        (dim(r) << 16) | (dim(g) << 8) | dim(b)
+    } else {
+        accent
+    }
+}
+
 impl Theme {
+    #[cfg(target_os = "windows")]
+    fn windows_dark() -> Self {
+        let accent = windows_accent_color()
+            .map(|c| adjust_windows_accent(c, true))
+            .unwrap_or(0x60cdff);
+        Self {
+            background: 0x202020,
+            panel: 0x272727,
+            sidebar: 0x1c1c1c,
+            raised: 0x2d2d2d,
+            foreground: 0xf3f3f3,
+            muted: 0xa0a0a0,
+            accent,
+            selection: 0x3a3a3a,
+            border: 0x353535,
+            red: 0xff6b6b,
+            green: 0x6ccb5f,
+            yellow: 0xfce100,
+            blue: 0x60cdff,
+            purple: 0xc299ff,
+            radius: 6.,
+            font: "Segoe UI".into(),
+            prose_font: "Segoe UI".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_light() -> Self {
+        let accent = windows_accent_color()
+            .map(|c| adjust_windows_accent(c, false))
+            .unwrap_or(0x0067c0);
+        Self {
+            background: 0xf3f3f3,
+            panel: 0xffffff,
+            sidebar: 0xeaeaea,
+            raised: 0xe5e5e5,
+            foreground: 0x1a1a1a,
+            muted: 0x5c5c5c,
+            accent,
+            selection: 0xd6d6d6,
+            border: 0xd8d8d8,
+            red: 0xc42b1c,
+            green: 0x0f7b0f,
+            yellow: 0x9d5d00,
+            blue: 0x0067c0,
+            purple: 0x744da9,
+            radius: 6.,
+            font: "Segoe UI".into(),
+            prose_font: "Segoe UI".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn macos_dark() -> Self {
         Self {
@@ -170,7 +294,7 @@ impl Theme {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn query_font(generic: &str, fallback: &str) -> String {
     if let Ok(output) = std::process::Command::new("fc-match")
         .args([generic, "-f", "%{family}"])
@@ -192,7 +316,7 @@ fn query_font(generic: &str, fallback: &str) -> String {
 
 /// Detects Omarchy's active font size in logical pixels (`pt * 4/3`) from Alacritty,
 /// Ghostty, or Kitty configs, falling back to 16.0px (12pt).
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn detect_omarchy_font_size() -> f32 {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -229,18 +353,18 @@ pub fn detect_omarchy_font_size() -> f32 {
     16.0
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn theme_source_path() -> PathBuf {
     PathBuf::new()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn theme_source_path() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     home.join(".local/state/omarchy/current/theme/colors.toml")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn find_theme_colors_path(name: &str) -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -259,7 +383,7 @@ fn find_theme_colors_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
 fn parse_colors_toml(text: &str) -> HashMap<String, u32> {
     text.lines()
         .filter_map(|line| {
@@ -426,7 +550,7 @@ const BUILTIN_THEME_NAMES: &[&str] = &[
 ];
 
 pub fn available_fonts() -> Vec<String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let mut set = std::collections::BTreeSet::new();
         if let Ok(output) = std::process::Command::new("fc-list")
@@ -439,6 +563,48 @@ pub fn available_fonts() -> Vec<String> {
                     let name = part.trim().replace("\\-", "-");
                     if !name.is_empty() && !name.starts_with('.') {
                         set.insert(name);
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut set = std::collections::BTreeSet::new();
+        for base in [
+            "Segoe UI",
+            "Segoe UI Variable",
+            "Cascadia Mono",
+            "Cascadia Code",
+            "Consolas",
+            "Calibri",
+            "Arial",
+            "Inter",
+            "JetBrains Mono",
+        ] {
+            set.insert(base.to_owned());
+        }
+        let mut dirs = Vec::new();
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+        }
+        for dir in dirs {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+                        && matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc")
+                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    {
+                        let clean = stem.split('-').next().unwrap_or(stem).trim();
+                        if !clean.is_empty() && !clean.starts_with('.') {
+                            set.insert(clean.to_owned());
+                        }
                     }
                 }
             }
@@ -531,7 +697,38 @@ pub fn available_themes() -> Vec<ThemeEntry> {
         entries
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let dark = Theme::windows_dark();
+        let light = Theme::windows_light();
+        entries.insert(
+            0,
+            ThemeEntry {
+                name: "Windows Light".into(),
+                background: light.background,
+                panel: light.panel,
+                accent: light.accent,
+                green: light.green,
+                foreground: light.foreground,
+                builtin: true,
+            },
+        );
+        entries.insert(
+            0,
+            ThemeEntry {
+                name: "Windows Dark".into(),
+                background: dark.background,
+                panel: dark.panel,
+                accent: dark.accent,
+                green: dark.green,
+                foreground: dark.foreground,
+                builtin: true,
+            },
+        );
+        entries
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -587,9 +784,13 @@ pub fn available_themes() -> Vec<ThemeEntry> {
 pub struct ThemeStamp {
     #[cfg(target_os = "macos")]
     dark_mode: bool,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    dark_mode: bool,
+    #[cfg(target_os = "windows")]
+    accent: Option<u32>,
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     modified: Option<SystemTime>,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     canonical: Option<PathBuf>,
 }
 
@@ -602,7 +803,15 @@ impl ThemeStamp {
                 dark_mode: macos_is_dark_mode(),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = path;
+            Self {
+                dark_mode: windows_is_dark_mode(),
+                accent: windows_accent_color(),
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             let canonical = fs::canonicalize(path).ok();
             let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -641,6 +850,34 @@ impl Theme {
             }
         };
 
+        #[cfg(target_os = "windows")]
+        let mut theme = {
+            if let Some(name) = theme_override {
+                match name {
+                    "Windows Dark" => Self::windows_dark(),
+                    "Windows Light" => Self::windows_light(),
+                    other => builtin_theme(other)
+                        .map(|mut t| {
+                            t.font = "Segoe UI".into();
+                            t.prose_font = "Segoe UI".into();
+                            t.radius = 6.;
+                            t
+                        })
+                        .unwrap_or_else(|| {
+                            if windows_is_dark_mode() {
+                                Self::windows_dark()
+                            } else {
+                                Self::windows_light()
+                            }
+                        }),
+                }
+            } else if windows_is_dark_mode() {
+                Self::windows_dark()
+            } else {
+                Self::windows_light()
+            }
+        };
+
         #[cfg(target_os = "android")]
         let mut theme = {
             let mut t = theme_override
@@ -652,7 +889,11 @@ impl Theme {
             t
         };
 
-        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+        #[cfg(all(
+            not(target_os = "macos"),
+            not(target_os = "android"),
+            not(target_os = "windows")
+        ))]
         let mut theme = {
             let mut t = if let Some(name) = theme_override
                 && let Some(built) = builtin_theme(name)
@@ -700,7 +941,7 @@ impl Theme {
             theme.font = f.to_owned();
         }
 
-        #[cfg(any(target_os = "macos", target_os = "android"))]
+        #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows"))]
         {
             theme.font_size = font_size_override
                 .unwrap_or(if cfg!(target_os = "android") {
@@ -710,7 +951,11 @@ impl Theme {
                 })
                 .clamp(12.0, 22.0);
         }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+        #[cfg(all(
+            not(target_os = "macos"),
+            not(target_os = "android"),
+            not(target_os = "windows")
+        ))]
         {
             theme.font_size = font_size_override
                 .unwrap_or_else(detect_omarchy_font_size)

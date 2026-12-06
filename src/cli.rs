@@ -75,10 +75,8 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
 
         print!("DMU password: ");
         io::stdout().flush()?;
-        let _ = std::process::Command::new("stty").arg("-echo").status();
         let mut password = String::new();
-        let read_res = io::stdin().read_line(&mut password);
-        let _ = std::process::Command::new("stty").arg("echo").status();
+        let read_res = read_password_line(&mut password);
         println!();
         read_res?;
         let password = password.trim_end_matches(['\r', '\n']).to_owned();
@@ -222,4 +220,35 @@ fn run_checks(args: &[String], cookie: &std::path::Path) -> Result<()> {
         }))?
     );
     Ok(())
+}
+
+fn read_password_line(buf: &mut String) -> std::io::Result<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut old_mode = 0u32;
+        let changed = handle != INVALID_HANDLE_VALUE
+            && !handle.is_null()
+            && unsafe { GetConsoleMode(handle, &mut old_mode) } != 0
+            && unsafe { SetConsoleMode(handle, old_mode & !ENABLE_ECHO_INPUT) } != 0;
+        let res = std::io::stdin().read_line(buf);
+        if changed {
+            unsafe {
+                SetConsoleMode(handle, old_mode);
+            }
+        }
+        res
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("stty").arg("-echo").status();
+        let res = std::io::stdin().read_line(buf);
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        res
+    }
 }

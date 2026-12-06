@@ -46,7 +46,11 @@ pub fn clear_saved_profile() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+#[cfg(all(
+    not(target_os = "macos"),
+    not(target_os = "android"),
+    not(target_os = "windows")
+))]
 pub fn find_secret_tool() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -75,10 +79,26 @@ pub fn keyring_available() -> bool {
     {
         find_security_tool().is_some()
     }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "windows")
+    ))]
     {
         find_secret_tool().is_some()
     }
+}
+
+#[cfg(target_os = "windows")]
+fn win_cred_target() -> Vec<u16> {
+    format!("{KEYRING_APP}:{KEYRING_KIND}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -154,7 +174,44 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
         Ok(())
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
+        };
+        let mut target = win_cred_target();
+        let mut user: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut blob = payload.into_bytes();
+        let cred = CREDENTIALW {
+            Flags: 0,
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            Comment: std::ptr::null_mut(),
+            LastWritten: windows_sys::Win32::Foundation::FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            AttributeCount: 0,
+            Attributes: std::ptr::null_mut(),
+            TargetAlias: std::ptr::null_mut(),
+            UserName: user.as_mut_ptr(),
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        ensure!(
+            ok != 0,
+            "Failed to save credentials to Windows Credential Manager."
+        );
+        Ok(())
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "windows")
+    ))]
     {
         let tool = find_secret_tool()
             .context("`secret-tool` is not installed; cannot access the system keyring.")?;
@@ -224,7 +281,39 @@ pub fn load_credentials() -> Option<SavedCredentials> {
         (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+        };
+        let target = win_cred_target();
+        let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if ok == 0 || cred_ptr.is_null() {
+            return None;
+        }
+        let creds = unsafe {
+            let cred = &*cred_ptr;
+            let result = if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+                let bytes = std::slice::from_raw_parts(
+                    cred.CredentialBlob,
+                    cred.CredentialBlobSize as usize,
+                );
+                serde_json::from_slice::<SavedCredentials>(bytes).ok()
+            } else {
+                None
+            };
+            CredFree(cred_ptr as *const _);
+            result
+        }?;
+        (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "windows")
+    ))]
     {
         let tool = find_secret_tool()?;
         let output = Command::new(tool)
@@ -272,7 +361,21 @@ pub fn clear_credentials() -> Result<()> {
         Ok(())
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
+        let target = win_cred_target();
+        unsafe {
+            CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "android"),
+        not(target_os = "windows")
+    ))]
     {
         let Some(tool) = find_secret_tool() else {
             return Ok(());
@@ -317,39 +420,117 @@ pub fn find_chromium() -> Option<PathBuf> {
         }
     }
 
-    let candidates = [
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-        "google-chrome-stable",
-        "brave",
-        "vivaldi",
-    ];
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in candidates {
-                let candidate = dir.join(name);
+    #[cfg(target_os = "windows")]
+    {
+        let rel_paths = [
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Google\Chrome\Application\chrome.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"Vivaldi\Application\vivaldi.exe",
+            r"Chromium\Application\chrome.exe",
+        ];
+        let bases: Vec<PathBuf> = [
+            std::env::var_os("ProgramFiles"),
+            std::env::var_os("ProgramFiles(x86)"),
+            std::env::var_os("LOCALAPPDATA"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+        for rel in rel_paths {
+            for base in &bases {
+                let candidate = base.join(rel);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
             }
         }
-    }
-    #[cfg(not(target_os = "macos"))]
-    for fixed in [
-        "/usr/bin/chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/brave",
-    ] {
-        let path = PathBuf::from(fixed);
-        if path.is_file() {
-            return Some(path);
+        let exe_names = ["msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe", "chromium.exe"];
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in exe_names {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
         }
+        return None;
     }
-    None
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidates = [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "brave",
+            "vivaldi",
+        ];
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in candidates {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        for fixed in [
+            "/usr/bin/chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/brave",
+        ] {
+            let path = PathBuf::from(fixed);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
 }
 
 fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let mut pids = Vec::new();
+        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:RUSTZONE_AUTH_NEEDLE) } | Select-Object -ExpandProperty ProcessId"#;
+        if let Ok(output) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("RUSTZONE_AUTH_NEEDLE", needle)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            && output.status.success()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<u32>()
+                    && pid != my_pid
+                {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+
     #[cfg(target_os = "macos")]
     {
         let mut pids = Vec::new();
@@ -372,7 +553,7 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
         pids
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let mut pids = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -402,6 +583,7 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn pid_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -428,6 +610,25 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
     let my_pid = std::process::id();
     let pids = find_matching_browser_pids(&needle, my_pid);
 
+    #[cfg(target_os = "windows")]
+    if !pids.is_empty() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        for &pid in &pids {
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !handle.is_null() {
+                    TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    #[cfg(not(target_os = "windows"))]
     if !pids.is_empty() {
         for &pid in &pids {
             let _ = Command::new("kill")
@@ -457,7 +658,7 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+    for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"] {
         let path = profile.join(lock);
         if path.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&path);
@@ -536,9 +737,17 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
         if silent {
             #[cfg(target_os = "macos")]
             let ua = "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let ua = "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
             let ua = "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
             cmd.arg("--headless=new").arg(ua).arg(&login_url);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
         } else {
             cmd.arg(format!("--app={login_url}"))
                 .arg("--window-size=540,760");

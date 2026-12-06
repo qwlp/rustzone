@@ -1,0 +1,47 @@
+#ifndef AppVersion
+  #define AppVersion "0.7.0"
+#endif
+
+[Setup]
+AppId={{B48C2E6F-8F37-4B94-9E71-5A0D3F1C8B2E}
+AppName=RustZone
+AppVersion={#AppVersion}
+AppVerName=RustZone {#AppVersion}
+AppPublisher=qwlp
+AppPublisherURL=https://github.com/qwlp/rustzone
+AppSupportURL=https://github.com/qwlp/rustzone/issues
+AppUpdatesURL=https://github.com/qwlp/rustzone/releases
+DefaultDirName={autopf}\RustZone
+DefaultGroupName=RustZone
+AllowNoIcons=yes
+LicenseFile=..\LICENSE
+OutputDir=..\target\release
+OutputBaseFilename=RustZone-{#AppVersion}-x86_64-setup
+SetupIconFile=rustzone.ico
+UninstallDisplayIcon={app}\rustzone.exe
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=yes
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\rustzone.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\RustZone"; Filename: "{app}\rustzone.exe"
+Name: "{group}\{cm:UninstallProgram,RustZone}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\RustZone"; Filename: "{app}\rustzone.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\rustzone.exe"; Description: "{cm:LaunchProgram,RustZone}"; Flags: nowait postinstall skipifsilent

@@ -97,7 +97,11 @@ pub fn font_ui(size: f32, weight: f32) -> TextStyle {
 }
 
 pub fn font_mono(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(fs(size), weight).family(ui_family())
+    #[cfg(target_os = "windows")]
+    let family = Family::Named("Cascadia Mono");
+    #[cfg(not(target_os = "windows"))]
+    let family = ui_family();
+    TextStyle::new(fs(size), weight).family(family)
 }
 
 pub fn font_prose(size: f32, weight: f32) -> TextStyle {
