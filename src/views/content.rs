@@ -533,14 +533,16 @@ impl RustZone {
         }
 
         if is_mobile {
-            return col()
-                .key("scroll/content-list")
-                .w_full()
-                .grow(1.0)
-                .h_full()
-                .min_h(0.0)
-                .scroll(scroll_spec())
-                .child(list_col);
+            return self.attach_pull_to_refresh(
+                col()
+                    .key("scroll/content-list")
+                    .w_full()
+                    .grow(1.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .scroll(scroll_spec())
+                    .child(list_col),
+            );
         }
 
         let middle = col()

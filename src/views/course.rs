@@ -431,7 +431,7 @@ impl RustZone {
                                                 .color(rgb(p.foreground))
                                                 .grow(1.0)
                                                 .min_w(0.0)
-                                                .max_lines(2),
+                                                .truncate(),
                                         ),
                                 )
                                 .child(
@@ -546,21 +546,23 @@ impl RustZone {
             }
         }
 
-        col()
-            .key("scroll/resources")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(if is_mobile { 14.0 } else { 24.0 })
-                    .py(if is_mobile { 14.0 } else { 18.0 })
-                    .gap(14.0)
-                    .child(controls)
-                    .child(body),
-            )
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/resources")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(if is_mobile { 14.0 } else { 24.0 })
+                        .py(if is_mobile { 14.0 } else { 18.0 })
+                        .gap(14.0)
+                        .child(controls)
+                        .child(body),
+                ),
+        )
     }
 
     fn course_activity_view(&self, course_id: u64, is_mobile: bool) -> El {
@@ -1089,13 +1091,15 @@ impl RustZone {
             split
         };
 
-        col()
-            .key("scroll/activity")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(layout)
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/activity")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(layout),
+        )
     }
 
     fn course_grades_list(&self, course_id: u64, is_mobile: bool) -> El {
@@ -1173,19 +1177,21 @@ impl RustZone {
             }
         }
 
-        col()
-            .key("scroll/course-grades")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(if is_mobile { 14.0 } else { 24.0 })
-                    .py(if is_mobile { 16.0 } else { 20.0 })
-                    .child(list),
-            )
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/course-grades")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(if is_mobile { 14.0 } else { 24.0 })
+                        .py(if is_mobile { 16.0 } else { 20.0 })
+                        .child(list),
+                ),
+        )
     }
 
     fn course_quizzes_view(&self, course_id: u64, is_mobile: bool) -> El {
@@ -1348,18 +1354,20 @@ impl RustZone {
             );
         }
 
-        col()
-            .key("scroll/course-quizzes")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(if is_mobile { 14.0 } else { 24.0 })
-                    .py(if is_mobile { 16.0 } else { 20.0 })
-                    .child(list),
-            )
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/course-quizzes")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(if is_mobile { 14.0 } else { 24.0 })
+                        .py(if is_mobile { 16.0 } else { 20.0 })
+                        .child(list),
+                ),
+        )
     }
 }

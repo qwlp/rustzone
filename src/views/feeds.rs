@@ -439,42 +439,46 @@ impl RustZone {
             )
         };
 
-        let title_block = col()
-            .gap(4.0)
+        let stats_row = row()
+            .items_center()
+            .gap(14.0)
             .child(
-                text("Deadlines")
-                    .font(font_ui(if is_mobile { 20.0 } else { 22.0 }, 700.0))
-                    .color(rgb(p.foreground)),
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .help("Upcoming")
+                    .child(icon("calendar", 12.5, rgb(p.accent)))
+                    .child(caption(format!("{}", upcoming.len()))),
             )
             .child(
                 row()
                     .items_center()
-                    .gap(14.0)
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .help("Upcoming")
-                            .child(icon("calendar", 12.5, rgb(p.accent)))
-                            .child(caption(format!("{}", upcoming.len()))),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .help("Past")
-                            .child(icon("clock", 12.5, rgb(p.muted)))
-                            .child(caption(format!("{}", past.len()))),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .help("Undated / other")
-                            .child(icon("layers", 12.5, rgb(p.muted)))
-                            .child(caption(format!("{}", other.len()))),
-                    ),
+                    .gap(5.0)
+                    .help("Past")
+                    .child(icon("clock", 12.5, rgb(p.muted)))
+                    .child(caption(format!("{}", past.len()))),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .help("Undated / other")
+                    .child(icon("layers", 12.5, rgb(p.muted)))
+                    .child(caption(format!("{}", other.len()))),
             );
+
+        let title_block = if is_mobile {
+            stats_row
+        } else {
+            col()
+                .gap(4.0)
+                .child(
+                    text("Deadlines")
+                        .font(font_ui(22.0, 700.0))
+                        .color(rgb(p.foreground)),
+                )
+                .child(stats_row)
+        };
 
         let filters_row = row()
             .items_center()
@@ -609,21 +613,23 @@ impl RustZone {
             sections = sections.child(other_sec);
         }
 
-        col()
-            .key("scroll/deadlines")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(if is_mobile { 14.0 } else { 32.0 })
-                    .py(if is_mobile { 16.0 } else { 24.0 })
-                    .gap(if is_mobile { 14.0 } else { 20.0 })
-                    .child(header)
-                    .child(sections),
-            )
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/deadlines")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(if is_mobile { 14.0 } else { 32.0 })
+                        .py(if is_mobile { 16.0 } else { 24.0 })
+                        .gap(if is_mobile { 14.0 } else { 20.0 })
+                        .child(header)
+                        .child(sections),
+                ),
+        )
     }
 
     pub fn announcements_view(&self, is_mobile: bool) -> El {
@@ -660,11 +666,37 @@ impl RustZone {
         let unread_count = unread_ids.len();
         let total_count = items.len();
 
+        let news_stats = row()
+            .items_center()
+            .gap(14.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .help("Unread")
+                    .child(icon(
+                        "bell",
+                        12.5,
+                        rgb(if unread_count > 0 { p.accent } else { p.muted }),
+                    ))
+                    .child(caption(format!("{unread_count}"))),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .help("Total announcements")
+                    .child(icon("layers", 12.5, rgb(p.muted)))
+                    .child(caption(format!("{total_count}"))),
+            );
+
         let header = row()
             .w_full()
             .items_center()
             .justify_between()
-            .child(
+            .child(if is_mobile {
+                news_stats
+            } else {
                 col()
                     .gap(4.0)
                     .child(
@@ -672,32 +704,8 @@ impl RustZone {
                             .font(font_ui(22.0, 700.0))
                             .color(rgb(p.foreground)),
                     )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(14.0)
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .help("Unread")
-                                    .child(icon(
-                                        "bell",
-                                        12.5,
-                                        rgb(if unread_count > 0 { p.accent } else { p.muted }),
-                                    ))
-                                    .child(caption(format!("{unread_count}"))),
-                            )
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .help("Total announcements")
-                                    .child(icon("layers", 12.5, rgb(p.muted)))
-                                    .child(caption(format!("{total_count}"))),
-                            ),
-                    ),
-            )
+                    .child(news_stats)
+            })
             .child(if unread_count > 0 {
                 let ids = unread_ids.clone();
                 icon_button("news/mark-all-read", "check", "Mark all as read").on_press(
@@ -969,21 +977,23 @@ impl RustZone {
             }
         }
 
-        col()
-            .key("scroll/announcements")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(if is_mobile { 14.0 } else { 32.0 })
-                    .py(if is_mobile { 16.0 } else { 24.0 })
-                    .gap(if is_mobile { 14.0 } else { 20.0 })
-                    .child(header)
-                    .child(list),
-            )
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/announcements")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(if is_mobile { 14.0 } else { 32.0 })
+                        .py(if is_mobile { 16.0 } else { 24.0 })
+                        .gap(if is_mobile { 14.0 } else { 20.0 })
+                        .child(header)
+                        .child(list),
+                ),
+        )
     }
 
     pub fn all_grades_view(&self, is_mobile: bool) -> El {
@@ -1318,60 +1328,66 @@ impl RustZone {
             );
         }
 
-        let header = col()
-            .gap(4.0)
+        let grades_stats = row()
+            .items_center()
+            .gap(14.0)
+            .child(if graded_count > 0 {
+                let overall = avg_sum / graded_count as f64;
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .help("Overall average")
+                    .child(icon("award", 12.5, rgb(p.green)))
+                    .child(caption(format!("{overall:.0}%")))
+            } else {
+                el()
+            })
             .child(
-                text("Grades")
-                    .font(font_ui(22.0, 700.0))
-                    .color(rgb(p.foreground)),
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .help("Courses with grades")
+                    .child(icon("book", 12.5, rgb(p.muted)))
+                    .child(caption(format!("{module_count}"))),
             )
             .child(
                 row()
                     .items_center()
-                    .gap(14.0)
-                    .child(if graded_count > 0 {
-                        let overall = avg_sum / graded_count as f64;
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .help("Overall average")
-                            .child(icon("award", 12.5, rgb(p.green)))
-                            .child(caption(format!("{overall:.0}%")))
-                    } else {
-                        el()
-                    })
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .help("Courses with grades")
-                            .child(icon("book", 12.5, rgb(p.muted)))
-                            .child(caption(format!("{module_count}"))),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .help("Graded items")
-                            .child(icon("check", 12.5, rgb(p.muted)))
-                            .child(caption(format!("{graded_count}"))),
-                    ),
+                    .gap(5.0)
+                    .help("Graded items")
+                    .child(icon("check", 12.5, rgb(p.muted)))
+                    .child(caption(format!("{graded_count}"))),
             );
 
-        col()
-            .key("scroll/grades")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(if is_mobile { 14.0 } else { 32.0 })
-                    .py(if is_mobile { 16.0 } else { 24.0 })
-                    .gap(if is_mobile { 14.0 } else { 20.0 })
-                    .child(header)
-                    .child(sections),
-            )
+        let header = if is_mobile {
+            grades_stats
+        } else {
+            col()
+                .gap(4.0)
+                .child(
+                    text("Grades")
+                        .font(font_ui(22.0, 700.0))
+                        .color(rgb(p.foreground)),
+                )
+                .child(grades_stats)
+        };
+
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/grades")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(if is_mobile { 14.0 } else { 32.0 })
+                        .py(if is_mobile { 16.0 } else { 24.0 })
+                        .gap(if is_mobile { 14.0 } else { 20.0 })
+                        .child(header)
+                        .child(sections),
+                ),
+        )
     }
 }

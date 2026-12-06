@@ -986,35 +986,19 @@ impl RustZone {
         });
 
         let courses_header = if is_narrow {
-            col()
+            row()
                 .w_full()
-                .gap(10.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(year_bar.grow(1.0).min_w(0.0).flex_wrap())
                 .child(
                     row()
-                        .w_full()
                         .items_center()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .child(icon("book", 15.5, rgb(p.accent)))
-                                .child(
-                                    text("Courses")
-                                        .font(font_ui(15.5, 700.0))
-                                        .color(rgb(p.foreground)),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(6.0)
-                                .child(sort_btn)
-                                .child(view_toggle),
-                        ),
+                        .gap(4.0)
+                        .child(sort_btn)
+                        .child(view_toggle),
                 )
-                .child(year_bar.w_full().flex_wrap())
         } else {
             row()
                 .w_full()
@@ -1622,19 +1606,21 @@ impl RustZone {
                 .child(news_panel)
         };
 
-        col()
-            .key("scroll/courses")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(scroll_spec())
-            .child(
-                col()
-                    .w_full()
-                    .px(pad_x)
-                    .py(pad_y)
-                    .child(content)
-                    .child(spacer().h(20.0)),
-            )
+        self.attach_pull_to_refresh(
+            col()
+                .key("scroll/courses")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(
+                    col()
+                        .w_full()
+                        .px(pad_x)
+                        .py(pad_y)
+                        .child(content)
+                        .child(spacer().h(20.0)),
+                ),
+        )
     }
 }

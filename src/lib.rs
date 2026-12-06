@@ -280,6 +280,7 @@ pub enum AppMsg {
         result: Result<updater::UpdateCheckResult, String>,
     },
     UpdateInstallFinished(Result<updater::InstallOutcome, String>),
+    PullRefresh,
     Toast(String),
     Error(String),
 }
@@ -288,6 +289,7 @@ pub struct RustZone {
     pub tx_msg: async_channel::Sender<AppMsg>,
     pub rx_msg: async_channel::Receiver<AppMsg>,
     pub waker: Option<Waker>,
+    pub pull_refresh_armed: Arc<std::sync::atomic::AtomicBool>,
     pub image_cache: Option<ImageCache>,
     pub decoded_images: HashMap<PathBuf, Image>,
 
@@ -414,6 +416,7 @@ impl RustZone {
             tx_msg,
             rx_msg,
             waker: None,
+            pull_refresh_armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_cache: None,
             decoded_images: HashMap::new(),
             cookie_file: options.cookie,
@@ -1584,6 +1587,25 @@ impl RustZone {
         });
     }
 
+    /// Attaches pull-to-refresh on top-edge overscroll for touch / trackpad scroll containers.
+    pub fn attach_pull_to_refresh(&self, target: El) -> El {
+        let armed = Arc::clone(&self.pull_refresh_armed);
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        target.on_scroll_offset(move |pos: rune::ScrollPos| {
+            if pos.source == rune::ScrollSource::Direct && pos.offset[1] < -52.0 {
+                if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = tx.try_send(AppMsg::PullRefresh);
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                }
+            } else if pos.offset[1] >= -8.0 {
+                armed.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    }
+
     pub fn adjust_preview_zoom(&mut self, delta: f32, anchor: Option<(f32, f32)>, tx: &mut Tx) {
         let Some(prev) = &mut self.doc_preview else {
             return;
@@ -1592,23 +1614,31 @@ impl RustZone {
         let next = if delta == 0.0 {
             1.0
         } else {
-            (old_zoom + delta).clamp(0.6, 2.4)
+            (old_zoom + delta).clamp(0.6, 3.0)
         };
-        if (next - old_zoom).abs() < 0.01 {
+        if (next - old_zoom).abs() < 0.008 {
             return;
         }
-        // Keep the document point under the cursor (or viewport center) pinned in place.
+        // Keep the document point under the cursor / pinch midpoint pinned in place.
         if let Ok(guard) = prev.scroll_pos.lock() {
             let (offset, viewport) = *guard;
             let (ax, ay) = anchor.unwrap_or((viewport[0] * 0.5, viewport[1] * 0.5));
-            let old_w = (820.0 * old_zoom).clamp(420.0, 1800.0);
-            let new_w = (820.0 * next).clamp(420.0, 1800.0);
+            let is_narrow = cfg!(target_os = "android") || (viewport[0] > 0.0 && viewport[0] < 868.0);
+            let pad_x = if is_narrow { 10.0 } else { 24.0 };
+            let pad_y = if is_narrow { 12.0 } else { 24.0 };
+            let base_w = if viewport[0] > 0.0 && is_narrow {
+                (viewport[0] - pad_x * 2.0).max(240.0)
+            } else {
+                820.0
+            };
+            let old_w = (base_w * old_zoom).clamp(220.0, 1800.0);
+            let new_w = (base_w * next).clamp(220.0, 1800.0);
             let ratio = new_w / old_w;
-            let old_left = ((viewport[0] - old_w) * 0.5).max(24.0);
-            let new_left = ((viewport[0] - new_w) * 0.5).max(24.0);
+            let old_left = ((viewport[0] - old_w) * 0.5).max(pad_x);
+            let new_left = ((viewport[0] - new_w) * 0.5).max(pad_x);
             let page_x = offset[0] + ax - old_left;
             let new_x = (new_left + page_x * ratio - ax).max(0.0);
-            let new_y = ((offset[1] + ay - 24.0) * ratio + 24.0 - ay).max(0.0);
+            let new_y = ((offset[1] + ay - pad_y) * ratio + pad_y - ay).max(0.0);
             tx.scroll_to_instant("scroll/preview", new_x, new_y);
         }
 
@@ -2894,6 +2924,11 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::PullRefresh => {
+                    if !self.loading && !self.auth_in_progress {
+                        self.refresh();
+                    }
+                }
                 AppMsg::Toast(msg) => self.push_toast(msg),
                 AppMsg::Error(e) => {
                     self.loading = false;
@@ -3818,7 +3853,7 @@ impl RustZone {
 
         // Main workspace body
         let (body_key, body_content) = if self.quiz.is_some() {
-            ("body/quiz", self.quiz_view())
+            ("body/quiz", self.quiz_view(is_mobile))
         } else if self.doc_preview.is_some() {
             ("body/doc-preview", self.doc_preview_view(viewport_w, is_mobile))
         } else if self.reader.is_some() {

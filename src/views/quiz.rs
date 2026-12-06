@@ -31,7 +31,7 @@ pub struct QuizSession {
 }
 
 impl RustZone {
-    pub fn quiz_view(&self) -> El {
+    pub fn quiz_view(&self, is_mobile: bool) -> El {
         let p = palette();
         let Some(qs) = &self.quiz else {
             return el();
@@ -107,30 +107,120 @@ impl RustZone {
                 .on_press(move |s: &mut RustZone| s.open_url(&web_url_btn)),
         );
 
-        let toolbar = row()
-            .key("quiz/toolbar")
-            .w_full()
-            .px(20.0)
-            .py(10.0)
-            .items_center()
-            .justify_between()
-            .fill(rgb(p.panel))
-            .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-            .child(
-                row()
-                    .items_center()
-                    .gap(10.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(title.as_str())
-                            .font(font_ui(14.5, 700.0))
-                            .color(rgb(p.foreground))
-                            .truncate(),
-                    )
-                    .child(pill("QUIZ", p.accent)),
-            )
-            .child(right_bar);
+        let toolbar = if is_mobile {
+            let mut bar = col()
+                .key("quiz/toolbar")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(title.as_str())
+                                        .font(font_ui(14.0, 700.0))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(pill("QUIZ", p.accent)),
+                        )
+                        .child(
+                            icon_button("quiz/open-web", "external", "Open in Browser")
+                                .on_press({
+                                    let url = web_url.clone();
+                                    move |s: &mut RustZone| s.open_url(&url)
+                                }),
+                        ),
+                );
+            if qs.page_data.is_some() && !qs.submitted {
+                let pct = if total > 0 {
+                    (answered as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                bar = bar.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(icon("check", 13.0, rgb(p.accent)))
+                                .child(caption(format!("{answered}/{total}")))
+                                .child(
+                                    el().w(60.0)
+                                        .h(5.0)
+                                        .radius(3.0)
+                                        .fill(tint(p.foreground, 0x18))
+                                        .child(
+                                            el().h(5.0)
+                                                .w_frac(pct)
+                                                .radius(3.0)
+                                                .fill(rgb(p.accent))
+                                                .motion(motion::SMOOTH),
+                                        ),
+                                )
+                                .child(if qs.saving {
+                                    pill("Saving…", p.yellow)
+                                } else {
+                                    pill("Saved", p.green)
+                                }),
+                        )
+                        .child(
+                            button_accent("quiz/open-submit", "Submit").on_press(
+                                |s: &mut RustZone| {
+                                    if let Some(q) = &mut s.quiz {
+                                        q.confirm_submit = true;
+                                    }
+                                },
+                            ),
+                        ),
+                );
+            }
+            bar
+        } else {
+            row()
+                .key("quiz/toolbar")
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .items_center()
+                .justify_between()
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(title.as_str())
+                                .font(font_ui(14.5, 700.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
+                        )
+                        .child(pill("QUIZ", p.accent)),
+                )
+                .child(right_bar)
+        };
 
         let body = if qs.loading {
             col()
@@ -145,7 +235,7 @@ impl RustZone {
         } else if let Some(res) = &qs.attempt_result {
             self.quiz_attempt_result_screen(&title, res, &web_url)
         } else if let Some(data) = &qs.page_data {
-            self.quiz_taking_screen(qs, data)
+            self.quiz_taking_screen(qs, data, is_mobile)
         } else if let Some(summary) = &qs.summary {
             self.quiz_summary_screen(summary, qs.error.as_deref(), &web_url)
         } else {
@@ -534,7 +624,7 @@ impl RustZone {
             )
     }
 
-    fn quiz_taking_screen(&self, qs: &QuizSession, data: &QuizPageData) -> El {
+    fn quiz_taking_screen(&self, qs: &QuizSession, data: &QuizPageData, is_mobile: bool) -> El {
         let p = palette();
 
         // Left Question Navigator rail
@@ -592,32 +682,6 @@ impl RustZone {
         }
 
         let flagged_count = data.questions.iter().filter(|q| q.flagged).count();
-        let left_rail = col()
-            .key("quiz/nav-rail")
-            .w(196.0)
-            .h_full()
-            .min_h(0.0)
-            .padding(16.0)
-            .gap(14.0)
-            .fill(rgb(p.sidebar))
-            .border_sides([0.0, 1.0, 0.0, 0.0], divider_color())
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(format!("Page {}", data.page))
-                            .font(font_ui(13.0, 700.0))
-                            .color(rgb(p.foreground)),
-                    )
-                    .child(if flagged_count > 0 {
-                        pill(format!("{flagged_count} flagged"), p.yellow)
-                    } else {
-                        el()
-                    }),
-            )
-            .child(nav_grid);
 
         // Main Questions (flat editorial sections, no card-on-card clutter)
         let mut cards = col().w_full().max_w(740.0).gap(6.0);
@@ -933,6 +997,7 @@ impl RustZone {
 
         let main_scroll = col()
             .key("scroll/quiz-questions")
+            .w_full()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
@@ -942,19 +1007,80 @@ impl RustZone {
                 col()
                     .w_full()
                     .items_center()
-                    .px(28.0)
-                    .py(24.0)
-                    .gap(18.0)
+                    .px(if is_mobile { 14.0 } else { 28.0 })
+                    .py(if is_mobile { 14.0 } else { 24.0 })
+                    .gap(if is_mobile { 14.0 } else { 18.0 })
                     .child(cards)
                     .child(footer),
             );
 
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(left_rail)
-            .child(main_scroll)
+        if is_mobile {
+            let mut stacked = col().w_full().grow(1.0).min_h(0.0);
+            if data.questions.len() > 1 || flagged_count > 0 {
+                stacked = stacked.child(
+                    col()
+                        .key("quiz/nav-strip")
+                        .w_full()
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(8.0)
+                        .fill(rgb(p.sidebar))
+                        .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(format!("Page {}", data.page))
+                                        .font(font_ui(12.5, 700.0))
+                                        .color(rgb(p.foreground)),
+                                )
+                                .child(if flagged_count > 0 {
+                                    pill(format!("{flagged_count} flagged"), p.yellow)
+                                } else {
+                                    el()
+                                }),
+                        )
+                        .child(nav_grid),
+                );
+            }
+            stacked.child(main_scroll)
+        } else {
+            let left_rail = col()
+                .key("quiz/nav-rail")
+                .w(196.0)
+                .h_full()
+                .min_h(0.0)
+                .padding(16.0)
+                .gap(14.0)
+                .fill(rgb(p.sidebar))
+                .border_sides([0.0, 1.0, 0.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(format!("Page {}", data.page))
+                                .font(font_ui(13.0, 700.0))
+                                .color(rgb(p.foreground)),
+                        )
+                        .child(if flagged_count > 0 {
+                            pill(format!("{flagged_count} flagged"), p.yellow)
+                        } else {
+                            el()
+                        }),
+                )
+                .child(nav_grid);
+
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(left_rail)
+                .child(main_scroll)
+        }
     }
 
     fn quiz_submitted_screen(&self, title: &str, web_url: &str) -> El {

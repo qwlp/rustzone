@@ -108,7 +108,10 @@ fn step_transition() -> Transition {
 }
 
 fn stagger_rise(key: impl Into<String>, delay: f64, child: El) -> El {
-    el().key(key.into())
+    col()
+        .key(key.into())
+        .w_full()
+        .items_center()
         .looping(LoopSpec::sequence(Sequence::new(RISE_ENTER).delay(delay)))
         .child(child)
 }
@@ -402,6 +405,7 @@ impl RustZone {
                     .child(connection_stage)
                     .child(
                         col()
+                            .w_full()
                             .items_center()
                             .gap(8.0)
                             .child(stagger_rise(
@@ -425,8 +429,11 @@ impl RustZone {
                                 } else {
                                     "Log in once via DMU SSO and approve Microsoft MFA"
                                 })
+                                .w_full()
+                                .align(rune::Align::Center)
                                 .font(font_ui(13.5, 400.0))
-                                .color(rgb(p.muted)),
+                                .color(rgb(p.muted))
+                                .wrap(),
                             )),
                     )
                     .child(stagger_rise(
@@ -561,6 +568,7 @@ impl RustZone {
                     .child(keycard)
                     .child(
                         col()
+                            .w_full()
                             .items_center()
                             .gap(6.0)
                             .child(stagger_rise(
@@ -578,8 +586,11 @@ impl RustZone {
                                 } else {
                                     "Saved in your OS keyring for silent re-login"
                                 })
+                                .w_full()
+                                .align(rune::Align::Center)
                                 .font(font_ui(13.0, 400.0))
-                                .color(rgb(p.muted)),
+                                .color(rgb(p.muted))
+                                .wrap(),
                             )),
                     )
                     .child(stagger_rise(
@@ -787,6 +798,7 @@ impl RustZone {
                     .child(floating_palette)
                     .child(
                         col()
+                            .w_full()
                             .items_center()
                             .gap(6.0)
                             .child(stagger_rise(
@@ -799,9 +811,12 @@ impl RustZone {
                             .child(stagger_rise(
                                 "onboard/s3-sub",
                                 0.14,
-                                text("Click any theme to preview it live")
+                                text("Tap any theme to preview it live")
+                                    .w_full()
+                                    .align(rune::Align::Center)
                                     .font(font_ui(13.0, 400.0))
-                                    .color(rgb(p.muted)),
+                                    .color(rgb(p.muted))
+                                    .wrap(),
                             )),
                     )
                     .child(stagger_rise("onboard/s3-grid", 0.18, theme_grid))
@@ -820,19 +835,27 @@ impl RustZone {
             .key(format!("onboard/step/{step}"))
             .w_full()
             .grow(1.0)
-            .justify_center()
-            .px(36.0)
-            .pb(28.0)
-            .pt(8.0)
+            .min_h(0.0)
+            .scroll(crate::ui::scroll_spec())
             .transition(step_transition())
             .transition_motion(motion::POP, motion::SNAPPY)
-            .child(step_body);
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .justify_center()
+                    .px(24.0)
+                    .pb(24.0)
+                    .pt(8.0)
+                    .child(step_body),
+            );
 
         let card = col()
             .key("modal/onboarding-card")
             .w_full()
             .max_w(540.0)
-            .h(460.0)
+            .max_h(520.0)
+            .min_h(400.0)
             .radius(r_lg())
             .continuous_corners()
             .clip_rounded(r_lg())

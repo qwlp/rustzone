@@ -7,7 +7,7 @@ use crate::{
         font_ui, icon, icon_button, pill, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
 };
-use rune::{Cursor, El, ScrollPos, SurfaceFit, Tx, WheelEvent, col, el, row, text};
+use rune::{Cursor, El, MagnifyEvent, ScrollPos, SurfaceFit, Tx, WheelEvent, col, el, row, text};
 use std::sync::Arc;
 
 impl RustZone {
@@ -350,6 +350,13 @@ impl RustZone {
                         .position(|&b| y < b)
                         .unwrap_or(total_pages - 1);
                     page_label.set(format!("Page {} / {total_pages}", ix + 1));
+                })
+                .on_magnify(|s: &mut RustZone, ev: MagnifyEvent, tx: &mut Tx| {
+                    if ev.delta.abs() > 0.0005 {
+                        let current = s.doc_preview.as_ref().map_or(1.0, |pr| pr.zoom);
+                        s.adjust_preview_zoom(current * ev.delta, Some((ev.x, ev.y)), tx);
+                    }
+                    true
                 })
                 .on_wheel(|s: &mut RustZone, ev: WheelEvent, tx: &mut Tx| {
                     if ev.mods.ctrl || ev.mods.cmd {
