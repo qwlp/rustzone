@@ -1056,8 +1056,10 @@ impl RustZone {
                 if !body.trim().is_empty() {
                     card = card.child(
                         text(body)
+                            .w_full()
                             .font(font_ui(12.0, 400.0))
                             .color(tint(p.foreground, 0xc0))
+                            .wrap()
                             .max_lines(3),
                     );
                 }

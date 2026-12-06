@@ -232,8 +232,10 @@ impl RustZone {
                                         } else {
                                             rgb(p.foreground)
                                         })
+                                        .w_full()
                                         .grow(1.0)
                                         .min_w(0.0)
+                                        .wrap()
                                         .max_lines(2),
                                 ),
                         )
@@ -810,8 +812,10 @@ impl RustZone {
                                                     if unread { 600.0 } else { 500.0 },
                                                 ))
                                                 .color(rgb(p.foreground))
+                                                .w_full()
                                                 .grow(1.0)
                                                 .min_w(0.0)
+                                                .wrap()
                                                 .max_lines(2),
                                         ),
                                 )
@@ -851,10 +855,12 @@ impl RustZone {
                                 }),
                         )
                         .child(if !snippet.trim().is_empty() {
-                            el().w_full().pl(23.0).child(
+                            el().w_full().min_w(0.0).pl(23.0).child(
                                 text(snippet)
+                                    .w_full()
                                     .font(font_ui(12.0, 400.0))
                                     .color(tint(p.muted, 0xcc))
+                                    .wrap()
                                     .max_lines(2),
                             )
                         } else {
@@ -1120,8 +1126,10 @@ impl RustZone {
                                             text(g.grade_object_name.as_str())
                                                 .font(font_ui(13.0, 500.0))
                                                 .color(rgb(p.foreground))
+                                                .w_full()
                                                 .grow(1.0)
                                                 .min_w(0.0)
+                                                .wrap()
                                                 .max_lines(2),
                                         )
                                         .child(if let Some(cmt) = comment {

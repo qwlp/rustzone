@@ -931,55 +931,73 @@ impl RustZone {
                             .radius(r_md())
                             .fill(rgb(p.background))
                             .border(1.0, divider_subtle())
-                            .child(
-                                row()
-                                    .w_full()
+                            .child({
+                                let update_info = row()
                                     .items_center()
-                                    .justify_between()
                                     .gap(10.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(icon("refresh", 16.0, rgb(p.accent)))
                                     .child(
-                                        row()
-                                            .items_center()
-                                            .gap(10.0)
+                                        col()
+                                            .grow(1.0)
                                             .min_w(0.0)
-                                            .child(icon("refresh", 16.0, rgb(p.accent)))
+                                            .gap(2.0)
                                             .child(
-                                                col()
-                                                    .gap(2.0)
-                                                    .min_w(0.0)
-                                                    .child(
-                                                        text(format!(
-                                                            "Updates (v{})",
-                                                            crate::updater::CURRENT_VERSION
-                                                        ))
-                                                        .font(font_ui(13.0, 600.0))
-                                                        .color(rgb(p.foreground)),
-                                                    )
-                                                    .child(caption(
-                                                        self.update_status
-                                                            .as_deref()
-                                                            .unwrap_or("Check GitHub Releases for new versions"),
-                                                    )),
+                                                text(format!(
+                                                    "Updates (v{})",
+                                                    crate::updater::CURRENT_VERSION
+                                                ))
+                                                .font(font_ui(13.0, 600.0))
+                                                .color(rgb(p.foreground)),
+                                            )
+                                            .child(
+                                                text(
+                                                    self.update_status
+                                                        .as_deref()
+                                                        .unwrap_or(
+                                                            "Check GitHub Releases for new versions",
+                                                        ),
+                                                )
+                                                .w_full()
+                                                .font(font_ui(12.0, 400.0))
+                                                .color(rgb(p.muted))
+                                                .wrap(),
                                             ),
-                                    )
-                                    .child(if let Some(info) = &self.update_available {
-                                        let label = if self.update_installing {
-                                            "Updating…".to_owned()
-                                        } else {
-                                            format!("Update to v{}", info.version)
-                                        };
-                                        button_accent("settings/install-update", label)
-                                            .on_press(|s: &mut RustZone| s.install_available_update())
+                                    );
+                                let update_btn = if let Some(info) = &self.update_available {
+                                    let label = if self.update_installing {
+                                        "Updating…".to_owned()
                                     } else {
-                                        let label = if self.update_checking {
-                                            "Checking…"
-                                        } else {
-                                            "Check for Updates"
-                                        };
-                                        button_icon("settings/check-updates", "refresh", label)
-                                            .on_press(|s: &mut RustZone| s.check_for_updates(true))
-                                    }),
-                            )
+                                        format!("Update to v{}", info.version)
+                                    };
+                                    button_accent("settings/install-update", label)
+                                        .on_press(|s: &mut RustZone| s.install_available_update())
+                                } else {
+                                    let label = if self.update_checking {
+                                        "Checking…"
+                                    } else {
+                                        "Check for Updates"
+                                    };
+                                    button_icon("settings/check-updates", "refresh", label)
+                                        .on_press(|s: &mut RustZone| s.check_for_updates(true))
+                                };
+                                if is_mobile {
+                                    col()
+                                        .w_full()
+                                        .gap(10.0)
+                                        .child(update_info.w_full())
+                                        .child(update_btn.w_full().justify_center())
+                                } else {
+                                    row()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(10.0)
+                                        .child(update_info)
+                                        .child(update_btn)
+                                }
+                            })
                             .child(
                                 row()
                                     .w_full()

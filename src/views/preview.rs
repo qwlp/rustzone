@@ -124,47 +124,77 @@ impl RustZone {
         }
 
         let toolbar = if is_mobile {
-            col()
-                .key("preview/toolbar")
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(6.0)
-                .fill(rgb(p.panel))
-                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            text(topic.title.as_str())
-                                .font(font_ui(13.5, 600.0))
-                                .color(rgb(p.foreground))
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(pill(prev.kind.clone(), p.accent))
-                        .child(if prev.total_pages > 0 {
-                            text(format!("{} / {}", prev.total_pages, prev.total_pages))
-                                .font(font_ui(11.5, 500.0))
-                                .color(rgb(p.muted))
-                                .live_text(&prev.page_label)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(6.0)
-                        .child(zoom_tools)
-                        .child(action_tools),
-                )
+            if prev.pdf_path.is_some() {
+                col()
+                    .key("preview/toolbar")
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .fill(rgb(p.panel))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                text(topic.title.as_str())
+                                    .font(font_ui(13.0, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(pill(prev.kind.clone(), p.accent))
+                            .child(if prev.total_pages > 0 {
+                                text(format!("1 / {}", prev.total_pages))
+                                    .font(font_ui(11.5, 600.0))
+                                    .color(rgb(p.muted))
+                                    .live_text(&prev.page_label)
+                            } else {
+                                el()
+                            }),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(zoom_tools)
+                            .child(action_tools),
+                    )
+            } else {
+                row()
+                    .key("preview/toolbar")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .fill(rgb(p.panel))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(topic.title.as_str())
+                                    .font(font_ui(13.0, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(pill(prev.kind.clone(), p.accent)),
+                    )
+                    .child(action_tools)
+            }
         } else {
             row()
                 .key("preview/toolbar")
@@ -349,10 +379,14 @@ impl RustZone {
                         .iter()
                         .position(|&b| y < b)
                         .unwrap_or(total_pages - 1);
-                    page_label.set(format!("Page {} / {total_pages}", ix + 1));
+                    if is_mobile {
+                        page_label.set(format!("{} / {total_pages}", ix + 1));
+                    } else {
+                        page_label.set(format!("Page {} / {total_pages}", ix + 1));
+                    }
                 })
                 .on_magnify(|s: &mut RustZone, ev: MagnifyEvent, tx: &mut Tx| {
-                    if ev.delta.abs() > 0.0005 {
+                    if ev.delta.abs() > 0.0001 {
                         let current = s.doc_preview.as_ref().map_or(1.0, |pr| pr.zoom);
                         s.adjust_preview_zoom(current * ev.delta, Some((ev.x, ev.y)), tx);
                     }

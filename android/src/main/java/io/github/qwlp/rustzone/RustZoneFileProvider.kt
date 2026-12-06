@@ -53,6 +53,9 @@ class RustZoneFileProvider : ContentProvider() {
     override fun getType(uri: Uri): String {
         val file = resolveSafeFile(uri) ?: return "application/octet-stream"
         val ext = file.extension.lowercase()
+        if (ext == "apk") {
+            return "application/vnd.android.package-archive"
+        }
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 

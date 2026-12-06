@@ -36,7 +36,11 @@ class WebLoginActivity : Activity() {
     private lateinit var progressBar: ProgressBar
     private var completed: Boolean = false
     private var savedCreds: CredentialStore.Credentials? = null
+    private var initialCookie: String? = null
+    private var clickedLzSso: Boolean = false
     private var submittedIdp: Boolean = false
+    private var submittedMsEmail: Boolean = false
+    private var submittedMsPass: Boolean = false
     private var clickedKmsi: Boolean = false
     private var clickedTile: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -69,6 +73,8 @@ class WebLoginActivity : Activity() {
 
         val startUrl = intent.getStringExtra(EXTRA_URL) ?: DEFAULT_URL
         savedCreds = CredentialStore.loadParsed(applicationContext)
+        initialCookie = WebAuthAutomation.readLearningZoneCookie()
+        WebAuthAutomation.clearStaleLearningZoneSessionCookies()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -175,10 +181,20 @@ class WebLoginActivity : Activity() {
 
     private fun runPageAutomation(url: String) {
         if (completed || !this::webView.isInitialized) return
-        val host = try {
-            Uri.parse(url).host?.lowercase().orEmpty()
+        val uri = try {
+            Uri.parse(url)
         } catch (_: Throwable) {
-            ""
+            null
+        }
+        val host = uri?.host?.lowercase().orEmpty()
+        val path = uri?.path?.lowercase().orEmpty()
+        if (host == "learningzone.dmu.ac.uk" && path.contains("/d2l/login") && !clickedLzSso) {
+            webView.evaluateJavascript(WebAuthAutomation.LZ_LOGIN_SSO_JS) { res ->
+                if (!completed && WebAuthAutomation.decodeEvalResult(res) == "clicked") {
+                    clickedLzSso = true
+                }
+            }
+            return
         }
         if (host == "idpedir.dmu.ac.uk") {
             val c = savedCreds ?: return
@@ -193,13 +209,17 @@ class WebLoginActivity : Activity() {
             val js = WebAuthAutomation.buildMicrosoftStepJs(
                 clickKmsi = !clickedKmsi,
                 clickTile = !clickedTile,
-                usernameHint = savedCreds?.username,
+                fillEmail = !submittedMsEmail && savedCreds != null,
+                fillPass = !submittedMsPass && savedCreds != null,
+                creds = savedCreds,
             )
             webView.evaluateJavascript(js) { res ->
                 if (completed) return@evaluateJavascript
                 when (WebAuthAutomation.decodeEvalResult(res)) {
                     "kmsi-clicked" -> clickedKmsi = true
                     "tile-clicked" -> clickedTile = true
+                    "email-submitted" -> submittedMsEmail = true
+                    "pass-submitted" -> submittedMsPass = true
                 }
             }
         }
@@ -221,7 +241,9 @@ class WebLoginActivity : Activity() {
         val cookieManager = CookieManager.getInstance()
         cookieManager.flush()
         val raw = cookieManager.getCookie(LEARNINGZONE_ORIGIN).orEmpty().trim()
-        if (raw.contains("d2lSessionVal=") && raw.contains("d2lSecureSessionVal=")) {
+        if (raw.contains("d2lSessionVal=") && raw.contains("d2lSecureSessionVal=") &&
+            (showErrorIfMissing || raw != initialCookie)
+        ) {
             completed = true
             val result = Intent().apply {
                 putExtra(EXTRA_COOKIE, raw)

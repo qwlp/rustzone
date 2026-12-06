@@ -334,8 +334,10 @@ impl RustZone {
                                                 .gap(2.0)
                                                 .child(
                                                     text(course.title())
+                                                        .w_full()
                                                         .font(font_ui(14.0, 600.0))
                                                         .color(rgb(p.foreground))
+                                                        .wrap()
                                                         .max_lines(2),
                                                 )
                                                 .child(

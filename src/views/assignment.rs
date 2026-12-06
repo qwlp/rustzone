@@ -12,7 +12,7 @@ use crate::{
 use rune::{Cursor, El, Tx, col, el, row, text, text_input};
 
 impl RustZone {
-    pub fn assignment_view(&self) -> El {
+    pub fn assignment_view(&self, is_mobile: bool) -> El {
         let p = palette();
         let Some(a) = &self.assignment else {
             return el();
@@ -28,10 +28,11 @@ impl RustZone {
         let toolbar = row()
             .key("assign/toolbar")
             .w_full()
-            .px(20.0)
+            .px(if is_mobile { 12.0 } else { 20.0 })
             .py(10.0)
             .items_center()
             .justify_between()
+            .gap(10.0)
             .fill(rgb(p.panel))
             .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
             .child(
@@ -113,8 +114,10 @@ impl RustZone {
                     .child(meta)
                     .child(if !detail.allowed_files.is_empty() {
                         row()
+                            .w_full()
                             .items_center()
                             .gap(12.0)
+                            .flex_wrap()
                             .child(
                                 row()
                                     .items_center()
@@ -299,7 +302,7 @@ impl RustZone {
             // Submission card
             let mut sub_card = col()
                 .w_full()
-                .padding(18.0)
+                .padding(if is_mobile { 14.0 } else { 18.0 })
                 .gap(12.0)
                 .radius(r_md())
                 .continuous_corners()
@@ -310,6 +313,7 @@ impl RustZone {
                         .w_full()
                         .items_center()
                         .justify_between()
+                        .gap(10.0)
                         .child(
                             text("Submit work")
                                 .font(font_ui(14.0, 700.0))
@@ -319,7 +323,11 @@ impl RustZone {
                             row()
                                 .items_center()
                                 .gap(8.0)
-                                .child(caption("Ctrl+V to paste files"))
+                                .child(if is_mobile {
+                                    el()
+                                } else {
+                                    caption("Ctrl+V to paste files")
+                                })
                                 .child(
                                     button_icon("assign/choose-files", "paperclip", "Choose files…")
                                         .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {

@@ -14,14 +14,34 @@ import android.webkit.WebViewClient
 import org.json.JSONObject
 
 /**
- * Shared JS helpers for DMU IdP (`idpedir.dmu.ac.uk`) credential autofill and
- * Microsoft Entra ID (`login.microsoftonline.com`) KMSI / MFA detection, plus
+ * Shared JS helpers for Brightspace SSO, DMU IdP (`idpedir.dmu.ac.uk`) credential autofill, and
+ * Microsoft Entra ID (`login.microsoftonline.com`) email/password/tile/KMSI/MFA handling, plus
  * an offscreen silent WebView re-authentication runner.
  */
 object WebAuthAutomation {
 
+    fun shortUsername(raw: String): String {
+        val trimmed = raw.trim()
+        val at = trimmed.indexOf('@')
+        return if (at > 0) trimmed.substring(0, at) else trimmed
+    }
+
+    fun microsoftUpn(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.contains('@')) trimmed else "$trimmed@my365.dmu.ac.uk"
+    }
+
+    const val LZ_LOGIN_SSO_JS: String = """
+        (() => {
+            if (document.readyState === 'loading') return 'loading';
+            const link = document.querySelector('a[href*="saml"], a[href*="shibboleth"], a[href*="microsoftonline"], a[href*="idpedir"], .d2l-login-saml a, .d2l-login-saml button');
+            if (link) { link.click(); return 'clicked'; }
+            return 'none';
+        })()
+    """
+
     fun buildIdpAutofillJs(creds: CredentialStore.Credentials): String {
-        val userJson = JSONObject.quote(creds.username)
+        val userJson = JSONObject.quote(shortUsername(creds.username))
         val passJson = JSONObject.quote(creds.password)
         return """
             (() => {
@@ -48,11 +68,11 @@ object WebAuthAutomation {
 
     const val IDP_CHECK_ERROR_JS: String = """
         (() => {
+            if (document.readyState === 'loading') return 'waiting';
             const text = (document.body && document.body.innerText || '').toLowerCase();
-            const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied');
+            const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied') || text.includes('locked');
             const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
             if (hasError && p) return 'invalid';
-            if (p && p.value === '') return 'invalid';
             return 'waiting';
         })()
     """
@@ -60,9 +80,13 @@ object WebAuthAutomation {
     fun buildMicrosoftStepJs(
         clickKmsi: Boolean,
         clickTile: Boolean,
-        usernameHint: String?,
+        fillEmail: Boolean,
+        fillPass: Boolean,
+        creds: CredentialStore.Credentials?,
     ): String {
-        val hintJson = JSONObject.quote(usernameHint.orEmpty())
+        val hintJson = JSONObject.quote(creds?.let { shortUsername(it.username) }.orEmpty())
+        val upnJson = JSONObject.quote(creds?.let { microsoftUpn(it.username) }.orEmpty())
+        val passJson = JSONObject.quote(creds?.password.orEmpty())
         return """
             (() => {
                 if (document.readyState === 'loading') return 'loading';
@@ -84,13 +108,41 @@ object WebAuthAutomation {
                     return 'mfa';
                 }
 
-                // 3. Account picker tile (if shown).
+                // 3. Account picker tile (match saved username, or auto-pick the sole signed-in tile).
                 if ($clickTile) {
-                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id]'));
+                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id]'))
+                        .filter(t => t.id !== 'otherTile' && !(t.innerText || '').toLowerCase().includes('use another account') && t.offsetParent !== null);
                     const hint = ($hintJson).toLowerCase();
-                    if (hint) {
-                        const match = tiles.find(t => (t.innerText || '').toLowerCase().includes(hint));
-                        if (match) { match.click(); return 'tile-clicked'; }
+                    let match = hint ? tiles.find(t => (t.innerText || '').toLowerCase().includes(hint)) : null;
+                    if (!match && tiles.length === 1) {
+                        match = tiles[0];
+                    }
+                    if (match) { match.click(); return 'tile-clicked'; }
+                }
+
+                // 4. Microsoft email / UPN input (#i0116)
+                if ($fillEmail && yesBtn) {
+                    const email = document.querySelector('#i0116, input[name="loginfmt"]');
+                    if (email && email.offsetParent !== null) {
+                        email.focus();
+                        email.value = $upnJson;
+                        email.dispatchEvent(new Event('input', { bubbles: true }));
+                        email.dispatchEvent(new Event('change', { bubbles: true }));
+                        yesBtn.click();
+                        return 'email-submitted';
+                    }
+                }
+
+                // 5. Microsoft password input (#i0118)
+                if ($fillPass && yesBtn) {
+                    const pass = document.querySelector('#i0118, input[name="passwd"]');
+                    if (pass && pass.offsetParent !== null) {
+                        pass.focus();
+                        pass.value = $passJson;
+                        pass.dispatchEvent(new Event('input', { bubbles: true }));
+                        pass.dispatchEvent(new Event('change', { bubbles: true }));
+                        yesBtn.click();
+                        return 'pass-submitted';
                     }
                 }
 
@@ -128,6 +180,23 @@ object WebAuthAutomation {
     }
 
     /**
+     * Expires only Brightspace's stale session cookies on `learningzone.dmu.ac.uk` while keeping
+     * Microsoft Entra ID and DMU IdP persistent cookies intact so silent SSO cleanly mints a fresh session.
+     */
+    fun clearStaleLearningZoneSessionCookies() {
+        try {
+            val cm = CookieManager.getInstance()
+            val origins = listOf("https://learningzone.dmu.ac.uk", "learningzone.dmu.ac.uk")
+            for (origin in origins) {
+                cm.setCookie(origin, "d2lSessionVal=; Max-Age=0; Path=/")
+                cm.setCookie(origin, "d2lSecureSessionVal=; Max-Age=0; Path=/; Secure")
+            }
+            cm.flush()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
      * Runs a headless/offscreen WebView on the main looper to silently refresh LearningZone cookies
      * using persisted Microsoft "Stay signed in?" cookies and/or Android Keystore credentials.
      */
@@ -141,13 +210,21 @@ object WebAuthAutomation {
         handler.post {
             val creds = CredentialStore.loadParsed(context)
             var finished = false
+            var clickedLzSso = false
             var submittedIdp = false
             var submittedAtMs = 0L
+            var submittedMsEmail = false
+            var submittedMsPass = false
             var idpSeenWithoutCredsAtMs = 0L
             var clickedKmsi = false
             var clickedTile = false
             var lastUrl = ""
             val startedAtMs = SystemClock.uptimeMillis()
+
+            // Clear stale Brightspace cookies BEFORE loading startUrl so we never immediately
+            // return an expired cookie before SSO redirects finish.
+            val staleCookie = readLearningZoneCookie()
+            clearStaleLearningZoneSessionCookies()
 
             lateinit var webView: WebView
             lateinit var pollRunnable: Runnable
@@ -169,7 +246,6 @@ object WebAuthAutomation {
                 webView = WebView(context).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
                     settings.setSupportMultipleWindows(false)
@@ -182,27 +258,41 @@ object WebAuthAutomation {
                 return@post
             }
 
-            fun inspectCurrentPage(url: String) {
+            fun inspectCurrentPage(url: String, fromPageFinished: Boolean) {
                 if (finished || url.isEmpty()) return
                 lastUrl = url
                 if (isLearningZoneAuthenticatedUrl(url)) {
                     readLearningZoneCookie()?.let { cookie ->
-                        finish("ok", cookie)
-                        return
+                        if (cookie != staleCookie || fromPageFinished) {
+                            finish("ok", cookie)
+                            return
+                        }
                     }
                 }
-                val host = try {
-                    Uri.parse(url).host?.lowercase().orEmpty()
+                val uri = try {
+                    Uri.parse(url)
                 } catch (_: Throwable) {
-                    ""
+                    null
                 }
+                val host = uri?.host?.lowercase().orEmpty()
+                val path = uri?.path?.lowercase().orEmpty()
+
+                if (host == "learningzone.dmu.ac.uk" && path.contains("/d2l/login") && !clickedLzSso) {
+                    webView.evaluateJavascript(LZ_LOGIN_SSO_JS) { res ->
+                        if (!finished && decodeEvalResult(res) == "clicked") {
+                            clickedLzSso = true
+                        }
+                    }
+                    return
+                }
+
                 if (host == "idpedir.dmu.ac.uk") {
                     val c = creds
                     if (c == null) {
                         val now = SystemClock.uptimeMillis()
                         if (idpSeenWithoutCredsAtMs == 0L) {
                             idpSeenWithoutCredsAtMs = now
-                        } else if (now - idpSeenWithoutCredsAtMs > 1500L) {
+                        } else if (now - idpSeenWithoutCredsAtMs > 1800L) {
                             finish("needs_interactive")
                         }
                         return
@@ -214,7 +304,7 @@ object WebAuthAutomation {
                                 submittedAtMs = SystemClock.uptimeMillis()
                             }
                         }
-                    } else if (SystemClock.uptimeMillis() - submittedAtMs > 3200L) {
+                    } else if (SystemClock.uptimeMillis() - submittedAtMs > 5000L) {
                         webView.evaluateJavascript(IDP_CHECK_ERROR_JS) { res ->
                             if (!finished && decodeEvalResult(res) == "invalid") {
                                 finish("invalid_credentials")
@@ -222,12 +312,20 @@ object WebAuthAutomation {
                         }
                     }
                 } else if (host == "login.microsoftonline.com") {
-                    val js = buildMicrosoftStepJs(!clickedKmsi, !clickedTile, creds?.username)
+                    val js = buildMicrosoftStepJs(
+                        clickKmsi = !clickedKmsi,
+                        clickTile = !clickedTile,
+                        fillEmail = !submittedMsEmail && creds != null,
+                        fillPass = !submittedMsPass && creds != null,
+                        creds = creds,
+                    )
                     webView.evaluateJavascript(js) { res ->
                         if (finished) return@evaluateJavascript
                         when (decodeEvalResult(res)) {
                             "kmsi-clicked" -> clickedKmsi = true
                             "tile-clicked" -> clickedTile = true
+                            "email-submitted" -> submittedMsEmail = true
+                            "pass-submitted" -> submittedMsPass = true
                             "mfa" -> finish("needs_interactive")
                         }
                     }
@@ -237,14 +335,14 @@ object WebAuthAutomation {
             pollRunnable = object : Runnable {
                 override fun run() {
                     if (finished) return
-                    if (SystemClock.uptimeMillis() - startedAtMs > 24_000L) {
+                    if (SystemClock.uptimeMillis() - startedAtMs > 42_000L) {
                         finish("needs_interactive")
                         return
                     }
                     val curUrl = webView.url ?: lastUrl
-                    inspectCurrentPage(curUrl)
+                    inspectCurrentPage(curUrl, fromPageFinished = false)
                     if (!finished) {
-                        handler.postDelayed(this, 500L)
+                        handler.postDelayed(this, 400L)
                     }
                 }
             }
@@ -255,14 +353,14 @@ object WebAuthAutomation {
                     request: WebResourceRequest?,
                 ): Boolean {
                     val u = request?.url?.toString() ?: return false
-                    inspectCurrentPage(u)
+                    inspectCurrentPage(u, fromPageFinished = false)
                     return false
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (url != null) {
-                        inspectCurrentPage(url)
+                        inspectCurrentPage(url, fromPageFinished = true)
                     }
                 }
 
@@ -277,7 +375,7 @@ object WebAuthAutomation {
                 }
             }
 
-            handler.postDelayed(pollRunnable, 600L)
+            handler.postDelayed(pollRunnable, 500L)
             webView.loadUrl(startUrl)
         }
     }

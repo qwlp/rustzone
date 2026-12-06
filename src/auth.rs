@@ -706,7 +706,7 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
             if !has_saved_profile() && load_credentials().is_none() {
                 return Ok(LoginOutcome::NeedsInteractive);
             }
-            match crate::android_bridge::silent_webview_login(&login_url, Duration::from_secs(28))?
+            match crate::android_bridge::silent_webview_login(&login_url, Duration::from_secs(45))?
             {
                 crate::android_bridge::SilentLoginOutcome::Cookie(cookie_header) => {
                     if verify_cookie_live(&cookie_header) {
@@ -761,13 +761,11 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
             .stderr(Stdio::null());
 
         if silent {
-            #[cfg(target_os = "macos")]
-            let ua = "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-            #[cfg(target_os = "windows")]
-            let ua = "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-            let ua = "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
-            cmd.arg("--headless=new").arg(ua).arg(&login_url);
+            // Use Chromium's native new headless mode without spoofing a mismatched Chrome version
+            // so Microsoft Entra ID persistent session cookies match the interactive profile 1:1.
+            cmd.arg("--headless=new")
+                .arg("--disable-blink-features=AutomationControlled")
+                .arg(&login_url);
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
@@ -823,11 +821,28 @@ struct CdpCookie {
 
 #[derive(Default)]
 struct AutofillState {
+    clicked_lz_sso: bool,
     submitted_idp: bool,
     submitted_at: Option<Instant>,
+    submitted_ms_email: bool,
+    submitted_ms_pass: bool,
     clicked_kmsi: bool,
     clicked_account_tile: bool,
     idp_seen_without_creds_at: Option<Instant>,
+}
+
+fn dmu_short_username(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.split('@').next().unwrap_or(trimmed).to_owned()
+}
+
+fn dmu_microsoft_upn(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}@my365.dmu.ac.uk")
+    }
 }
 
 enum PageAction {
@@ -876,7 +891,7 @@ fn monitor_cdp_for_cookies(
 
     let mut ws = CdpSocket::connect(&ws_url)?;
     let timeout = if silent {
-        Duration::from_secs(25)
+        Duration::from_secs(45)
     } else {
         Duration::from_secs(300)
     };
@@ -884,6 +899,12 @@ fn monitor_cdp_for_cookies(
     let mut req_id = 1u64;
     let mut last_tested_cookie = String::new();
     let mut autofill = AutofillState::default();
+
+    // Clear stale Brightspace session cookies on silent re-auth while keeping Microsoft Entra ID
+    // and DMU IdP persistent cookies intact so SSO cleanly mints a fresh session.
+    if silent {
+        let _ = ws.delete_learningzone_session_cookies(&mut req_id);
+    }
 
     loop {
         if child.try_wait()?.is_some() {
@@ -936,7 +957,7 @@ fn monitor_cdp_for_cookies(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(450));
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
@@ -951,6 +972,26 @@ fn handle_page_step(
         return PageAction::Continue;
     };
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+
+    // 0. Brightspace login landing page — click SSO link if Brightspace didn't auto-redirect.
+    if host == "learningzone.dmu.ac.uk" && path.contains("/d2l/login") && !state.clicked_lz_sso {
+        if let Ok(mut page_ws) = CdpSocket::connect(page_ws_url) {
+            let mut id = 50u64;
+            let js = r#"(() => {
+                if (document.readyState === 'loading') return 'loading';
+                const link = document.querySelector('a[href*="saml"], a[href*="shibboleth"], a[href*="microsoftonline"], a[href*="idpedir"], .d2l-login-saml a, .d2l-login-saml button');
+                if (link) { link.click(); return 'clicked'; }
+                return 'none';
+            })()"#;
+            if let Ok(val) = page_ws.eval_js(&mut id, js)
+                && val.as_str() == Some("clicked")
+            {
+                state.clicked_lz_sso = true;
+            }
+        }
+        return PageAction::Continue;
+    }
 
     if host == "idpedir.dmu.ac.uk" {
         let Ok(mut page_ws) = CdpSocket::connect(page_ws_url) else {
@@ -961,7 +1002,7 @@ fn handle_page_step(
         let Some(creds) = creds else {
             if silent {
                 let first = state.idp_seen_without_creds_at.get_or_insert_with(Instant::now);
-                if first.elapsed() > Duration::from_millis(1200) {
+                if first.elapsed() > Duration::from_millis(1800) {
                     return PageAction::NeedsInteractive;
                 }
             }
@@ -969,7 +1010,8 @@ fn handle_page_step(
         };
 
         if !state.submitted_idp {
-            let Ok(user_json) = serde_json::to_string(&creds.username) else {
+            let short_user = dmu_short_username(&creds.username);
+            let Ok(user_json) = serde_json::to_string(&short_user) else {
                 return PageAction::Continue;
             };
             let Ok(pass_json) = serde_json::to_string(&creds.password) else {
@@ -1003,16 +1045,16 @@ fn handle_page_step(
                 state.submitted_at = Some(Instant::now());
             }
         } else if let Some(at) = state.submitted_at
-            && at.elapsed() > Duration::from_secs(3)
+            && at.elapsed() > Duration::from_secs(5)
         {
-            // Still on idpedir.dmu.ac.uk after submitting: check if it reloaded with an error
-            // (wrong password). Never resubmit to avoid locking out the user's DMU account.
+            // Still on idpedir.dmu.ac.uk after submitting: only flag invalid credentials when
+            // an actual error message is rendered. Never resubmit to avoid locking out the account.
             let js = r#"(() => {
+                if (document.readyState === 'loading') return 'waiting';
                 const text = (document.body && document.body.innerText || '').toLowerCase();
-                const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied');
+                const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied') || text.includes('locked');
                 const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
                 if (hasError && p) return 'invalid';
-                if (p && p.value === '') return 'invalid';
                 return 'waiting';
             })()"#;
             if silent
@@ -1033,8 +1075,16 @@ fn handle_page_step(
 
         let click_kmsi = !state.clicked_kmsi;
         let click_tile = !state.clicked_account_tile;
+        let fill_email = !state.submitted_ms_email && creds.is_some();
+        let fill_pass = !state.submitted_ms_pass && creds.is_some();
         let user_hint = creds
-            .map(|c| serde_json::to_string(&c.username).unwrap_or_else(|_| "\"\"".into()))
+            .map(|c| serde_json::to_string(&dmu_short_username(&c.username)).unwrap_or_else(|_| "\"\"".into()))
+            .unwrap_or_else(|| "\"\"".into());
+        let upn_json = creds
+            .map(|c| serde_json::to_string(&dmu_microsoft_upn(&c.username)).unwrap_or_else(|_| "\"\"".into()))
+            .unwrap_or_else(|| "\"\"".into());
+        let pass_json = creds
+            .map(|c| serde_json::to_string(&c.password).unwrap_or_else(|_| "\"\"".into()))
             .unwrap_or_else(|| "\"\"".into());
 
         let js = format!(
@@ -1058,13 +1108,41 @@ fn handle_page_step(
                     return 'mfa';
                 }}
 
-                // 3. Account picker tile (if shown).
+                // 3. Account picker tile (match saved username, or auto-pick the sole signed-in account).
                 if ({click_tile}) {{
-                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id]'));
+                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id]'))
+                        .filter(t => t.id !== 'otherTile' && !(t.innerText || '').toLowerCase().includes('use another account') && t.offsetParent !== null);
                     const hint = ({user_hint}).toLowerCase();
-                    if (hint) {{
-                        const match = tiles.find(t => (t.innerText || '').toLowerCase().includes(hint));
-                        if (match) {{ match.click(); return 'tile-clicked'; }}
+                    let match = hint ? tiles.find(t => (t.innerText || '').toLowerCase().includes(hint)) : null;
+                    if (!match && tiles.length === 1) {{
+                        match = tiles[0];
+                    }}
+                    if (match) {{ match.click(); return 'tile-clicked'; }}
+                }}
+
+                // 4. Microsoft email / UPN input (#i0116)
+                if ({fill_email}) {{
+                    const email = document.querySelector('#i0116, input[name="loginfmt"]');
+                    if (email && email.offsetParent !== null && yesBtn) {{
+                        email.focus();
+                        email.value = {upn_json};
+                        email.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        email.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        yesBtn.click();
+                        return 'email-submitted';
+                    }}
+                }}
+
+                // 5. Microsoft password input (#i0118) if not redirected to idpedir
+                if ({fill_pass}) {{
+                    const pass = document.querySelector('#i0118, input[name="passwd"]');
+                    if (pass && pass.offsetParent !== null && yesBtn) {{
+                        pass.focus();
+                        pass.value = {pass_json};
+                        pass.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        pass.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        yesBtn.click();
+                        return 'pass-submitted';
                     }}
                 }}
 
@@ -1079,6 +1157,12 @@ fn handle_page_step(
                 }
                 Some("tile-clicked") => {
                     state.clicked_account_tile = true;
+                }
+                Some("email-submitted") => {
+                    state.submitted_ms_email = true;
+                }
+                Some("pass-submitted") => {
+                    state.submitted_ms_pass = true;
                 }
                 Some("mfa") if silent => {
                     return PageAction::NeedsInteractive;
@@ -1378,6 +1462,20 @@ impl CdpSocket {
         Ok(serde_json::from_value(cookies)?)
     }
 
+    fn delete_learningzone_session_cookies(&mut self, req_id: &mut u64) -> Result<()> {
+        for name in ["d2lSessionVal", "d2lSecureSessionVal"] {
+            let _ = self.call_with_params(
+                req_id,
+                "Network.deleteCookies",
+                Some(serde_json::json!({
+                    "name": name,
+                    "url": "https://learningzone.dmu.ac.uk"
+                })),
+            );
+        }
+        Ok(())
+    }
+
     fn close_browser(&mut self, req_id: &mut u64) -> Result<()> {
         let _ = self.call(req_id, "Browser.close");
         Ok(())
@@ -1440,5 +1538,16 @@ mod tests {
         assert!(encoded.bytes().all(|b| b.is_ascii_hexdigit()));
         let decoded = hex_decode(&encoded).unwrap();
         assert_eq!(decoded, raw.as_bytes());
+    }
+
+    #[test]
+    fn normalizes_dmu_short_username_and_microsoft_upn() {
+        assert_eq!(dmu_short_username("p1234567"), "p1234567");
+        assert_eq!(dmu_short_username(" p1234567@my365.dmu.ac.uk "), "p1234567");
+        assert_eq!(dmu_microsoft_upn("p1234567"), "p1234567@my365.dmu.ac.uk");
+        assert_eq!(
+            dmu_microsoft_upn("p1234567@my365.dmu.ac.uk"),
+            "p1234567@my365.dmu.ac.uk"
+        );
     }
 }

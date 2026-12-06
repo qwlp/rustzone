@@ -1614,13 +1614,13 @@ impl RustZone {
         let next = if delta == 0.0 {
             1.0
         } else {
-            (old_zoom + delta).clamp(0.6, 3.0)
+            (old_zoom + delta).clamp(0.6, 3.5)
         };
-        if (next - old_zoom).abs() < 0.008 {
+        if (next - old_zoom).abs() < 0.0005 {
             return;
         }
         // Keep the document point under the cursor / pinch midpoint pinned in place.
-        if let Ok(guard) = prev.scroll_pos.lock() {
+        if let Ok(mut guard) = prev.scroll_pos.lock() {
             let (offset, viewport) = *guard;
             let (ax, ay) = anchor.unwrap_or((viewport[0] * 0.5, viewport[1] * 0.5));
             let is_narrow = cfg!(target_os = "android") || (viewport[0] > 0.0 && viewport[0] < 868.0);
@@ -1636,9 +1636,13 @@ impl RustZone {
             let ratio = new_w / old_w;
             let old_left = ((viewport[0] - old_w) * 0.5).max(pad_x);
             let new_left = ((viewport[0] - new_w) * 0.5).max(pad_x);
+            let new_content_w = (new_w + pad_x * 2.0).max(viewport[0]);
+            let max_x = (new_content_w - viewport[0]).max(0.0);
             let page_x = offset[0] + ax - old_left;
-            let new_x = (new_left + page_x * ratio - ax).max(0.0);
+            let new_x = (new_left + page_x * ratio - ax).clamp(0.0, max_x);
             let new_y = ((offset[1] + ay - pad_y) * ratio + pad_y - ay).max(0.0);
+            // Immediately sync cached scroll_pos so rapid 120Hz pinch frames don't fight each other.
+            *guard = ([new_x, new_y], viewport);
             tx.scroll_to_instant("scroll/preview", new_x, new_y);
         }
 
@@ -2591,7 +2595,11 @@ impl RustZone {
                         prev.office = office;
                         prev.total_pages = total_pages;
                         if total_pages > 0 {
-                            prev.page_label.set(format!("Page 1 / {total_pages}"));
+                            prev.page_label.set(if cfg!(target_os = "android") {
+                                format!("1 / {total_pages}")
+                            } else {
+                                format!("Page 1 / {total_pages}")
+                            });
                         }
                         prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
                         prev.page_layouts = layouts;
@@ -3859,7 +3867,7 @@ impl RustZone {
         } else if self.reader.is_some() {
             ("body/reader", self.reader_view())
         } else if self.assignment.is_some() {
-            ("body/assignment", self.assignment_view())
+            ("body/assignment", self.assignment_view(is_mobile))
         } else {
             match self.view {
                 View::Courses => ("body/courses", self.dashboard(viewport_w)),
@@ -3898,7 +3906,65 @@ impl RustZone {
             } else {
                 format!("Update to v{}", info.version)
             };
-            root = root.child(
+            let banner = if is_mobile {
+                col()
+                    .key("app/update-banner")
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .fill(tint(p.accent, 0x22))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], tint(p.accent, 0x44))
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(icon("download", 14.0, rgb(p.accent)))
+                                    .child(
+                                        text(format!("RustZone v{} is available", info.version))
+                                            .font(font_ui(12.5, 600.0))
+                                            .color(rgb(p.foreground))
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                icon_button("update/dismiss", "close", "Dismiss").on_press(
+                                    |s: &mut RustZone| {
+                                        s.update_dismissed = true;
+                                    },
+                                ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                ui::button_accent("update/install", update_label)
+                                    .grow(1.0)
+                                    .justify_center()
+                                    .on_press(|s: &mut RustZone| s.install_available_update()),
+                            )
+                            .child(
+                                ui::button_icon("update/notes", "external", "Notes").on_press(
+                                    move |_: &mut RustZone| {
+                                        let _ = platform::open_target(&release_url);
+                                    },
+                                ),
+                            ),
+                    )
+            } else {
                 row()
                     .key("app/update-banner")
                     .w_full()
@@ -3913,6 +3979,7 @@ impl RustZone {
                         row()
                             .items_center()
                             .gap(8.0)
+                            .grow(1.0)
                             .min_w(0.0)
                             .child(icon("download", 14.0, rgb(p.accent)))
                             .child(
@@ -3948,8 +4015,9 @@ impl RustZone {
                                     },
                                 ),
                             ),
-                    ),
-            );
+                    )
+            };
+            root = root.child(banner);
         }
 
         let body_bottom_pad = if show_mobile_nav || self.status_message.is_some() {
