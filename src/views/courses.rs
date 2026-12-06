@@ -955,30 +955,58 @@ impl RustZone {
                     .error
                     .clone()
                     .unwrap_or_else(|| "Sign in to DMU LearningZone to load your courses.".into());
+                let sign_in_label = if cfg!(target_os = "android") {
+                    "Sign in with DMU SSO"
+                } else {
+                    "Sign in with Browser"
+                };
+                let actions = if is_narrow {
+                    col()
+                        .w_full()
+                        .max_w(280.0)
+                        .gap(10.0)
+                        .child(
+                            button_accent("courses/sign-in", sign_in_label)
+                                .w_full()
+                                .justify_center()
+                                .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                        )
+                        .child(
+                            button("courses/paste-cookie", "Paste Session Cookie")
+                                .w_full()
+                                .justify_center()
+                                .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                        )
+                } else {
+                    row()
+                        .gap(10.0)
+                        .child(
+                            button_accent("courses/sign-in", sign_in_label)
+                                .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                        )
+                        .child(
+                            button("courses/paste-cookie", "Paste Session Cookie")
+                                .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                        )
+                };
                 col()
                     .w_full()
-                    .py(48.0)
-                    .center()
-                    .gap(14.0)
+                    .px(16.0)
+                    .py(40.0)
+                    .items_center()
+                    .gap(16.0)
                     .child(icon("lock", 28.0, rgb(p.muted)))
                     .child(
-                        text(err_text)
-                            .font(font_ui(13.5, 400.0))
-                            .color(rgb(p.muted))
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .gap(10.0)
+                        el().w_full()
+                            .max_w(420.0)
                             .child(
-                                button_accent("courses/sign-in", "Sign in with Browser")
-                                    .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                            )
-                            .child(
-                                button("courses/paste-cookie", "Paste Session Cookie")
-                                    .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                                text(err_text)
+                                    .font(font_ui(13.5, 400.0))
+                                    .color(rgb(p.muted))
+                                    .wrap(),
                             ),
                     )
+                    .child(actions)
             }
         } else {
             let list_el = match self.state.course_view_mode {

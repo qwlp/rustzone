@@ -3695,7 +3695,7 @@ impl RustZone {
         } else {
             match self.view {
                 View::Courses => ("body/courses", self.dashboard(viewport_w)),
-                View::Deadlines => ("body/deadlines", self.deadlines_view()),
+                View::Deadlines => ("body/deadlines", self.deadlines_view(is_mobile)),
                 View::Announcements => ("body/announcements", self.announcements_view()),
                 View::Grades => ("body/grades", self.all_grades_view()),
                 View::Course => ("body/course", self.course_view()),
@@ -3754,26 +3754,44 @@ impl RustZone {
             root = root.child(self.mobile_bottom_nav());
         }
 
-        // Modals & Overlays (with frosted backdrop + spring pop!)
+        // Modals & Overlays (with frosted backdrop + spring pop, respecting safe areas & keyboard)
         let mut shell = el().key("app/shell").w_full().h_full().child(root);
+        let has_modal = self.palette_open
+            || self.settings_modal
+            || self.cookie_modal
+            || self.note_editor.is_some()
+            || self.help_open
+            || self.onboarding_open;
 
-        if self.palette_open {
-            shell = shell.child(self.palette_modal());
-        }
-        if self.settings_modal {
-            shell = shell.child(self.settings_modal());
-        }
-        if self.cookie_modal {
-            shell = shell.child(self.cookie_modal());
-        }
-        if self.note_editor.is_some() {
-            shell = shell.child(self.note_modal());
-        }
-        if self.help_open {
-            shell = shell.child(self.help_modal());
-        }
-        if self.onboarding_open {
-            shell = shell.child(self.onboarding_modal());
+        if has_modal {
+            let mut modal_layer = el()
+                .key("app/modal-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pt(safe_top)
+                .pr(safe_right)
+                .pb(bottom_inset)
+                .pl(safe_left);
+            if self.palette_open {
+                modal_layer = modal_layer.child(self.palette_modal());
+            }
+            if self.settings_modal {
+                modal_layer = modal_layer.child(self.settings_modal(is_mobile));
+            }
+            if self.cookie_modal {
+                modal_layer = modal_layer.child(self.cookie_modal(is_mobile));
+            }
+            if self.note_editor.is_some() {
+                modal_layer = modal_layer.child(self.note_modal());
+            }
+            if self.help_open {
+                modal_layer = modal_layer.child(self.help_modal());
+            }
+            if self.onboarding_open {
+                modal_layer = modal_layer.child(self.onboarding_modal());
+            }
+            shell = shell.child(modal_layer);
         }
         if let Some(lightbox) = self.image_lightbox() {
             shell = shell.child(lightbox);

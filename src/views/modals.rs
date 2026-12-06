@@ -201,7 +201,7 @@ impl RustZone {
         modal_backdrop("modal/palette", |s| s.palette_open = false, card)
     }
 
-    pub fn settings_modal(&self) -> El {
+    pub fn settings_modal(&self, is_mobile: bool) -> El {
         let p = palette();
         let tab = self.settings_tab;
 
@@ -327,12 +327,13 @@ impl RustZone {
                     ));
                 }
 
+                let theme_cols = if is_mobile { 2 } else { 3 };
                 let mut builtin_grid = col().w_full().gap(8.0);
                 let mut iter = builtin_tiles.into_iter();
                 loop {
                     let mut r = row().w_full().gap(8.0);
                     let mut count = 0;
-                    for _ in 0..3 {
+                    for _ in 0..theme_cols {
                         if let Some(tile) = iter.next() {
                             r = r.child(tile);
                             count += 1;
@@ -341,7 +342,7 @@ impl RustZone {
                     if count == 0 {
                         break;
                     }
-                    for _ in count..3 {
+                    for _ in count..theme_cols {
                         r = r.child(el().grow(1.0).min_w(0.0));
                     }
                     builtin_grid = builtin_grid.child(r);
@@ -352,7 +353,7 @@ impl RustZone {
                     self.available_themes.iter().filter(|e| !e.builtin).collect();
                 let omarchy_section = if !omarchy_entries.is_empty() {
                     let mut grid = col().w_full().gap(8.0);
-                    for chunk in omarchy_entries.chunks(3) {
+                    for chunk in omarchy_entries.chunks(theme_cols) {
                         let mut r = row().w_full().gap(8.0);
                         for entry in chunk {
                             let active = self.state.theme_override.as_deref()
@@ -367,7 +368,7 @@ impl RustZone {
                                 Some(entry.name.clone()),
                             ));
                         }
-                        for _ in chunk.len()..3 {
+                        for _ in chunk.len()..theme_cols {
                             r = r.child(el().grow(1.0).min_w(0.0));
                         }
                         grid = grid.child(r);
@@ -410,7 +411,9 @@ impl RustZone {
                         .child(motion::interactive(
                             row()
                                 .key("settings/font-dropdown-trigger")
-                                .w(260.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .max_w(260.0)
                                 .px(11.0)
                                 .py(7.0)
                                 .items_center()
@@ -664,119 +667,176 @@ impl RustZone {
             }
             1 => {
                 // ── Account Tab ──────────────────────────────────────────────
-                col()
-                    .w_full()
-                    .padding(20.0)
-                    .gap(14.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(7.0)
-                                    .child(icon("key", 14.5, rgb(p.accent)))
-                                    .child(
-                                        text("DMU Auto Sign-in")
-                                            .font(font_ui(13.5, 600.0))
-                                            .color(rgb(p.foreground)),
-                                    ),
-                            )
-                            .child(pill(
-                                if self.has_saved_credentials {
-                                    "Saved"
-                                } else {
-                                    "Not saved"
-                                },
-                                if self.has_saved_credentials {
-                                    p.green
-                                } else {
-                                    p.muted
-                                },
-                            )),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(10.0)
-                            .child(
-                                el().grow(1.0)
-                                    .px(10.0)
-                                    .py(8.0)
-                                    .radius(r_sm())
-                                    .fill(rgb(p.background))
-                                    .border(1.0, divider_color())
-                                    .child(
-                                        text_input(&self.cred_username_edit, font_ui(13.0, 400.0))
-                                            .key("settings/username")
-                                            .label("DMU username")
-                                            .single_line()
-                                            .w_full()
-                                            .color(rgb(p.foreground))
-                                            .placeholder("Username (e.g. p1234567)", rgb(p.muted))
-                                            .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
-                                    ),
-                            )
-                            .child(
-                                el().grow(1.0)
-                                    .px(10.0)
-                                    .py(8.0)
-                                    .radius(r_sm())
-                                    .fill(rgb(p.background))
-                                    .border(1.0, divider_color())
-                                    .child(
-                                        text_input(&self.cred_password_edit, font_ui(13.0, 400.0))
-                                            .key("settings/password")
-                                            .label("DMU password")
-                                            .single_line()
-                                            .secure()
-                                            .w_full()
-                                            .color(rgb(p.foreground))
-                                            .placeholder("Password", rgb(p.muted))
-                                            .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .child(
-                                        button_accent("settings/save-creds", "Save")
-                                            .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
-                                    )
-                                    .child(
-                                        button("settings/clear-creds", "Clear")
-                                            .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .child(
-                                        button_icon(
-                                            "settings/onboarding",
-                                            "star",
-                                            "Setup wizard",
+                if cfg!(target_os = "android") {
+                    col()
+                        .w_full()
+                        .padding(20.0)
+                        .gap(14.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(7.0)
+                                        .child(icon("key", 14.5, rgb(p.accent)))
+                                        .child(
+                                            text("DMU LearningZone Account")
+                                                .font(font_ui(13.5, 600.0))
+                                                .color(rgb(p.foreground)),
+                                        ),
+                                )
+                                .child(pill(
+                                    if self.offline { "Signed out" } else { "Signed in" },
+                                    if self.offline { p.muted } else { p.green },
+                                )),
+                        )
+                        .child(
+                            text("Sign in using the built-in DMU SSO window (supports Microsoft MFA) or paste a session cookie manually.")
+                                .font(font_ui(12.5, 400.0))
+                                .color(rgb(p.muted))
+                                .wrap(),
+                        )
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(10.0)
+                                .child(
+                                    button_accent("settings/browser-login", "Sign in with DMU SSO")
+                                        .w_full()
+                                        .justify_center()
+                                        .on_press(|s: &mut RustZone| {
+                                            s.settings_modal = false;
+                                            s.start_browser_login(false);
+                                        }),
+                                )
+                                .child(
+                                    button("settings/paste-cookie", "Paste Session Cookie")
+                                        .w_full()
+                                        .justify_center()
+                                        .on_press(|s: &mut RustZone| {
+                                            s.settings_modal = false;
+                                            s.cookie_modal = true;
+                                        }),
+                                ),
+                        )
+                } else {
+                    col()
+                        .w_full()
+                        .padding(20.0)
+                        .gap(14.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(7.0)
+                                        .child(icon("key", 14.5, rgb(p.accent)))
+                                        .child(
+                                            text("DMU Auto Sign-in")
+                                                .font(font_ui(13.5, 600.0))
+                                                .color(rgb(p.foreground)),
+                                        ),
+                                )
+                                .child(pill(
+                                    if self.has_saved_credentials {
+                                        "Saved"
+                                    } else {
+                                        "Not saved"
+                                    },
+                                    if self.has_saved_credentials {
+                                        p.green
+                                    } else {
+                                        p.muted
+                                    },
+                                )),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(10.0)
+                                .child(
+                                    el().grow(1.0)
+                                        .px(10.0)
+                                        .py(8.0)
+                                        .radius(r_sm())
+                                        .fill(rgb(p.background))
+                                        .border(1.0, divider_color())
+                                        .child(
+                                            text_input(&self.cred_username_edit, font_ui(13.0, 400.0))
+                                                .key("settings/username")
+                                                .label("DMU username")
+                                                .single_line()
+                                                .w_full()
+                                                .color(rgb(p.foreground))
+                                                .placeholder("Username (e.g. p1234567)", rgb(p.muted))
+                                                .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
+                                        ),
+                                )
+                                .child(
+                                    el().grow(1.0)
+                                        .px(10.0)
+                                        .py(8.0)
+                                        .radius(r_sm())
+                                        .fill(rgb(p.background))
+                                        .border(1.0, divider_color())
+                                        .child(
+                                            text_input(&self.cred_password_edit, font_ui(13.0, 400.0))
+                                                .key("settings/password")
+                                                .label("DMU password")
+                                                .single_line()
+                                                .secure()
+                                                .w_full()
+                                                .color(rgb(p.foreground))
+                                                .placeholder("Password", rgb(p.muted))
+                                                .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .child(
+                                            button_accent("settings/save-creds", "Save")
+                                                .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
                                         )
-                                        .on_press(|s: &mut RustZone| s.open_onboarding()),
-                                    )
-                                    .child(
-                                        button_icon(
-                                            "settings/browser-login",
-                                            "external",
-                                            "Browser sign-in",
+                                        .child(
+                                            button("settings/clear-creds", "Clear")
+                                                .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .child(
+                                            button_icon(
+                                                "settings/onboarding",
+                                                "star",
+                                                "Setup wizard",
+                                            )
+                                            .on_press(|s: &mut RustZone| s.open_onboarding()),
                                         )
-                                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                                    ),
-                            ),
-                    )
+                                        .child(
+                                            button_icon(
+                                                "settings/browser-login",
+                                                "external",
+                                                "Browser sign-in",
+                                            )
+                                            .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                                        ),
+                                ),
+                        )
+                }
             }
             _ => {
                 // ── Storage Tab ──────────────────────────────────────────────
@@ -861,6 +921,75 @@ impl RustZone {
             }
         };
 
+        let settings_header = if is_mobile {
+            col()
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(icon("settings", 16.0, rgb(p.accent)))
+                                .child(
+                                    text("Settings")
+                                        .font(font_ui(15.5, 700.0))
+                                        .color(rgb(p.foreground)),
+                                ),
+                        )
+                        .child(
+                            icon_button("settings/close", "close", "Close (Esc)")
+                                .on_press(|s: &mut RustZone| s.settings_modal = false),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(tab_btn(0, "star", "Appearance"))
+                        .child(tab_btn(1, "key", "Account"))
+                        .child(tab_btn(2, "layers", "Storage")),
+                )
+        } else {
+            row()
+                .w_full()
+                .px(20.0)
+                .py(13.0)
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon("settings", 16.0, rgb(p.accent)))
+                        .child(
+                            text("Settings")
+                                .font(font_ui(15.5, 700.0))
+                                .color(rgb(p.foreground)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(4.0)
+                        .child(tab_btn(0, "star", "Appearance"))
+                        .child(tab_btn(1, "key", "Account"))
+                        .child(tab_btn(2, "layers", "Storage")),
+                )
+                .child(
+                    icon_button("settings/close", "close", "Close (Esc)")
+                        .on_press(|s: &mut RustZone| s.settings_modal = false),
+                )
+        };
+
         let card = col()
             .key("modal/settings-card")
             .w_full()
@@ -874,38 +1003,7 @@ impl RustZone {
             .box_shadow(modal_shadow())
             .transition(motion::modal_transition())
             .transition_motion(motion::POP, motion::SNAPPY)
-            .child(
-                row()
-                    .w_full()
-                    .px(20.0)
-                    .py(13.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(8.0)
-                            .child(icon("settings", 16.0, rgb(p.accent)))
-                            .child(
-                                text("Settings")
-                                    .font(font_ui(15.5, 700.0))
-                                    .color(rgb(p.foreground)),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(4.0)
-                            .child(tab_btn(0, "star", "Appearance"))
-                            .child(tab_btn(1, "key", "Account"))
-                            .child(tab_btn(2, "layers", "Storage")),
-                    )
-                    .child(
-                        icon_button("settings/close", "close", "Close (Esc)")
-                            .on_press(|s: &mut RustZone| s.settings_modal = false),
-                    ),
-            )
+            .child(settings_header)
             .child(h_divider())
             .child(
                 col()
@@ -920,30 +1018,56 @@ impl RustZone {
         modal_backdrop("modal/settings", |s| s.settings_modal = false, card)
     }
 
-    pub fn cookie_modal(&self) -> El {
+    pub fn cookie_modal(&self, is_mobile: bool) -> El {
         let p = palette();
+        let sign_in_label = if cfg!(target_os = "android") {
+            "Sign in with DMU SSO"
+        } else {
+            "Sign in with Browser"
+        };
+        let actions = if is_mobile {
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    button_accent("cookie/browser", sign_in_label)
+                        .w_full()
+                        .justify_center()
+                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                )
+                .child(
+                    button_icon("cookie/paste", "clipboard", "Paste Cookie from Clipboard")
+                        .w_full()
+                        .justify_center()
+                        .on_press(|s: &mut RustZone| s.paste_cookie_from_clipboard()),
+                )
+        } else {
+            row()
+                .gap(10.0)
+                .child(
+                    button_accent("cookie/browser", sign_in_label)
+                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                )
+                .child(
+                    button_icon("cookie/paste", "clipboard", "Paste Cookie from Clipboard")
+                        .on_press(|s: &mut RustZone| s.paste_cookie_from_clipboard()),
+                )
+        };
         let mut content = col()
             .w_full()
             .padding(20.0)
             .gap(14.0)
             .child(
-                text("Sign in to DMU LearningZone with the browser popup, or paste a copied Cookie header from your clipboard.")
-                    .font(font_ui(13.0, 400.0))
-                    .color(rgb(p.muted))
-                    .wrap(),
+                text(if cfg!(target_os = "android") {
+                    "Sign in to DMU LearningZone using the built-in SSO window, or paste a copied Cookie header from your clipboard."
+                } else {
+                    "Sign in to DMU LearningZone with the browser popup, or paste a copied Cookie header from your clipboard."
+                })
+                .font(font_ui(13.0, 400.0))
+                .color(rgb(p.muted))
+                .wrap(),
             )
-            .child(
-                row()
-                    .gap(10.0)
-                    .child(
-                        button_accent("cookie/browser", "Sign in with Browser")
-                            .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                    )
-                    .child(
-                        button_icon("cookie/paste", "clipboard", "Paste Cookie from Clipboard")
-                            .on_press(|s: &mut RustZone| s.paste_cookie_from_clipboard()),
-                    ),
-            );
+            .child(actions);
 
         if let Some(err) = &self.cookie_modal_error {
             content = content.child(

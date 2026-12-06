@@ -863,10 +863,14 @@ pub fn private_dir(path: &Path) -> Result<()> {
 impl Client {
     pub fn connect(cookie_file: &Path) -> Result<Self> {
         let raw = fs::read_to_string(cookie_file).with_context(|| {
-            format!(
-                "Cannot read session file {}. Click the key icon to paste your LearningZone cookie, or use --cookie PATH.",
-                cookie_file.display()
-            )
+            if cfg!(target_os = "android") {
+                "Sign in to DMU LearningZone to load your courses.".to_owned()
+            } else {
+                format!(
+                    "Cannot read session file {}. Click the key icon to paste your LearningZone cookie, or use --cookie PATH.",
+                    cookie_file.display()
+                )
+            }
         })?;
         let raw = raw.trim();
         let cookie = if raw

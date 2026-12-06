@@ -266,7 +266,7 @@ impl RustZone {
         )
     }
 
-    pub fn deadlines_view(&self) -> El {
+    pub fn deadlines_view(&self, is_mobile: bool) -> El {
         let p = palette();
         let now = now_unix_secs();
         let q = self.query().trim().to_lowercase();
@@ -350,70 +350,78 @@ impl RustZone {
             )
         };
 
-        let header = row()
-            .w_full()
-            .items_center()
-            .justify_between()
+        let title_block = col()
+            .gap(4.0)
             .child(
-                col()
-                    .gap(4.0)
-                    .child(
-                        text("Deadlines")
-                            .font(font_ui(22.0, 700.0))
-                            .color(rgb(p.foreground)),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(14.0)
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .help("Upcoming")
-                                    .child(icon("calendar", 12.5, rgb(p.accent)))
-                                    .child(caption(format!("{}", upcoming.len()))),
-                            )
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .help("Past")
-                                    .child(icon("clock", 12.5, rgb(p.muted)))
-                                    .child(caption(format!("{}", past.len()))),
-                            )
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .help("Undated / other")
-                                    .child(icon("layers", 12.5, rgb(p.muted)))
-                                    .child(caption(format!("{}", other.len()))),
-                            ),
-                    ),
+                text("Deadlines")
+                    .font(font_ui(if is_mobile { 20.0 } else { 22.0 }, 700.0))
+                    .color(rgb(p.foreground)),
             )
             .child(
                 row()
                     .items_center()
-                    .gap(6.0)
-                    .child(filter_pill("dl/all", "grid", "All", DeadlineFilter::All))
-                    .child(filter_pill(
-                        "dl/assign",
-                        "file_text",
-                        "Assignments",
-                        DeadlineFilter::Assignments,
-                    ))
-                    .child(filter_pill(
-                        "dl/quiz",
-                        "clipboard-check",
-                        "Quizzes",
-                        DeadlineFilter::Quizzes,
-                    ))
+                    .gap(14.0)
                     .child(
-                        icon_button("dl/export", "download", "Export .ics")
-                            .on_press(|s: &mut RustZone| s.export_deadlines_ics()),
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .help("Upcoming")
+                            .child(icon("calendar", 12.5, rgb(p.accent)))
+                            .child(caption(format!("{}", upcoming.len()))),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .help("Past")
+                            .child(icon("clock", 12.5, rgb(p.muted)))
+                            .child(caption(format!("{}", past.len()))),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .help("Undated / other")
+                            .child(icon("layers", 12.5, rgb(p.muted)))
+                            .child(caption(format!("{}", other.len()))),
                     ),
             );
+
+        let filters_row = row()
+            .items_center()
+            .gap(6.0)
+            .child(filter_pill("dl/all", "grid", "All", DeadlineFilter::All))
+            .child(filter_pill(
+                "dl/assign",
+                "file_text",
+                if is_mobile { "Tasks" } else { "Assignments" },
+                DeadlineFilter::Assignments,
+            ))
+            .child(filter_pill(
+                "dl/quiz",
+                "clipboard-check",
+                "Quizzes",
+                DeadlineFilter::Quizzes,
+            ))
+            .child(
+                icon_button("dl/export", "download", "Export .ics")
+                    .on_press(|s: &mut RustZone| s.export_deadlines_ics()),
+            );
+
+        let header = if is_mobile {
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(title_block)
+                .child(filters_row)
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(title_block)
+                .child(filters_row)
+        };
 
         let mut sections = col().w_full().gap(18.0);
 

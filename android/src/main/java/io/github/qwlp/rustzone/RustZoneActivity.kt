@@ -14,8 +14,12 @@ import dev.rune.RuneActivity
 class RustZoneActivity : RuneActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // Load the native library and attach RustZoneBridge BEFORE super.onCreate(),
+        // because RuneActivity.onCreate() creates RuneView and starts RustZone's init_state()
+        // which immediately resolves filesDir / cacheDir / cookie path.
+        System.loadLibrary(nativeLibraryName())
         RustZoneBridge.attach(this)
+        super.onCreate(savedInstanceState)
     }
 
     override fun onResume() {

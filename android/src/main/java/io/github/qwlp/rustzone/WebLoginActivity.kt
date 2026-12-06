@@ -56,8 +56,17 @@ class WebLoginActivity : Activity() {
         val title = TextView(this).apply {
             text = "Sign in to LearningZone"
             setTextColor(Color.parseColor("#E4E4EF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val doneBtn = Button(this).apply {
+            text = "Done"
+            setTextColor(Color.parseColor("#73D936"))
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener {
+                tryFinishWithCurrentCookies(showErrorIfMissing = true)
+            }
         }
 
         val cancelBtn = Button(this).apply {
@@ -70,6 +79,7 @@ class WebLoginActivity : Activity() {
         }
 
         header.addView(title)
+        header.addView(doneBtn)
         header.addView(cancelBtn)
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -105,6 +115,13 @@ class WebLoginActivity : Activity() {
                 return false
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (url != null) {
+                    checkCookiesForUrl(url)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url != null) {
@@ -129,16 +146,27 @@ class WebLoginActivity : Activity() {
             return
         }
 
+        tryFinishWithCurrentCookies(showErrorIfMissing = false)
+    }
+
+    private fun tryFinishWithCurrentCookies(showErrorIfMissing: Boolean) {
+        if (completed) return
         val cookieManager = CookieManager.getInstance()
         cookieManager.flush()
-        val raw = cookieManager.getCookie(LEARNINGZONE_ORIGIN) ?: return
+        val raw = cookieManager.getCookie(LEARNINGZONE_ORIGIN).orEmpty().trim()
         if (raw.contains("d2lSessionVal=") && raw.contains("d2lSecureSessionVal=")) {
             completed = true
             val result = Intent().apply {
-                putExtra(EXTRA_COOKIE, raw.trim())
+                putExtra(EXTRA_COOKIE, raw)
             }
             setResult(RESULT_OK, result)
             finish()
+        } else if (showErrorIfMissing) {
+            android.widget.Toast.makeText(
+                this,
+                "Finish signing in to LearningZone first.",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 

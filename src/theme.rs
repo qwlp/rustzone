@@ -49,7 +49,30 @@ impl Default for Theme {
         {
             Self::macos_dark()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        {
+            Self {
+                background: 0x161618,
+                panel: 0x1f1f23,
+                sidebar: 0x111113,
+                raised: 0x28282d,
+                foreground: 0xededf2,
+                muted: 0x9b9ba6,
+                accent: 0xffd60a,
+                selection: 0x3a3a44,
+                border: 0x2e2e36,
+                red: 0xf43841,
+                green: 0x73d936,
+                yellow: 0xffd60a,
+                blue: 0x569cd6,
+                purple: 0xc586c0,
+                radius: 10.0,
+                font: "sans-serif".into(),
+                prose_font: "sans-serif".into(),
+                font_size: DEFAULT_TEXT_SIZE,
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
         {
             Self {
                 background: 0x181818,
@@ -618,7 +641,18 @@ impl Theme {
             }
         };
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        let mut theme = {
+            let mut t = theme_override
+                .and_then(builtin_theme)
+                .unwrap_or_else(Self::default);
+            t.font = "sans-serif".into();
+            t.prose_font = "sans-serif".into();
+            t.radius = 10.0;
+            t
+        };
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
         let mut theme = {
             let mut t = if let Some(name) = theme_override
                 && let Some(built) = builtin_theme(name)
@@ -666,13 +700,17 @@ impl Theme {
             theme.font = f.to_owned();
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
             theme.font_size = font_size_override
-                .unwrap_or(DEFAULT_TEXT_SIZE)
+                .unwrap_or(if cfg!(target_os = "android") {
+                    15.0
+                } else {
+                    DEFAULT_TEXT_SIZE
+                })
                 .clamp(12.0, 22.0);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
         {
             theme.font_size = font_size_override
                 .unwrap_or_else(detect_omarchy_font_size)
