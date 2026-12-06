@@ -282,6 +282,8 @@ pub struct SubmissionFile {
     pub file_id: u64,
     pub file_name: String,
     pub size: u64,
+    #[serde(default)]
+    pub download_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -318,14 +320,46 @@ pub struct AssignmentDetail {
 }
 
 impl AssignmentDetail {
+    fn format_score(score: f64, denominator: Option<f64>) -> String {
+        fn fmt_num(n: f64) -> String {
+            if (n - n.round()).abs() < 1e-6 {
+                format!("{}", n.round() as i64)
+            } else {
+                format!("{n:.1}")
+            }
+        }
+        match denominator.filter(|&d| d > 0.0) {
+            Some(den) => format!("{} / {}", fmt_num(score), fmt_num(den)),
+            None => format!("{score:.1}"),
+        }
+    }
+
     fn read_feedback(&mut self, entry: &serde_json::Value, version: &str) {
         let Some(feedback) = entry.get("Feedback").filter(|v| !v.is_null()) else {
             return;
         };
+        let entity = &entry["Entity"];
+        self.read_feedback_object(
+            feedback,
+            entity["EntityType"].as_str(),
+            entity["EntityId"].as_u64(),
+            version,
+            None,
+        );
+    }
+
+    fn read_feedback_object(
+        &mut self,
+        feedback: &serde_json::Value,
+        entity_type: Option<&str>,
+        entity_id: Option<u64>,
+        version: &str,
+        score_denominator: Option<f64>,
+    ) {
         self.score = feedback
             .get("Score")
             .and_then(|v| v.as_f64())
-            .map(|s| format!("{s:.1}"));
+            .map(|s| Self::format_score(s, score_denominator));
         let rich_text = &feedback["Feedback"];
         let text = rich_text["Text"].as_str().unwrap_or_default().trim();
         let text = if text.is_empty() {
@@ -338,9 +372,7 @@ impl AssignmentDetail {
             text.to_owned()
         };
         self.feedback_text = (!text.trim().is_empty()).then_some(text);
-        let entity = &entry["Entity"];
-        if let (Some(entity_id), Some(entity_type)) =
-            (entity["EntityId"].as_u64(), entity["EntityType"].as_str())
+        if let (Some(entity_id), Some(entity_type)) = (entity_id, entity_type)
             && matches!(entity_type, "User" | "Group")
             && let Some(files) = feedback["Files"].as_array()
         {
@@ -626,11 +658,96 @@ pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> Strin
 }
 
 /// Formats an ISO-8601 timestamp (e.g. `2026-11-30T23:59:00.000Z`) as `2026-11-30 23:59`.
+#[cfg(unix)]
+fn format_unix_local(unix_secs: i64) -> Option<String> {
+    #[repr(C)]
+    struct Tm {
+        tm_sec: std::ffi::c_int,
+        tm_min: std::ffi::c_int,
+        tm_hour: std::ffi::c_int,
+        tm_mday: std::ffi::c_int,
+        tm_mon: std::ffi::c_int,
+        tm_year: std::ffi::c_int,
+        tm_wday: std::ffi::c_int,
+        tm_yday: std::ffi::c_int,
+        tm_isdst: std::ffi::c_int,
+        tm_gmtoff: std::ffi::c_long,
+        tm_zone: *const std::ffi::c_char,
+    }
+    unsafe extern "C" {
+        fn localtime_r(timep: *const std::ffi::c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let t = std::ffi::c_long::try_from(unix_secs).ok()?;
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    let ptr = unsafe { localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+    ))
+}
+
+#[cfg(not(unix))]
+fn format_unix_local(_unix_secs: i64) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
+    let shifted = unix_secs + offset_secs;
+    let days = shifted.div_euclid(86_400);
+    let rem = shifted.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
 pub fn format_iso_short(iso: &str) -> String {
     let trimmed = iso.trim();
-    if trimmed.len() >= 16 && trimmed.as_bytes().get(10) == Some(&b'T') {
+    let bytes = trimmed.as_bytes();
+    let is_iso_date = bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+    if is_iso_date && trimmed.len() >= 16 && bytes.get(10) == Some(&b'T') {
+        if let Some(unix) = parse_iso_unix(trimmed)
+            && let Some(local) = format_unix_local(unix)
+        {
+            return local;
+        }
         format!("{} {}", &trimmed[..10], &trimmed[11..16])
-    } else if trimmed.len() >= 10 {
+    } else if is_iso_date {
         trimmed[..10].to_owned()
     } else {
         trimmed.to_owned()
@@ -1173,6 +1290,12 @@ impl Client {
             None => "All submissions are kept".into(),
         };
 
+        let score_denominator = folder
+            .get("Assessment")
+            .and_then(|a| a.get("ScoreDenominator"))
+            .and_then(|v| v.as_f64())
+            .filter(|&d| d > 0.0);
+
         let mut submitted = false;
         let mut feedback = AssignmentDetail {
             id: folder_id,
@@ -1180,12 +1303,23 @@ impl Client {
             ..Default::default()
         };
         let mut submissions = Vec::new();
+        let mut got_mysubmissions = false;
         if let Ok(subs_json) = self.json::<Vec<serde_json::Value>>(&format!(
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
             self.le
         )) && let Some(entry) = subs_json.first()
         {
-            feedback.read_feedback(entry, &self.le);
+            got_mysubmissions = true;
+            if let Some(fb) = entry.get("Feedback").filter(|v| !v.is_null()) {
+                let entity = &entry["Entity"];
+                feedback.read_feedback_object(
+                    fb,
+                    entity["EntityType"].as_str(),
+                    entity["EntityId"].as_u64(),
+                    &self.le,
+                    score_denominator,
+                );
+            }
             if let Some(arr) = entry.get("Submissions").and_then(|v| v.as_array()) {
                 for s in arr {
                     let id = s.get("Id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1214,6 +1348,7 @@ impl Client {
                                     .unwrap_or("file")
                                     .to_owned(),
                                 size: f.get("Size").and_then(|v| v.as_u64()).unwrap_or(0),
+                                download_url: None,
                             });
                         }
                     }
@@ -1227,6 +1362,37 @@ impl Client {
             }
             submitted = !submissions.is_empty()
                 || entry.get("Status").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+        }
+
+        // Brightspace tenants often return 403 Not Authorized on GET .../submissions/mysubmissions/
+        // for students. Fall back to the student submission history page and the student feedback API.
+        if !got_mysubmissions {
+            if let Ok(html) = self.get_text(&format!(
+                "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
+            )) {
+                submissions = parse_submission_history_html(&html);
+            }
+            if let Ok(who) = self.json::<serde_json::Value>(&format!(
+                "/d2l/api/lp/{}/users/whoami",
+                self.lp
+            )) && let Some(uid) = who
+                .get("Identifier")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                && let Ok(fb) = self.json::<serde_json::Value>(&format!(
+                    "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/feedback/user/{uid}",
+                    self.le
+                ))
+            {
+                feedback.read_feedback_object(
+                    &fb,
+                    Some("User"),
+                    Some(uid),
+                    &self.le,
+                    score_denominator,
+                );
+            }
+            submitted = !submissions.is_empty() || feedback.score.is_some();
         }
 
         Ok(AssignmentDetail {
@@ -1457,8 +1623,9 @@ impl Client {
         to_downloads: bool,
     ) -> Result<PathBuf> {
         ensure!(
-            url.starts_with("/d2l/api/le/")
-                && (url.contains("/feedback/") || url.contains("/submissions/")),
+            (url.starts_with("/d2l/api/le/")
+                && (url.contains("/feedback/") || url.contains("/submissions/")))
+                || url.starts_with("/d2l/common/viewFile.d2lfile/"),
             "Unsupported assignment file URL"
         );
         let clean_name = crate::cache::sanitize_name(name, "attachment", 140);
@@ -1560,6 +1727,208 @@ impl Client {
         fs::rename(temp, &target)?;
         Ok(target)
     }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_human_size(text: &str) -> u64 {
+    // Matches Brightspace size suffixes like "(23.27 KB)", "(1.58 MB)", "(512 Bytes)", "(1.2 GB)".
+    let Some(open) = text.rfind('(') else {
+        return 0;
+    };
+    let Some(close) = text[open..].find(')') else {
+        return 0;
+    };
+    let inner = text[open + 1..open + close].trim();
+    let mut parts = inner.split_whitespace();
+    let Some(num_str) = parts.next() else {
+        return 0;
+    };
+    let Ok(num) = num_str.replace(',', "").parse::<f64>() else {
+        return 0;
+    };
+    let unit = parts.next().unwrap_or("").to_ascii_uppercase();
+    let mult = match unit.as_str() {
+        "B" | "BYTE" | "BYTES" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return 0,
+    };
+    (num * mult).round().max(0.0) as u64
+}
+
+/// Parses Brightspace's student submission history HTML page (`/d2l/lms/dropbox/user/folders_history.d2l`)
+/// into `SubmissionRecord`s when `GET .../submissions/mysubmissions/` returns HTTP 403.
+pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord> {
+    use html5ever::{parse_document, tendril::TendrilSink};
+    use markup5ever_rcdom::{Handle, NodeData, RcDom};
+
+    fn elem_name(node: &Handle) -> Option<&str> {
+        match &node.data {
+            NodeData::Element { name, .. } => Some(name.local.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn attr(node: &Handle, key: &str) -> Option<String> {
+        let NodeData::Element { attrs, .. } = &node.data else {
+            return None;
+        };
+        attrs
+            .borrow()
+            .iter()
+            .find(|a| a.name.local.as_ref().eq_ignore_ascii_case(key))
+            .map(|a| a.value.to_string())
+    }
+
+    fn collect_text(node: &Handle, out: &mut String) {
+        match &node.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { .. } | NodeData::Document => {
+                for child in node.children.borrow().iter() {
+                    collect_text(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clean_text(node: &Handle) -> String {
+        let mut raw = String::new();
+        collect_text(node, &mut raw);
+        raw.replace('\u{00a0}', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn find_tables(node: &Handle, out: &mut Vec<Handle>) {
+        if elem_name(node) == Some("table") {
+            out.push(node.clone());
+        }
+        for child in node.children.borrow().iter() {
+            find_tables(child, out);
+        }
+    }
+
+    fn collect_rows(node: &Handle, out: &mut Vec<Handle>) {
+        for child in node.children.borrow().iter() {
+            match elem_name(child) {
+                Some("tr") => out.push(child.clone()),
+                Some("thead" | "tbody" | "tfoot") => collect_rows(child, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn find_links(node: &Handle, out: &mut Vec<(String, String)>) {
+        if elem_name(node) == Some("a")
+            && let Some(href) = attr(node, "href")
+        {
+            out.push((href, clean_text(node)));
+        }
+        for child in node.children.borrow().iter() {
+            find_links(child, out);
+        }
+    }
+
+    let dom = parse_document(RcDom::default(), Default::default()).one(html);
+    let mut tables = Vec::new();
+    find_tables(&dom.document, &mut tables);
+
+    let target = tables.into_iter().find(|t| {
+        attr(t, "summary").is_some_and(|s| s.to_ascii_lowercase().contains("submission"))
+            || clean_text(t).contains("Submission ID")
+    });
+    let Some(table) = target else {
+        return Vec::new();
+    };
+
+    let mut rows = Vec::new();
+    collect_rows(&table, &mut rows);
+
+    let mut submissions: Vec<SubmissionRecord> = Vec::new();
+    for tr in rows {
+        let cells: Vec<Handle> = tr
+            .children
+            .borrow()
+            .iter()
+            .filter(|c| elem_name(c) == Some("td"))
+            .cloned()
+            .collect();
+        if cells.len() < 3 {
+            continue;
+        }
+        let id_str = clean_text(&cells[0]);
+        let date_str = clean_text(&cells[2]);
+        let cell_text = clean_text(&cells[1]);
+        let size = parse_human_size(&cell_text);
+
+        let mut links = Vec::new();
+        find_links(&cells[1], &mut links);
+        let mut files = Vec::new();
+        for (href, label) in links {
+            if !href.starts_with("/d2l/") {
+                continue;
+            }
+            let path_part = href.split('?').next().unwrap_or(&href);
+            let decoded_name = path_part
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(percent_decode)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if label.is_empty() {
+                        "Submitted file".into()
+                    } else {
+                        label
+                    }
+                });
+            files.push(SubmissionFile {
+                file_id: 0,
+                file_name: decoded_name,
+                size,
+                download_url: Some(href),
+            });
+        }
+
+        if let Ok(sub_id) = id_str.parse::<u64>() {
+            submissions.push(SubmissionRecord {
+                id: sub_id,
+                submission_date: (!date_str.is_empty()).then_some(date_str),
+                comment_text: String::new(),
+                files,
+            });
+        } else if !files.is_empty()
+            && let Some(last) = submissions.last_mut()
+        {
+            last.files.extend(files);
+        }
+    }
+
+    submissions
 }
 
 #[cfg(test)]
@@ -1684,9 +2053,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(news[0].title, "Welcome");
+        let formatted_news_date = format_iso_short(news[0].start_date.as_deref().unwrap());
+        assert_eq!(formatted_news_date.len(), 16);
         assert_eq!(
-            format_iso_short(news[0].start_date.as_deref().unwrap()),
+            format_unix_with_offset(
+                parse_iso_unix(news[0].start_date.as_deref().unwrap()).unwrap(),
+                0,
+            ),
             "2026-10-01 09:00"
+        );
+        assert_eq!(
+            format_unix_with_offset(
+                parse_iso_unix(news[0].start_date.as_deref().unwrap()).unwrap(),
+                7 * 3600,
+            ),
+            "2026-10-01 16:00"
         );
 
         let grades: Vec<GradeValue> = serde_json::from_str(
@@ -1744,5 +2125,62 @@ mod tests {
         assert!(ics.contains("SUMMARY:[ASSIGNMENT] Essay\\, Part 1 — Algorithms"));
         assert!(ics.contains("TRIGGER:-PT24H"));
         assert!(!ics.contains("Open Exercise"));
+    }
+
+    #[test]
+    fn parses_submission_history_html_and_preserves_human_dates() {
+        let html = r#"
+            <table id="z_e" summary="List of file submissions for the selected assignments">
+              <tr><th>Submission ID</th><th>Submission(s)</th><th>Date Submitted</th></tr>
+              <tr>
+                <td><label>861098</label></td>
+                <td><span class="dfl"><a href="/d2l/common/viewFile.d2lfile/Database/MTc2/Assessment%20Checklist.docx?ou=1548002"><span>Assessment Checklist.docx</span></a><span>&nbsp;(23.27 KB)</span></span></td>
+                <td><label>09 November 2026 7:19 PM</label></td>
+              </tr>
+              <tr>
+                <td><label>860391</label></td>
+                <td><span class="dfl"><a href="/d2l/common/viewFile.d2lfile/Database/MTc3/CTEC2710Assignment.zip?ou=1548002"><span>CTEC2710Assignment.zip</span></a><span>&nbsp;(88.7 KB)</span></span></td>
+                <td><label>08 November 2026 2:59 PM</label></td>
+              </tr>
+              <tr>
+                <td>&nbsp;</td>
+                <td><span class="dfl"><a href="/d2l/common/viewFile.d2lfile/Database/MTc4/Long_Submission_Journal.pdf?ou=1548002"><span>Long_Submission_...</span></a><span>&nbsp;(1.73 MB)</span></span></td>
+                <td><br/></td>
+              </tr>
+            </table>
+        "#;
+        let subs = parse_submission_history_html(html);
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].id, 861098);
+        assert_eq!(
+            subs[0].submission_date.as_deref(),
+            Some("09 November 2026 7:19 PM")
+        );
+        assert_eq!(subs[0].files.len(), 1);
+        assert_eq!(subs[0].files[0].file_name, "Assessment Checklist.docx");
+        assert_eq!(
+            subs[0].files[0].download_url.as_deref(),
+            Some("/d2l/common/viewFile.d2lfile/Database/MTc2/Assessment%20Checklist.docx?ou=1548002")
+        );
+        assert!(subs[0].files[0].size > 23_000);
+
+        assert_eq!(subs[1].id, 860391);
+        assert_eq!(subs[1].files.len(), 2);
+        assert_eq!(subs[1].files[0].file_name, "CTEC2710Assignment.zip");
+        assert_eq!(subs[1].files[1].file_name, "Long_Submission_Journal.pdf");
+        assert!(subs[1].files[1].size > 1_700_000);
+
+        assert_eq!(
+            format_iso_short("09 November 2026 7:19 PM"),
+            "09 November 2026 7:19 PM"
+        );
+        assert_eq!(
+            format_unix_with_offset(parse_iso_unix("2026-11-11T05:00:00.000Z").unwrap(), 7 * 3600),
+            "2026-11-11 12:00"
+        );
+        assert_eq!(
+            format_unix_with_offset(parse_iso_unix("2026-12-08T16:59:00.000Z").unwrap(), 7 * 3600),
+            "2026-12-08 23:59"
+        );
     }
 }

@@ -24,8 +24,8 @@ use api::{
     Module, NewsItem, Toc, Topic,
 };
 use rune::{
-    AppSpec, Color, Cursor, Cx, El, Image, ImageCache, Key, KeyEvent, LiveText, Pixels, TextEdit,
-    Tx, Waker, col, el, row, text, text_input,
+    AppSpec, Color, Cursor, Cx, El, Image, ImageCache, Key, KeyEvent, LiveText, LoopSpec, Pixels,
+    TextEdit, Tx, Waker, col, el, row, text, text_input,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -38,12 +38,21 @@ use std::{
 };
 use theme::palette;
 use ui::{
-    contrast_text, divider_color, font_ui, icon, icon_button, kbd, modal_shadow, r_md, rgb, tint,
+    contrast_text, divider_color, font_ui, icon, icon_button, icon_control, kbd, modal_shadow,
+    r_md, rgb, tint,
 };
 
 pub use note_editor::NoteEditor;
 
 static CLI_OPTIONS: OnceLock<Mutex<Option<cli::CliOptions>>> = OnceLock::new();
+
+fn looks_like_auth_error(error: &str) -> bool {
+    error.contains("expired")
+        || error.contains("sign-in")
+        || error.contains("Cannot read session file")
+        || error.contains("denied access")
+        || error.contains("Cookie")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -351,6 +360,7 @@ pub struct RustZone {
     pub available_themes: Vec<theme::ThemeEntry>,
     pub has_saved_credentials: bool,
     pub auth_in_progress: bool,
+    silent_reauth_tried: bool,
 
     pub loading: bool,
     pub offline: bool,
@@ -452,6 +462,7 @@ impl RustZone {
             available_themes,
             has_saved_credentials,
             auth_in_progress: false,
+            silent_reauth_tried: false,
             loading: true,
             offline: false,
             error: None,
@@ -676,7 +687,9 @@ impl RustZone {
             Ok(()) => {
                 self.has_saved_credentials = true;
                 self.cred_password_edit.clear();
-                self.push_toast("Saved DMU credentials to system keyring");
+                self.silent_reauth_tried = false;
+                self.push_toast("Saved DMU credentials — signing in…");
+                self.start_browser_login(true);
             }
             Err(e) => {
                 self.push_toast(format!("Could not save credentials: {e}"));
@@ -2067,6 +2080,7 @@ impl RustZone {
                     self.loading = false;
                     self.offline = false;
                     self.error = None;
+                    self.silent_reauth_tried = false;
                     if self.year.is_none() {
                         self.year = self.courses.iter().filter_map(Course::year).max();
                     }
@@ -2123,24 +2137,38 @@ impl RustZone {
                         Ok(auth::LoginOutcome::SignedIn) => {
                             self.cookie_modal = false;
                             self.cookie_modal_error = None;
+                            self.error = None;
                             self.push_toast("Signed in to LearningZone");
                             self.refresh();
                         }
                         Ok(auth::LoginOutcome::InvalidCredentials) => {
+                            let msg = "Saved DMU credentials were rejected. Update them in Settings or sign in via browser.".to_owned();
+                            self.error = Some(msg.clone());
                             self.cookie_modal = true;
-                            self.cookie_modal_error = Some(
-                                "Saved DMU credentials were rejected. Update them in Settings or sign in via browser.".into(),
-                            );
+                            self.cookie_modal_error = Some(msg);
                         }
                         Ok(auth::LoginOutcome::NeedsInteractive) => {
-                            if !silent {
-                                self.cookie_modal_error = Some("Browser sign-in did not complete.".into());
+                            if silent {
+                                if self.has_saved_credentials {
+                                    self.start_browser_login(false);
+                                    self.status_message =
+                                        Some("MFA approval needed — complete in browser…".into());
+                                } else {
+                                    self.error = Some(
+                                        "Your DMU session needs sign-in. Click Sign in to continue."
+                                            .into(),
+                                    );
+                                }
+                            } else {
+                                self.cookie_modal_error =
+                                    Some("Browser sign-in did not complete.".into());
                             }
                         }
                         Err(e) => {
                             if !silent {
-                                self.cookie_modal_error = Some(e);
+                                self.cookie_modal_error = Some(e.clone());
                             }
+                            self.error = Some(e);
                         }
                     }
                 }
@@ -2473,7 +2501,17 @@ impl RustZone {
                 AppMsg::Error(e) => {
                     self.loading = false;
                     self.offline = true;
-                    self.error = Some(e);
+                    if looks_like_auth_error(&e)
+                        && !self.silent_reauth_tried
+                        && !self.auth_in_progress
+                        && (auth::has_saved_profile() || self.has_saved_credentials)
+                    {
+                        self.silent_reauth_tried = true;
+                        self.error = None;
+                        self.start_browser_login(true);
+                    } else {
+                        self.error = Some(e);
+                    }
                 }
             }
         }
@@ -3059,9 +3097,29 @@ impl RustZone {
             );
         }
 
+        let is_refreshing = self.loading
+            || self.auth_in_progress
+            || self.reader.as_ref().is_some_and(|r| r.loading)
+            || self.doc_preview.as_ref().is_some_and(|p| p.loading)
+            || self.assignment.as_ref().is_some_and(|a| a.loading)
+            || self.quiz.as_ref().is_some_and(|q| q.loading);
+        let mut refresh_icon = icon(
+            "refresh",
+            16.0,
+            rgb(if is_refreshing {
+                p.accent
+            } else {
+                p.foreground
+            }),
+        )
+        .key("header/refresh-icon");
+        if is_refreshing {
+            refresh_icon = refresh_icon.looping(LoopSpec::rotation(0.9));
+        }
+
         right = right
             .child(
-                icon_button("header/refresh", "refresh", "Refresh (R)")
+                icon_control("header/refresh", "Refresh (R)", refresh_icon)
                     .on_press(|s: &mut RustZone| s.refresh()),
             )
             .child(

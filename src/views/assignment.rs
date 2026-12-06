@@ -453,6 +453,8 @@ impl RustZone {
                         let fid = fl.file_id;
                         let name_open = fl.file_name.clone();
                         let name_dl = fl.file_name.clone();
+                        let url_open = fl.download_url.clone();
+                        let url_dl = fl.download_url.clone();
                         let size_str = cache::format_bytes(fl.size);
                         sub_box = sub_box.child(motion::interactive(
                             row()
@@ -468,14 +470,22 @@ impl RustZone {
                                 .hover_fill(tint(p.accent, 0x16))
                                 .cursor(Cursor::Pointer)
                                 .on_press(move |s: &mut RustZone| {
-                                    s.open_submission_file(
-                                        course_id,
-                                        folder_id,
-                                        sub_id,
-                                        fid,
-                                        name_open.clone(),
-                                        false,
-                                    );
+                                    if let Some(url) = &url_open {
+                                        s.open_assignment_file(
+                                            name_open.clone(),
+                                            url.clone(),
+                                            false,
+                                        );
+                                    } else {
+                                        s.open_submission_file(
+                                            course_id,
+                                            folder_id,
+                                            sub_id,
+                                            fid,
+                                            name_open.clone(),
+                                            false,
+                                        );
+                                    }
                                 })
                                 .child(
                                     row()
@@ -505,14 +515,22 @@ impl RustZone {
                                                 "Download to Downloads",
                                             )
                                             .on_press(move |s: &mut RustZone| {
-                                                s.open_submission_file(
-                                                    course_id,
-                                                    folder_id,
-                                                    sub_id,
-                                                    fid,
-                                                    name_dl.clone(),
-                                                    true,
-                                                );
+                                                if let Some(url) = &url_dl {
+                                                    s.open_assignment_file(
+                                                        name_dl.clone(),
+                                                        url.clone(),
+                                                        true,
+                                                    );
+                                                } else {
+                                                    s.open_submission_file(
+                                                        course_id,
+                                                        folder_id,
+                                                        sub_id,
+                                                        fid,
+                                                        name_dl.clone(),
+                                                        true,
+                                                    );
+                                                }
                                             }),
                                         ),
                                 ),
