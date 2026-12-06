@@ -133,19 +133,19 @@ pub fn check_for_update() -> Result<UpdateCheckResult> {
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
-    let asset = select_asset_for(&release.assets, std::env::consts::OS);
-    let (asset_name, asset_url, asset_size) = match asset {
-        Some(a) => (a.name.clone(), a.browser_download_url.clone(), a.size),
-        None => (String::new(), String::new(), 0),
+    let Some(asset) = select_asset_for(&release.assets, std::env::consts::OS) else {
+        // Release exists (e.g. CI is still building/uploading assets) — wait until this
+        // platform's package is attached before prompting the user to update.
+        return Ok(UpdateCheckResult::UpToDate);
     };
 
     Ok(UpdateCheckResult::Available(UpdateInfo {
         version,
         tag: release.tag_name,
         html_url: release.html_url,
-        asset_name,
-        asset_url,
-        asset_size,
+        asset_name: asset.name.clone(),
+        asset_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
     }))
 }
 

@@ -760,7 +760,6 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
             .arg("--no-default-browser-check")
             .arg("--disable-default-apps")
             .arg("--disable-extensions")
-            .arg("--disable-blink-features=AutomationControlled")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -843,7 +842,7 @@ struct CdpCookie {
 #[derive(Default)]
 struct AutofillState {
     clicked_lz_sso: bool,
-    submitted_idp: bool,
+    idp_attempts: u8,
     submitted_at: Option<Instant>,
     ms_email_attempts: u8,
     ms_email_last_at: Option<Instant>,
@@ -1123,7 +1122,13 @@ fn handle_page_step(
             return PageAction::Continue;
         };
 
-        if !state.submitted_idp {
+        let should_submit_idp = state.idp_attempts == 0
+            || (state.idp_attempts == 1
+                && state
+                    .submitted_at
+                    .is_some_and(|at| at.elapsed() > Duration::from_millis(2500)));
+
+        if should_submit_idp {
             let short_user = dmu_short_username(&creds.username);
             let Ok(user_json) = serde_json::to_string(&short_user) else {
                 return PageAction::Continue;
@@ -1131,9 +1136,17 @@ fn handle_page_step(
             let Ok(pass_json) = serde_json::to_string(&creds.password) else {
                 return PageAction::Continue;
             };
+            let is_retry = state.idp_attempts > 0;
             let js = format!(
                 r#"(() => {{
-                    if (document.readyState === 'loading') return 'loading';
+                    if (document.readyState !== 'complete') return 'loading';
+                    const text = (document.body && document.body.innerText || '').toLowerCase();
+                    const gm = (document.getElementById('globalMessage')?.innerText || '').toLowerCase();
+                    const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied') || text.includes('locked');
+                    if ({is_retry}) {{
+                        if (hasError) return 'invalid';
+                        if (gm.includes('validating')) return 'waiting';
+                    }}
                     const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
                     const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
                     if (!u || !p) return 'no-form';
@@ -1146,18 +1159,30 @@ fn handle_page_step(
                     }};
                     setVal(u, {user_json});
                     setVal(p, {pass_json});
-                    const btn = document.querySelector('input[type="submit"], button[type="submit"], #loginButton2, .btn-primary');
+                    // NetIQ Access Manager uses a <span> (#loginButton2) bound via jQuery to submitForm().
+                    // Calling submitForm() directly avoids missing the jQuery click handler race.
+                    if (typeof window.submitForm === 'function') {{
+                        window.submitForm();
+                        return 'submitted';
+                    }}
+                    const btn = document.querySelector('#loginButton2, input[type="submit"], button[type="submit"], .btn-primary');
                     if (btn) {{ btn.click(); return 'submitted'; }}
                     const form = u.form || document.querySelector('#IDPLogin') || document.forms[0];
                     if (form) {{ form.submit(); return 'submitted'; }}
                     return 'no-submit';
                 }})()"#
             );
-            if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, &js)
-                && val.as_str() == Some("submitted")
-            {
-                state.submitted_idp = true;
-                state.submitted_at = Some(Instant::now());
+            if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, &js) {
+                match val.as_str() {
+                    Some("submitted") => {
+                        state.idp_attempts += 1;
+                        state.submitted_at = Some(Instant::now());
+                    }
+                    Some("invalid") if silent => {
+                        return PageAction::InvalidCredentials;
+                    }
+                    _ => {}
+                }
             }
         } else if let Some(at) = state.submitted_at
             && at.elapsed() > Duration::from_secs(4)

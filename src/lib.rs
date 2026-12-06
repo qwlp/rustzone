@@ -4075,10 +4075,13 @@ impl RustZone {
                 row()
                     .key("app/toast-wrap")
                     .pin(Some(0.0), None, Some(0.0), Some(toast_bottom))
+                    .px(16.0)
                     .justify_center()
                     .child(
                         row()
                             .key("app/toast-card")
+                            .max_w(520.0)
+                            .min_w(0.0)
                             .px(14.0)
                             .py(10.0)
                             .items_center()
@@ -4094,7 +4097,10 @@ impl RustZone {
                             .child(
                                 text(msg.as_str())
                                     .font(font_ui(12.5, 500.0))
-                                    .color(rgb(p.foreground)),
+                                    .color(rgb(p.foreground))
+                                    .wrap()
+                                    .min_w(0.0)
+                                    .shrink(),
                             ),
                     ),
             );
