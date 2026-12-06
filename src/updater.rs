@@ -403,6 +403,7 @@ fn install_linux(info: &UpdateInfo) -> Result<InstallOutcome> {
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
     fs::rename(&staged, &exe).context("Failed to replace rustzone binary")?;
     let _ = fs::remove_dir_all(&extract_dir);
+    let _ = fs::remove_file(&tarball);
 
     Command::new(&exe)
         .stdin(Stdio::null())

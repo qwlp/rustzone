@@ -631,6 +631,8 @@ fn iso_to_ics_utc(iso: &str) -> Option<String> {
 
 /// Generates an RFC 5545 `.ics` calendar containing all deadlines with due dates.
 pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> String {
+    let course_titles: std::collections::HashMap<u64, &str> =
+        courses.iter().map(|c| (c.id, c.title())).collect();
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//RustZone//DMU LearningZone//EN\r\nCALSCALE:GREGORIAN\r\nX-WR-CALNAME:LearningZone Deadlines\r\n",
     );
@@ -638,10 +640,9 @@ pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> Strin
         let Some(due) = d.due_date.as_deref().and_then(iso_to_ics_utc) else {
             continue;
         };
-        let course_name = courses
-            .iter()
-            .find(|c| c.id == d.course_id)
-            .map(|c| c.title())
+        let course_name = course_titles
+            .get(&d.course_id)
+            .copied()
             .unwrap_or("LearningZone");
         let summary = format!("[{}] {} — {}", d.kind.label(), d.title, course_name);
         out.push_str("BEGIN:VEVENT\r\n");
@@ -817,75 +818,100 @@ pub fn format_iso_short(iso: &str) -> String {
 }
 
 pub fn strip_html_plain(html: &str) -> String {
-    // Preserve paragraph and line breaks so Activity Feed posts read naturally.
-    let normalized = html
-        .replace("</p>", "\n\n")
-        .replace("</P>", "\n\n")
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("<BR>", "\n")
-        .replace("</div>", "\n")
-        .replace("</li>", "\n");
-    let mut out = String::with_capacity(normalized.len());
-    let mut in_tag = false;
-    for ch in normalized.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    let named = out
-        .replace("&nbsp;", " ")
-        .replace('\u{00a0}', " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&ndash;", "–")
-        .replace("&mdash;", "—")
-        .replace("&rsquo;", "’")
-        .replace("&lsquo;", "‘")
-        .replace("&rdquo;", "”")
-        .replace("&ldquo;", "“");
-
-    // Decode numeric HTML entities like &#160; (NBSP), &#39;, &#x27;, &#8217;.
-    let mut decoded = String::with_capacity(named.len());
-    let mut rest = named.as_str();
-    while let Some(amp) = rest.find("&#") {
-        decoded.push_str(&rest[..amp]);
-        let after = &rest[amp + 2..];
-        if let Some(semi) = after.find(';').filter(|&i| i <= 10) {
-            let num_str = &after[..semi];
-            let code = if let Some(hex) = num_str
-                .strip_prefix('x')
-                .or_else(|| num_str.strip_prefix('X'))
-            {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
-                num_str.parse::<u32>().ok()
-            };
-            if let Some(ch) = code.and_then(char::from_u32) {
+    // Single-pass tag stripping + entity decoding that preserves paragraph/line breaks.
+    let bytes = html.as_bytes();
+    let mut decoded = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                    let tag = html[i + 1..i + 1 + rel_end].trim();
+                    if tag.eq_ignore_ascii_case("/p") {
+                        decoded.push_str("\n\n");
+                    } else if tag.eq_ignore_ascii_case("br")
+                        || tag.eq_ignore_ascii_case("br/")
+                        || tag.eq_ignore_ascii_case("br /")
+                        || tag.eq_ignore_ascii_case("/div")
+                        || tag.eq_ignore_ascii_case("/li")
+                    {
+                        decoded.push('\n');
+                    }
+                    i += rel_end + 2;
+                } else {
+                    break;
+                }
+            }
+            b'&' => {
+                let rest = &html[i + 1..];
+                if let Some(semi) = rest.find(';').filter(|&s| s <= 12) {
+                    let ent = &rest[..semi];
+                    let replacement: Option<char> = match ent {
+                        "nbsp" => Some(' '),
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "ndash" => Some('–'),
+                        "mdash" => Some('—'),
+                        "rsquo" => Some('’'),
+                        "lsquo" => Some('‘'),
+                        "rdquo" => Some('”'),
+                        "ldquo" => Some('“'),
+                        _ if ent.starts_with('#') => {
+                            let num = &ent[1..];
+                            let code = if let Some(hex) =
+                                num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                            {
+                                u32::from_str_radix(hex, 16).ok()
+                            } else {
+                                num.parse::<u32>().ok()
+                            };
+                            code.and_then(char::from_u32)
+                                .map(|c| if c == '\u{00a0}' { ' ' } else { c })
+                        }
+                        _ => None,
+                    };
+                    if let Some(ch) = replacement {
+                        decoded.push(ch);
+                        i += semi + 2;
+                        continue;
+                    }
+                }
+                decoded.push('&');
+                i += 1;
+            }
+            _ => {
+                let ch = html[i..].chars().next().unwrap();
                 decoded.push(if ch == '\u{00a0}' { ' ' } else { ch });
-                rest = &after[semi + 1..];
-                continue;
+                i += ch.len_utf8();
             }
         }
-        decoded.push_str("&#");
-        rest = after;
     }
-    decoded.push_str(rest);
-    let mut paragraphs = Vec::new();
+    let mut out = String::with_capacity(decoded.len());
     for para in decoded.split("\n\n") {
-        let cleaned = para.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !cleaned.is_empty() {
-            paragraphs.push(cleaned);
+        let mut wrote_word = false;
+        for word in para.split_whitespace() {
+            if !wrote_word {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                wrote_word = true;
+            } else {
+                out.push(' ');
+            }
+            out.push_str(word);
         }
     }
-    paragraphs.join("\n\n")
+    out
+}
+
+#[derive(Default)]
+struct ClientCaches {
+    oauth_token: Option<(String, std::time::Instant)>,
+    whoami_id: Option<u64>,
+    actors: std::collections::HashMap<String, (String, Option<PathBuf>)>,
 }
 
 #[derive(Clone)]
@@ -895,6 +921,7 @@ pub struct Client {
     pub lp: String,
     pub le: String,
     pub cache: PathBuf,
+    caches: std::sync::Arc<std::sync::Mutex<ClientCaches>>,
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {
@@ -949,6 +976,7 @@ impl Client {
             lp: String::new(),
             le: String::new(),
             cache,
+            caches: std::sync::Arc::new(std::sync::Mutex::new(ClientCaches::default())),
         };
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
@@ -1109,6 +1137,15 @@ impl Client {
     }
 
     fn oauth_token(&self) -> Result<String> {
+        if let Some((tok, fetched_at)) = &self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .oauth_token
+            && fetched_at.elapsed() < Duration::from_secs(480)
+        {
+            return Ok(tok.clone());
+        }
         #[derive(Deserialize)]
         struct XsrfTokens {
             #[serde(rename = "referrerToken")]
@@ -1136,7 +1173,34 @@ impl Client {
             resp.status().as_u16()
         );
         let token: OAuthToken = resp.body_mut().read_json()?;
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .oauth_token = Some((token.access_token.clone(), std::time::Instant::now()));
         Ok(token.access_token)
+    }
+
+    fn whoami_user_id(&self) -> Option<u64> {
+        if let Some(uid) = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .whoami_id
+        {
+            return Some(uid);
+        }
+        let who = self
+            .json::<serde_json::Value>(&format!("/d2l/api/lp/{}/users/whoami", self.lp))
+            .ok()?;
+        let uid = who
+            .get("Identifier")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())?;
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .whoami_id = Some(uid);
+        Some(uid)
     }
 
     /// Fetches Brightspace's Course Activity Feed (`prd.activityfeed.eu-west-1.brightspace.com`),
@@ -1163,8 +1227,6 @@ impl Client {
             return Ok(Vec::new());
         };
 
-        let mut actors: std::collections::HashMap<String, (String, Option<PathBuf>)> =
-            std::collections::HashMap::new();
         let mut posts = Vec::new();
         for item in items {
             let id = item
@@ -1178,13 +1240,24 @@ impl Client {
                 .map(ToOwned::to_owned);
             let actor_url = item.get("actor").and_then(|v| v.as_str()).unwrap_or("");
             let (author, author_image) = if !actor_url.is_empty() {
-                if let Some(cached) = actors.get(actor_url) {
-                    cached.clone()
+                let cached = self
+                    .caches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .actors
+                    .get(actor_url)
+                    .cloned();
+                if let Some(cached) = cached {
+                    cached
                 } else {
                     let resolved = self
                         .resolve_actor(actor_url, &auth)
                         .unwrap_or_else(|| ("Course Update".into(), None));
-                    actors.insert(actor_url.to_owned(), resolved.clone());
+                    self.caches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .actors
+                        .insert(actor_url.to_owned(), resolved.clone());
                     resolved
                 }
             } else {
@@ -1476,13 +1549,7 @@ impl Client {
             )) {
                 submissions = parse_submission_history_html(&html);
             }
-            if let Ok(who) = self.json::<serde_json::Value>(&format!(
-                "/d2l/api/lp/{}/users/whoami",
-                self.lp
-            )) && let Some(uid) = who
-                .get("Identifier")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<u64>().ok())
+            if let Some(uid) = self.whoami_user_id()
                 && let Ok(fb) = self.json::<serde_json::Value>(&format!(
                     "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/feedback/user/{uid}",
                     self.le
@@ -1540,40 +1607,74 @@ impl Client {
                 .map(|d| d.as_nanos())
                 .unwrap_or(1)
         );
-        let mut body: Vec<u8> = Vec::new();
+        enum MultipartPart {
+            Bytes(std::io::Cursor<Vec<u8>>),
+            File(fs::File),
+        }
+        struct MultipartReader {
+            parts: std::collections::VecDeque<MultipartPart>,
+        }
+        impl std::io::Read for MultipartReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                while let Some(front) = self.parts.front_mut() {
+                    let n = match front {
+                        MultipartPart::Bytes(c) => c.read(buf)?,
+                        MultipartPart::File(f) => f.read(buf)?,
+                    };
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                    self.parts.pop_front();
+                }
+                Ok(0)
+            }
+        }
+
+        let mut parts = std::collections::VecDeque::new();
+        let mut total_len: u64 = 0;
+
         // Part 1: RichTextInput JSON comment
         let comment_json = serde_json::json!({
             "Text": comment,
             "Html": serde_json::Value::Null
         })
         .to_string();
-        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
-        body.extend_from_slice(comment_json.as_bytes());
-        body.extend_from_slice(b"\r\n");
+        let head = format!(
+            "--{boundary}\r\nContent-Type: application/json\r\n\r\n{comment_json}\r\n"
+        )
+        .into_bytes();
+        total_len += head.len() as u64;
+        parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(head)));
 
-        // Parts 2..N: attached files
+        // Parts 2..N: attached files streamed directly from disk
         for path in files {
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("submission.bin")
                 .replace(['"', '\r', '\n'], "_");
-            let data = fs::read(path)
+            let file = fs::File::open(path)
                 .with_context(|| format!("Could not read file {}", path.display()))?;
-            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            body.extend_from_slice(
-                format!(
-                    "Content-Disposition: form-data; name=\"\"; filename=\"{file_name}\"\r\n\
-                     Content-Type: application/octet-stream\r\n\r\n"
-                )
-                .as_bytes(),
-            );
-            body.extend_from_slice(&data);
-            body.extend_from_slice(b"\r\n");
+            let file_len = file
+                .metadata()
+                .with_context(|| format!("Could not stat file {}", path.display()))?
+                .len();
+            let header = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .into_bytes();
+            total_len += header.len() as u64 + file_len + 2;
+            parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(header)));
+            parts.push_back(MultipartPart::File(file));
+            parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(
+                b"\r\n".to_vec(),
+            )));
         }
-        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let tail = format!("--{boundary}--\r\n").into_bytes();
+        total_len += tail.len() as u64;
+        parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(tail)));
 
+        let mut reader = MultipartReader { parts };
         let url = format!(
             "{BASE}/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
             self.le
@@ -1590,7 +1691,8 @@ impl Client {
                 "Content-Type",
                 &format!("multipart/mixed; boundary={boundary}"),
             )
-            .send(&body[..])
+            .header("Content-Length", &total_len.to_string())
+            .send(ureq::SendBody::from_reader(&mut reader))
             .context("Failed to upload assignment submission")?;
         let status = resp.status().as_u16();
         ensure!(
@@ -1679,10 +1781,20 @@ impl Client {
             .with_config()
             .limit(10 * 1024 * 1024)
             .read_to_vec()?;
+        let temp = self.cache.join(format!("course-{}.image.part", course.id));
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = open_with_mode(&mut opts, 0o600).open(&target)?;
-        file.write_all(&bytes)?;
+        opts.write(true).create(true).truncate(true);
+        let write_res = (|| -> Result<()> {
+            let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
+            file.write_all(&bytes)?;
+            drop(file);
+            fs::rename(&temp, &target)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&temp);
+            write_res?;
+        }
         Ok(target)
     }
 
@@ -1758,7 +1870,9 @@ impl Client {
             let dir = self.cache.join("feedback").join(hash.finish().to_string());
             private_dir(&dir)?;
             let target = dir.join(&clean_name);
-            self.download_url_to(url, &target, 0o600, false)?;
+            if !target.is_file() {
+                self.download_url_to(url, &target, 0o600, false)?;
+            }
             Ok(target)
         }
     }

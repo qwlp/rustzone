@@ -95,8 +95,11 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
             crate::auth::LoginOutcome::InvalidCredentials => {
                 anyhow::bail!("Saved DMU credentials were rejected. Run --save-login to update them.");
             }
-            crate::auth::LoginOutcome::NeedsInteractive => {
-                anyhow::bail!("Sign-in did not complete.");
+            crate::auth::LoginOutcome::MfaRequired => {
+                anyhow::bail!("MFA approval required.");
+            }
+            crate::auth::LoginOutcome::NeedsInteractive(reason) => {
+                anyhow::bail!("Sign-in did not complete ({reason}).");
             }
         }
         return Ok(CliAction::Exit);

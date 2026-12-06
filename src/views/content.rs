@@ -87,9 +87,10 @@ impl RustZone {
         };
         self.content_preview_pending.insert(tid);
         let cache_limit = self.state.preview_cache_limit_mb;
+        let gen_counter = Arc::clone(&self.content_preview_gen);
+        let my_gen = gen_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.spawn_bg(move |tx, waker| {
-            let mut stream_rest: Option<(std::path::PathBuf, Vec<preview::PdfPageLayout>, usize)> =
-                None;
+            let mut stream_rest: Option<(std::path::PathBuf, Vec<f32>, usize)> = None;
             let result = if office::is_native_office(&kind) {
                 match office::parse_office_file(&local_path, tid, &rev, &kind) {
                     Ok(wb) => ContentPreview::Workbook(wb),
@@ -97,10 +98,11 @@ impl RustZone {
                 }
             } else {
                 match preview::ensure_pdf_path(&local_path, tid, &rev, &kind, cache_limit) {
-                    Ok(pdf_path) => match preview::inspect_pdf_layouts(&pdf_path) {
-                        Ok((total, layouts)) => {
+                    Ok(pdf_path) => match preview::inspect_pdf_aspects(&pdf_path) {
+                        Ok((total, aspects)) => {
                             let mut pages = Vec::new();
                             let initial_end = total.min(2);
+                            let preview_cap = total.min(12);
                             // Render at exact 2x display width (344 * 2 = 688) for crisp HiDPI text
                             // without 3:1 bilinear stroke drop-out.
                             let _ = preview::stream_pdf_pages(
@@ -109,14 +111,19 @@ impl RustZone {
                                 initial_end,
                                 688.0,
                                 |ix, px| {
-                                    let aspect = layouts.get(ix).map_or(1.414, |l| l.aspect);
+                                    if gen_counter.load(std::sync::atomic::Ordering::Relaxed)
+                                        != my_gen
+                                    {
+                                        return false;
+                                    }
+                                    let aspect = aspects.get(ix).copied().unwrap_or(1.414);
                                     pages.push((px, aspect));
                                     true
                                 },
                             );
-                            let has_more = initial_end < total;
+                            let has_more = initial_end < preview_cap;
                             if has_more {
-                                stream_rest = Some((pdf_path.clone(), layouts, total));
+                                stream_rest = Some((pdf_path.clone(), aspects, preview_cap));
                             }
                             ContentPreview::Pdf {
                                 pdf_path,
@@ -138,11 +145,14 @@ impl RustZone {
                 w();
             }
 
-            // Stream remaining pages in small batches so scrolling down shows the whole document.
-            if let Some((pdf_path, layouts, total)) = stream_rest {
+            // Stream up to 12 pages for the inline inspector pane, cancelling on topic switch.
+            if let Some((pdf_path, aspects, cap)) = stream_rest {
                 let mut batch = Vec::new();
-                let _ = preview::stream_pdf_pages(&pdf_path, 2, total, 688.0, |ix, px| {
-                    let aspect = layouts.get(ix).map_or(1.414, |l| l.aspect);
+                let _ = preview::stream_pdf_pages(&pdf_path, 2, cap, 688.0, |ix, px| {
+                    if gen_counter.load(std::sync::atomic::Ordering::Relaxed) != my_gen {
+                        return false;
+                    }
+                    let aspect = aspects.get(ix).copied().unwrap_or(1.414);
                     batch.push((px, aspect));
                     if batch.len() >= 3 {
                         let send_batch = std::mem::take(&mut batch);
@@ -156,14 +166,12 @@ impl RustZone {
                     }
                     true
                 });
-                if !batch.is_empty() {
-                    let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
-                        topic_id: tid,
-                        pages: batch,
-                    });
-                    if let Some(w) = &waker {
-                        w();
-                    }
+                let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
+                    topic_id: tid,
+                    pages: batch,
+                });
+                if let Some(w) = &waker {
+                    w();
                 }
             }
         });

@@ -837,34 +837,53 @@ impl RustZone {
         upcoming_deadlines.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
         recent_graded.sort_by(|a, b| b.2.due_date.cmp(&a.2.due_date));
 
-        // Recently uploaded files across visible courses
-        let mut recent_uploads: Vec<(u64, String, Arc<Topic>)> = Vec::new();
-        for c in &self.visible_courses_cache {
-            if let Some(toc) = self.content_cache.get(&c.id) {
-                let mut topics = Vec::new();
-                collect_all_topics(&toc.modules, &mut topics);
-                for t in topics {
-                    if t.file() && t.last_modified_date.is_some() {
-                        recent_uploads.push((c.id, c.title().to_owned(), Arc::new(t)));
+        // Recently uploaded files across visible courses (only compute when tab 0 is active,
+        // and borrow while sorting so we only clone the top 7 items).
+        let recent_uploads: Vec<(u64, String, Arc<Topic>)> = if self.dashboard_files_tab == 0 {
+            fn collect_refs<'a>(mods: &'a [Module], out: &mut Vec<&'a Topic>) {
+                for m in mods {
+                    for t in &m.topics {
+                        if t.file() && t.last_modified_date.is_some() {
+                            out.push(t);
+                        }
+                    }
+                    collect_refs(&m.modules, out);
+                }
+            }
+            let mut refs: Vec<(u64, &str, &Topic)> = Vec::new();
+            for c in &self.visible_courses_cache {
+                if let Some(toc) = self.content_cache.get(&c.id) {
+                    let mut topics = Vec::new();
+                    collect_refs(&toc.modules, &mut topics);
+                    for t in topics {
+                        refs.push((c.id, c.title(), t));
                     }
                 }
             }
-        }
-        recent_uploads.sort_by(|a, b| b.2.last_modified_date.cmp(&a.2.last_modified_date));
+            refs.sort_by(|a, b| b.2.last_modified_date.cmp(&a.2.last_modified_date));
+            refs.into_iter()
+                .take(7)
+                .map(|(cid, cname, t)| (cid, cname.to_owned(), Arc::new(t.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        // Pinned files
+        // Pinned files (only compute when tab 1 is active)
         let mut pinned_files: Vec<(u64, String, Arc<Topic>)> = Vec::new();
-        for &(cid, tid) in &self.state.pinned_topics {
-            if let Some(toc) = self.content_cache.get(&cid)
-                && let Some(t) = toc.modules.iter().find_map(|m| m.find_topic(tid))
-            {
-                let cname = self
-                    .courses
-                    .iter()
-                    .find(|c| c.id == cid)
-                    .map(|c| c.title().to_owned())
-                    .unwrap_or_default();
-                pinned_files.push((cid, cname, Arc::new(t.clone())));
+        if self.dashboard_files_tab == 1 {
+            for &(cid, tid) in &self.state.pinned_topics {
+                if let Some(toc) = self.content_cache.get(&cid)
+                    && let Some(t) = toc.modules.iter().find_map(|m| m.find_topic(tid))
+                {
+                    let cname = self
+                        .courses
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .map(|c| c.title().to_owned())
+                        .unwrap_or_default();
+                    pinned_files.push((cid, cname, Arc::new(t.clone())));
+                }
             }
         }
 

@@ -1,9 +1,11 @@
 //! Shared Rune UI primitives, theme color conversions, typography helpers, and controls.
 use crate::assets::icon_by_name;
 use crate::motion;
-use crate::theme::palette;
+use crate::theme::{Theme, palette};
 use rune::{Color, Cursor, El, Family, ScrollSpec, Shadow, TextStyle, el, icon as rune_icon, row, text};
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 fn intern_font_name(name: &str) -> &'static str {
@@ -18,9 +20,8 @@ fn intern_font_name(name: &str) -> &'static str {
     leaked
 }
 
-fn ui_family() -> Family {
-    let f = palette().font.clone();
-    let t = f.trim();
+fn resolve_ui_family(font: &str) -> Family {
+    let t = font.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("monospace") || t.eq_ignore_ascii_case("mono") {
         Family::SystemMono
     } else if t.eq_ignore_ascii_case("sans-serif")
@@ -34,14 +35,39 @@ fn ui_family() -> Family {
     }
 }
 
-fn prose_family() -> Family {
-    let f = palette().prose_font.clone();
-    let t = f.trim();
+fn resolve_prose_family(font: &str) -> Family {
+    let t = font.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("sans-serif") || t == ".AppleSystemUIFont" {
         Family::Sans
     } else {
         Family::Named(intern_font_name(t))
     }
+}
+
+fn cached_families() -> (Family, Family) {
+    thread_local! {
+        static FAMILIES: RefCell<Option<(Rc<Theme>, Family, Family)>> = const { RefCell::new(None) };
+    }
+    let active = palette();
+    FAMILIES.with(|slot| {
+        if let Some((ref prev, ui, prose)) = *slot.borrow()
+            && Rc::ptr_eq(prev, &active)
+        {
+            return (ui, prose);
+        }
+        let ui = resolve_ui_family(&active.font);
+        let prose = resolve_prose_family(&active.prose_font);
+        *slot.borrow_mut() = Some((active, ui, prose));
+        (ui, prose)
+    })
+}
+
+fn ui_family() -> Family {
+    cached_families().0
+}
+
+fn prose_family() -> Family {
+    cached_families().1
 }
 
 fn srgb_decode(c: f32) -> f32 {

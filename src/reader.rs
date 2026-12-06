@@ -175,25 +175,63 @@ fn attr(node: &Handle, key: &str) -> Option<String> {
         _ => None,
     }
 }
+fn contains_display_none(style: &str) -> bool {
+    let compact = style
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(|b| b.to_ascii_lowercase());
+    let needle = b"display:none";
+    let mut matched = 0usize;
+    for b in compact {
+        if b == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return true;
+            }
+        } else {
+            matched = usize::from(b == needle[0]);
+        }
+    }
+    false
+}
 fn hidden(node: &Handle) -> bool {
-    matches!(
+    if matches!(
         tag(node),
         "head" | "script" | "style" | "noscript" | "nav" | "footer" | "template" | "form"
-    ) || attr(node, "hidden").is_some()
-        || attr(node, "aria-hidden").as_deref() == Some("true")
-        || attr(node, "style")
-            .is_some_and(|s| s.replace(' ', "").to_lowercase().contains("display:none"))
+    ) {
+        return true;
+    }
+    if let NodeData::Element { attrs, .. } = &node.data {
+        for a in attrs.borrow().iter() {
+            match a.name.local.as_ref() {
+                "hidden" => return true,
+                "aria-hidden" if a.value.as_ref() == "true" => return true,
+                "style" if contains_display_none(&a.value) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 pub fn resolve(base: &Url, value: &str) -> Option<String> {
     let url = base.join(value.trim()).ok()?;
     matches!(url.scheme(), "https" | "http" | "mailto").then(|| url.to_string())
 }
-fn raw_text(node: &Handle) -> String {
+fn push_raw_text(node: &Handle, out: &mut String) {
     match &node.data {
-        NodeData::Text { contents } => contents.borrow().to_string(),
-        _ if hidden(node) => String::new(),
-        _ => node.children.borrow().iter().map(raw_text).collect(),
+        NodeData::Text { contents } => out.push_str(&contents.borrow()),
+        _ if hidden(node) => {}
+        _ => {
+            for child in node.children.borrow().iter() {
+                push_raw_text(child, out);
+            }
+        }
     }
+}
+fn raw_text(node: &Handle) -> String {
+    let mut out = String::new();
+    push_raw_text(node, &mut out);
+    out
 }
 fn push(text: &str, style: &InlineStyle, output: &mut RichText) {
     let mut normalized = String::new();

@@ -76,7 +76,6 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         opts.mode(0o600);
         let mut file = opts.open(&temp)?;
         file.write_all(&data)?;
-        file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)?;
         Ok(())
@@ -279,9 +278,13 @@ impl DownloadManifest {
     }
 
     pub fn record(&mut self, topic_id: u64, path: PathBuf, revision: String) {
+        self.record_unsaved(topic_id, path, revision);
+        self.save();
+    }
+
+    pub fn record_unsaved(&mut self, topic_id: u64, path: PathBuf, revision: String) {
         self.entries
             .insert(topic_id, DownloadEntry { path, revision });
-        self.save();
     }
 
     pub fn path_owned_by_other(&self, topic_id: u64, path: &Path) -> bool {
@@ -425,13 +428,21 @@ fn dir_size(path: &Path) -> (u64, usize) {
 
 pub fn cache_stats() -> CacheStats {
     let previews_dir = cache_dir().join("previews");
-    let (previews_bytes, _) = dir_size(&previews_dir);
-    let previews_count = fs::read_dir(&previews_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.metadata().is_ok_and(|m| m.is_dir()))
-        .count();
+    let mut previews_bytes = 0u64;
+    let mut previews_count = 0usize;
+    if let Ok(entries) = fs::read_dir(&previews_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    previews_count += 1;
+                    let (sz, _) = dir_size(&entry.path());
+                    previews_bytes += sz;
+                } else {
+                    previews_bytes += meta.len();
+                }
+            }
+        }
+    }
     let (resources_bytes, _) = dir_size(&cache_dir().join("resources"));
     let (downloads_bytes, downloads_count) = dir_size(&downloads_dir());
     CacheStats {

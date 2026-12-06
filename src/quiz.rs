@@ -784,6 +784,7 @@ fn extract_goto_attempt_id(html: &str) -> Option<u64> {
 
 fn extract_attempt_ids(html: &str) -> Vec<u64> {
     let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let bytes = html.as_bytes();
     let mut i = 0;
     while i + 3 < bytes.len() {
@@ -795,7 +796,7 @@ fn extract_attempt_ids(html: &str) -> Vec<u64> {
             }
             if end > start
                 && let Ok(id) = html[start..end].parse::<u64>()
-                && !ids.contains(&id)
+                && seen.insert(id)
             {
                 ids.push(id);
             }
@@ -860,16 +861,21 @@ fn extract_hidden_inputs(html: &str) -> Vec<(String, String)> {
     out
 }
 
-fn extract_xsrf(html: &str) -> Option<String> {
-    for (k, v) in extract_hidden_inputs(html) {
+fn extract_xsrf_from(html: &str, hidden_fields: &[(String, String)]) -> Option<String> {
+    for (k, v) in hidden_fields {
         if k == "d2l_referrer" && !v.is_empty() {
-            return Some(v);
+            return Some(v.clone());
         }
     }
     let needle = "XSRF.Token','";
     let start = html.find(needle)? + needle.len();
     let end = html[start..].find('\'')? + start;
     Some(html[start..end].to_owned())
+}
+
+fn extract_xsrf(html: &str) -> Option<String> {
+    let hidden = extract_hidden_inputs(html);
+    extract_xsrf_from(html, &hidden)
 }
 
 /// Extracts the 3rd parameter (`hitCodeSeed`, a signed 32-bit integer) from Brightspace's
@@ -908,7 +914,7 @@ pub fn parse_quiz_page_html(
     page: usize,
 ) -> QuizPageData {
     let hidden_fields = extract_hidden_inputs(html);
-    let xsrf_token = extract_xsrf(html).unwrap_or_default();
+    let xsrf_token = extract_xsrf_from(html, &hidden_fields).unwrap_or_default();
     let hit_code_seed = extract_hit_code_seed(html);
     let mut questions = Vec::new();
 

@@ -280,6 +280,12 @@ pub enum AppMsg {
         result: Result<updater::UpdateCheckResult, String>,
     },
     UpdateInstallFinished(Result<updater::InstallOutcome, String>),
+    SettingsInfoLoaded {
+        themes: Vec<theme::ThemeEntry>,
+        fonts: Option<Vec<String>>,
+        cache_stats: cache::CacheStats,
+        has_saved_credentials: bool,
+    },
     PullRefresh,
     Toast(String),
     Error(String),
@@ -308,7 +314,6 @@ pub struct RustZone {
     pub activity_cache: HashMap<u64, Vec<ActivityPost>>,
     pub grades_cache: HashMap<u64, Vec<GradeValue>>,
     pub deadlines_cache: HashMap<u64, Vec<Deadline>>,
-    pub module_desc_cache: HashMap<u64, Arc<reader::Document>>,
 
     pub reader: Option<reader_ui::Reader>,
     pub doc_preview: Option<DocPreview>,
@@ -339,6 +344,7 @@ pub struct RustZone {
     pub content_preview_zoom: f32,
     pub content_previews: HashMap<u64, ContentPreview>,
     pub content_preview_pending: HashSet<u64>,
+    pub content_preview_gen: Arc<AtomicU64>,
     pub resource_filter: Option<String>,
     pub resource_filters_open: bool,
     pub available_kinds: Vec<String>,
@@ -393,6 +399,7 @@ pub struct RustZone {
     pub update_installing: bool,
     pub update_status: Option<String>,
     last_theme_poll: f64,
+    theme_stamp: theme::ThemeStamp,
     started_data_load: bool,
     is_demo_scene: bool,
 }
@@ -434,7 +441,6 @@ impl RustZone {
             activity_cache: HashMap::new(),
             grades_cache: HashMap::new(),
             deadlines_cache: HashMap::new(),
-            module_desc_cache: HashMap::new(),
             reader: None,
             doc_preview: None,
             assignment: None,
@@ -462,6 +468,7 @@ impl RustZone {
             content_preview_zoom: 1.0,
             content_previews: HashMap::new(),
             content_preview_pending: HashSet::new(),
+            content_preview_gen: Arc::new(AtomicU64::new(1)),
             resource_filter: None,
             resource_filters_open: false,
             available_kinds: Vec::new(),
@@ -512,6 +519,7 @@ impl RustZone {
             update_installing: false,
             update_status: None,
             last_theme_poll: 0.0,
+            theme_stamp: theme::ThemeStamp::current(&theme::theme_source_path()),
             started_data_load: false,
             is_demo_scene: false,
         };
@@ -559,6 +567,11 @@ impl RustZone {
             return;
         }
         if let Some(cache) = &self.image_cache {
+            if self.decoded_images.len() >= 128
+                && let Some(evict) = self.decoded_images.keys().next().cloned()
+            {
+                self.decoded_images.remove(&evict);
+            }
             let img = cache.file(&path, 512.0, 2.0);
             self.decoded_images.insert(path, img);
         }
@@ -782,18 +795,32 @@ impl RustZone {
     }
 
     pub fn open_settings(&mut self) {
-        self.available_themes = theme::available_themes();
-        if self.available_fonts.is_empty() {
-            self.available_fonts = theme::available_fonts();
-        }
-        self.cache_stats = cache::cache_stats();
-        self.has_saved_credentials = auth::has_saved_credentials();
         self.font_dropdown_open = false;
         self.font_override_edit.clear();
         self.settings_modal = true;
         self.palette_open = false;
         self.cookie_modal = false;
         self.help_open = false;
+        let need_fonts = self.available_fonts.is_empty();
+        self.spawn_bg(move |tx, waker| {
+            let themes = theme::available_themes();
+            let fonts = if need_fonts {
+                Some(theme::available_fonts())
+            } else {
+                None
+            };
+            let cache_stats = cache::cache_stats();
+            let has_saved_credentials = auth::has_saved_credentials();
+            let _ = tx.send_blocking(AppMsg::SettingsInfoLoaded {
+                themes,
+                fonts,
+                cache_stats,
+                has_saved_credentials,
+            });
+            if let Some(w) = &waker {
+                w();
+            }
+        });
     }
 
     pub fn set_theme_override(&mut self, name: Option<String>) {
@@ -899,7 +926,8 @@ impl RustZone {
     pub fn set_view(&mut self, view: View) {
         self.view = view;
         self.reader = None;
-        self.doc_preview = None;
+        self.close_doc_preview();
+        self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
         self.assignment = None;
         self.quiz = None;
         self.lightbox_image = None;
@@ -938,7 +966,7 @@ impl RustZone {
     pub fn set_course_tab(&mut self, tab: CourseTab) {
         self.course_tab = tab;
         self.reader = None;
-        self.doc_preview = None;
+        self.close_doc_preview();
         self.assignment = None;
         self.quiz = None;
         self.selected_index = 0;
@@ -1080,7 +1108,8 @@ impl RustZone {
         self.view = View::Course;
         self.course_tab = CourseTab::Activity;
         self.reader = None;
-        self.doc_preview = None;
+        self.close_doc_preview();
+        self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
         self.assignment = None;
         self.quiz = None;
         self.module = None;
@@ -1124,7 +1153,7 @@ impl RustZone {
             } else {
                 self.view = View::Course;
                 self.reader = None;
-                self.doc_preview = None;
+                self.close_doc_preview();
                 self.assignment = None;
             }
             if let Some(toc) = self.toc.clone()
@@ -1246,6 +1275,21 @@ impl RustZone {
             .cloned()
             .collect();
 
+        let resource_counts: HashMap<u64, usize> =
+            if matches!(self.state.course_sort, cache::CourseSort::Resources) {
+                list.iter()
+                    .map(|c| {
+                        let count = self
+                            .content_cache
+                            .get(&c.id)
+                            .map_or(0, |t| t.all_topic_ids().len());
+                        (c.id, count)
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
         list.sort_by(|a, b| {
             let pa = self.state.is_course_pinned(a.id);
             let pb = self.state.is_course_pinned(b.id);
@@ -1256,14 +1300,8 @@ impl RustZone {
                     .then_with(|| a.title().cmp(b.title())),
                 cache::CourseSort::Name => a.title().cmp(b.title()),
                 cache::CourseSort::Resources => {
-                    let ca = self
-                        .content_cache
-                        .get(&a.id)
-                        .map_or(0, |t| t.all_topic_ids().len());
-                    let cb = self
-                        .content_cache
-                        .get(&b.id)
-                        .map_or(0, |t| t.all_topic_ids().len());
+                    let ca = resource_counts.get(&a.id).copied().unwrap_or(0);
+                    let cb = resource_counts.get(&b.id).copied().unwrap_or(0);
                     cb.cmp(&ca).then_with(|| a.title().cmp(b.title()))
                 }
             })
@@ -1520,7 +1558,8 @@ impl RustZone {
                 error: None,
             });
 
-            let _ = preview::stream_pdf_pages(&pdf_path, 0, total_pages, 1280.0, |ix, px| {
+            let initial_end = total_pages.min(preview::PAGE_CHUNK_SIZE);
+            let _ = preview::stream_pdf_pages(&pdf_path, 0, initial_end, 1280.0, |ix, px| {
                 if active_render_gen.load(Ordering::Relaxed) != 1 {
                     return false;
                 }
@@ -1659,7 +1698,10 @@ impl RustZone {
             return;
         };
         let nav = self.navigation;
-        let total = prev.total_pages;
+        let total = prev
+            .loaded_pages
+            .max(preview::PAGE_CHUNK_SIZE)
+            .min(prev.total_pages);
         let active_gen = Arc::clone(&prev.active_render_gen);
         let target_w = (1280.0 * next).clamp(720.0, 2800.0);
         self.spawn_bg(move |tx, waker| {
@@ -1954,7 +1996,7 @@ impl RustZone {
         self.navigation += 1;
         let nav = self.navigation;
         self.reader = None;
-        self.doc_preview = None;
+        self.close_doc_preview();
         self.assignment = None;
         self.quiz_text_edit.clear();
         self.quiz = Some(views::quiz::QuizSession {
@@ -2415,17 +2457,23 @@ impl RustZone {
             changed = true;
         }
 
-        // Poll Omarchy theme file changes every ~2s
+        // Poll system theme changes every ~2s using lightweight ThemeStamp (zero subprocesses on Linux)
         if now_secs - self.last_theme_poll >= 2.0 {
             self.last_theme_poll = now_secs;
-            let loaded = theme::Theme::load_with_overrides(
-                self.state.theme_override.as_deref(),
-                self.state.ui_font_override.as_deref(),
-                self.state.ui_font_size,
-            );
-            if *palette() != loaded {
-                theme::apply(loaded);
-                changed = true;
+            if self.state.theme_override.is_none() {
+                let stamp = theme::ThemeStamp::current(&theme::theme_source_path());
+                if stamp != self.theme_stamp {
+                    self.theme_stamp = stamp;
+                    let loaded = theme::Theme::load_with_overrides(
+                        None,
+                        self.state.ui_font_override.as_deref(),
+                        self.state.ui_font_size,
+                    );
+                    if *palette() != loaded {
+                        theme::apply(loaded);
+                        changed = true;
+                    }
+                }
             }
         }
 
@@ -2512,12 +2560,23 @@ impl RustZone {
                             self.cookie_modal = true;
                             self.cookie_modal_error = Some(msg);
                         }
-                        Ok(auth::LoginOutcome::NeedsInteractive) => {
+                        Ok(auth::LoginOutcome::MfaRequired) => {
+                            if silent {
+                                self.start_browser_login(false);
+                                self.status_message =
+                                    Some("MFA approval needed — complete in browser…".into());
+                            } else {
+                                self.cookie_modal_error =
+                                    Some("MFA approval did not complete.".into());
+                            }
+                        }
+                        Ok(auth::LoginOutcome::NeedsInteractive(reason)) => {
                             if silent {
                                 if self.has_saved_credentials {
                                     self.start_browser_login(false);
-                                    self.status_message =
-                                        Some("MFA approval needed — complete in browser…".into());
+                                    self.status_message = Some(format!(
+                                        "Auto sign-in needs browser ({reason})…"
+                                    ));
                                 } else {
                                     self.error = Some(
                                         "Your DMU session needs sign-in. Click Sign in to continue."
@@ -2525,8 +2584,9 @@ impl RustZone {
                                     );
                                 }
                             } else {
-                                self.cookie_modal_error =
-                                    Some("Browser sign-in did not complete.".into());
+                                self.cookie_modal_error = Some(format!(
+                                    "Browser sign-in did not complete ({reason})."
+                                ));
                             }
                         }
                         Err(e) => {
@@ -2541,6 +2601,11 @@ impl RustZone {
                     if nav == self.navigation {
                         match result {
                             Ok(doc) => {
+                                if self.page_cache.len() >= 24
+                                    && let Some(evict) = self.page_cache.keys().next().cloned()
+                                {
+                                    self.page_cache.remove(&evict);
+                                }
                                 self.page_cache.insert(key, Arc::clone(&doc));
                                 let imgs: Vec<String> = doc
                                     .blocks
@@ -2587,7 +2652,6 @@ impl RustZone {
                         if !local_path.as_os_str().is_empty() {
                             let rev = cache::topic_revision(&prev.topic);
                             self.downloads.record(prev.topic.topic_id, local_path.clone(), rev);
-                            self.downloads.save();
                             self.cached_topics.insert(prev.topic.topic_id);
                             prev.local_path = Some(local_path);
                         }
@@ -2636,6 +2700,15 @@ impl RustZone {
                 }
                 AppMsg::ContentPreviewReady { topic_id, preview } => {
                     self.content_preview_pending.remove(&topic_id);
+                    if self.content_previews.len() >= 6
+                        && let Some(evict) = self
+                            .content_previews
+                            .keys()
+                            .find(|&&k| k != topic_id)
+                            .copied()
+                    {
+                        self.content_previews.remove(&evict);
+                    }
                     self.content_previews.insert(topic_id, preview);
                 }
                 AppMsg::ContentPreviewMorePages { topic_id, pages } => {
@@ -2824,7 +2897,6 @@ impl RustZone {
                     match result {
                         Ok(path) => {
                             self.downloads.record(topic_id, path.clone(), revision);
-                            self.downloads.save();
                             self.cached_topics.insert(topic_id);
                             self.rebuild_rows();
                             if reveal {
@@ -2853,7 +2925,7 @@ impl RustZone {
                     topic_id,
                 } => {
                     if let Some((tid, path, rev)) = topic_id {
-                        self.downloads.record(tid, path, rev);
+                        self.downloads.record_unsaved(tid, path, rev);
                         self.cached_topics.insert(tid);
                     }
                     if let Some(sync) = &mut self.course_sync
@@ -2931,6 +3003,19 @@ impl RustZone {
                             self.push_toast(format!("Update failed: {e}"));
                         }
                     }
+                }
+                AppMsg::SettingsInfoLoaded {
+                    themes,
+                    fonts,
+                    cache_stats,
+                    has_saved_credentials,
+                } => {
+                    self.available_themes = themes;
+                    if let Some(f) = fonts {
+                        self.available_fonts = f;
+                    }
+                    self.cache_stats = cache_stats;
+                    self.has_saved_credentials = has_saved_credentials;
                 }
                 AppMsg::PullRefresh => {
                     if !self.loading && !self.auth_in_progress {
@@ -3096,143 +3181,16 @@ impl RustZone {
 
         // Command palette navigation
         if self.palette_open {
-            let results = self.palette_results();
-            // Quiz keyboard-first navigation (j/k, a-e / 1-9 to pick option, f to flag)
-        if let Some(qs) = &mut self.quiz
-            && let Some(data) = &qs.page_data
-            && !qs.confirm_submit
-            && !qs.submitted
-        {
-            let q_count = data.questions.len();
-            if q_count > 0 {
-                match &event.key {
-                    Key::Down | Key::Text(_) if matches!(&event.key, Key::Down) || matches!(&event.key, Key::Text(t) if t == "j") => {
-                        qs.focused_question = (qs.focused_question + 1).min(q_count - 1);
-                        let ix = qs.focused_question;
-                        tx.scroll_into_view(format!("quiz/q/{ix}"));
-                        return true;
-                    }
-                    Key::Up | Key::Text(_) if matches!(&event.key, Key::Up) || matches!(&event.key, Key::Text(t) if t == "k") => {
-                        qs.focused_question = qs.focused_question.saturating_sub(1);
-                        let ix = qs.focused_question;
-                        tx.scroll_into_view(format!("quiz/q/{ix}"));
-                        return true;
-                    }
-                    Key::Text(t) if t == "f" => {
-                        let ix = qs.focused_question;
-                        self.toggle_quiz_flag(ix);
-                        return true;
-                    }
-                    Key::Text(t) if t.len() == 1 => {
-                        let ch = t.chars().next().unwrap();
-                        let opt_ix = if ('1'..='9').contains(&ch) {
-                            Some((ch as u8 - b'1') as usize)
-                        } else {
-                            None
-                        };
-                        if let Some(o_ix) = opt_ix {
-                            let q_ix = qs.focused_question;
-                            if let Some(val) = data
-                                .questions
-                                .get(q_ix)
-                                .and_then(|q| q.options.get(o_ix))
-                                .map(|o| o.value.clone())
-                            {
-                                self.select_quiz_option(q_ix, val);
-                                return true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // PDF preview scroll & zoom shortcuts (j/k, arrows, Space/PgUp/PgDn, Shift+K/J, +, -, 0)
-        if let Some(prev) = &self.doc_preview {
-            let scroll_key = if prev.text_mode {
-                "scroll/preview-text"
-            } else {
-                "scroll/preview"
-            };
             match &event.key {
-                Key::Down | Key::Text(_)
-                    if matches!(&event.key, Key::Down)
-                        || matches!(&event.key, Key::Text(t) if t == "j") =>
-                {
-                    if let Ok(mut g) = prev.scroll_pos.lock() {
-                        g.0[1] += 180.0;
-                        tx.scroll_to(scroll_key, g.0[0], g.0[1]);
-                    }
-                    return true;
-                }
-                Key::Up | Key::Text(_)
-                    if matches!(&event.key, Key::Up)
-                        || matches!(&event.key, Key::Text(t) if t == "k") =>
-                {
-                    if let Ok(mut g) = prev.scroll_pos.lock() {
-                        g.0[1] = (g.0[1] - 180.0).max(0.0);
-                        tx.scroll_to(scroll_key, g.0[0], g.0[1]);
-                    }
-                    return true;
-                }
-                Key::Right => {
-                    if let Ok(mut g) = prev.scroll_pos.lock() {
-                        g.0[0] += 140.0;
-                        tx.scroll_to(scroll_key, g.0[0], g.0[1]);
-                    }
-                    return true;
-                }
-                Key::Left => {
-                    if let Ok(mut g) = prev.scroll_pos.lock() {
-                        g.0[0] = (g.0[0] - 140.0).max(0.0);
-                        tx.scroll_to(scroll_key, g.0[0], g.0[1]);
-                    }
-                    return true;
-                }
-                Key::PageDown | Key::Text(_)
-                    if matches!(&event.key, Key::PageDown)
-                        || matches!(&event.key, Key::Text(t) if t == " ") =>
-                {
-                    if let Ok(mut g) = prev.scroll_pos.lock() {
-                        let step = (g.1[1] * 0.85).max(360.0);
-                        g.0[1] += step;
-                        tx.scroll_to(scroll_key, g.0[0], g.0[1]);
-                    }
-                    return true;
-                }
-                Key::PageUp => {
-                    if let Ok(mut g) = prev.scroll_pos.lock() {
-                        let step = (g.1[1] * 0.85).max(360.0);
-                        g.0[1] = (g.0[1] - step).max(0.0);
-                        tx.scroll_to(scroll_key, g.0[0], g.0[1]);
-                    }
-                    return true;
-                }
-                Key::Text(t) if t == "K" || t == "+" || t == "=" => {
-                    self.adjust_preview_zoom(0.15, None, tx);
-                    return true;
-                }
-                Key::Text(t) if t == "J" || t == "-" => {
-                    self.adjust_preview_zoom(-0.15, None, tx);
-                    return true;
-                }
-                Key::Text(t) if t == "0" => {
-                    self.adjust_preview_zoom(0.0, None, tx);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-
-        match &event.key {
                 Key::Down => {
+                    let results = self.palette_results();
                     if !results.is_empty() {
                         self.palette_selected = (self.palette_selected + 1) % results.len();
                     }
                     return true;
                 }
                 Key::Up => {
+                    let results = self.palette_results();
                     if !results.is_empty() {
                         self.palette_selected =
                             (self.palette_selected + results.len() - 1) % results.len();
@@ -3240,6 +3198,7 @@ impl RustZone {
                     return true;
                 }
                 Key::Enter => {
+                    let results = self.palette_results();
                     if let Some(item) = results.get(self.palette_selected) {
                         self.run_palette_action(item.action.clone());
                     }

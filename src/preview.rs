@@ -169,12 +169,18 @@ pub fn ensure_pdf_path(
     crate::api::private_dir(&target_dir)?;
     let converted_pdf = target_dir.join("converted.pdf");
     if converted_pdf.is_file() {
+        // Touch a lightweight marker inside target_dir so its mtime reflects LRU access.
+        let touch = target_dir.join(".lru");
+        let _ = fs::write(&touch, b"");
+        let _ = fs::remove_file(&touch);
         return Ok(converted_pdf);
     }
 
-    let bytes =
-        fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
-    let pdf_bytes = convert_document_to_pdf_bytes(&bytes, kind)?;
+    let pdf_bytes = {
+        let bytes =
+            fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
+        convert_document_to_pdf_bytes(&bytes, kind)?
+    };
 
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -194,10 +200,45 @@ pub fn ensure_pdf_path(
     Ok(converted_pdf)
 }
 
+/// Fast aspect-ratio-only inspection for inline thumbnails/previews (skips word/link extraction).
+#[cfg(not(target_os = "android"))]
+pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
+    let path_str = pdf_path.to_string_lossy();
+    let doc = MuDocument::open(&*path_str)
+        .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+    let total = doc
+        .page_count()
+        .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
+        .max(0) as usize;
+    let mut aspects = Vec::with_capacity(total);
+    for ix in 0..total {
+        let aspect = doc
+            .load_page(ix as i32)
+            .ok()
+            .and_then(|p| p.bounds().ok())
+            .map(|b| ((b.y1 - b.y0).max(1.0) / (b.x1 - b.x0).max(1.0)).clamp(0.35, 2.5))
+            .unwrap_or(1.414);
+        aspects.push(aspect);
+    }
+    Ok((total, aspects))
+}
+
+#[cfg(target_os = "android")]
+pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
+    let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
+    let total = aspects.len();
+    Ok((
+        total,
+        aspects.into_iter().map(|a| a.clamp(0.35, 2.5)).collect(),
+    ))
+}
+
 /// Extracts all page aspect ratios, normalized word bounding boxes, and clickable links in-process
 /// using bundled MuPDF on desktop or Android's native `PdfRenderer` on Android.
+/// For very large PDFs (>100 pages), skips eager word extraction beyond page 100 to bound RAM.
 #[cfg(not(target_os = "android"))]
 pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>)> {
+    const MAX_EAGER_TEXT_PAGES: usize = 100;
     let path_str = pdf_path.to_string_lossy();
     let doc = MuDocument::open(&*path_str)
         .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
@@ -224,24 +265,27 @@ pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>
         let h = (bounds.y1 - bounds.y0).max(1.0);
         let aspect = (h / w).clamp(0.35, 2.5);
 
-        let words = page
-            .words(TextExtractOptions::default())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|tw| {
-                let text = tw.text.trim().to_owned();
-                if text.is_empty() {
-                    return None;
-                }
-                Some(PdfWord {
-                    x0: ((tw.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
-                    y0: ((tw.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
-                    x1: ((tw.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
-                    y1: ((tw.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
-                    text,
+        let words = if ix < MAX_EAGER_TEXT_PAGES {
+            page.words(TextExtractOptions::default())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|tw| {
+                    let text = tw.text.trim().to_owned();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    Some(PdfWord {
+                        x0: ((tw.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
+                        y0: ((tw.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
+                        x1: ((tw.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
+                        y1: ((tw.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
+                        text,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let links = page
             .links()
