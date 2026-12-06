@@ -196,12 +196,12 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Foundation::{GlobalFree, POINT};
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
         };
         use windows_sys::Win32::System::Memory::{
-            GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+            GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
         };
         use windows_sys::Win32::System::Ole::CF_HDROP;
         use windows_sys::Win32::UI::Shell::DROPFILES;

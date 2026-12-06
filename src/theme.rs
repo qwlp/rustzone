@@ -148,7 +148,7 @@ fn win_reg_dword(subkey: &str, value: &str) -> Option<u32> {
             &mut size,
         )
     };
-    (status == ERROR_SUCCESS as i32).then_some(data)
+    (status == ERROR_SUCCESS).then_some(data)
 }
 
 #[cfg(target_os = "windows")]

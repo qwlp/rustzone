@@ -646,6 +646,10 @@ impl ResourceSort {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -678,6 +682,8 @@ pub struct AppState {
     pub preview_cache_limit_mb: u64,
     #[serde(default)]
     pub onboarded: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
 }
 
 impl Default for AppState {
@@ -708,6 +714,7 @@ impl Default for AppState {
             notifications_enabled: true,
             preview_cache_limit_mb: 500,
             onboarded: false,
+            auto_update_check: true,
         }
     }
 }

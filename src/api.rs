@@ -713,22 +713,20 @@ fn format_unix_local(unix_secs: i64) -> Option<String> {
 #[cfg(target_os = "windows")]
 fn format_unix_local(unix_secs: i64) -> Option<String> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{FileTimeToLocalFileTime, FileTimeToSystemTime};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
+    };
 
     // Windows FILETIME counts 100ns intervals since 1601-01-01T00:00:00Z.
     const UNIX_TO_FILETIME_SECS: i64 = 11_644_473_600;
     let ticks = u64::try_from(unix_secs.checked_add(UNIX_TO_FILETIME_SECS)?)
         .ok()?
         .checked_mul(10_000_000)?;
-    let utc = FILETIME {
+    let utc_ft = FILETIME {
         dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    let mut local = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut st = SYSTEMTIME {
+    let zero_st = SYSTEMTIME {
         wYear: 0,
         wMonth: 0,
         wDayOfWeek: 0,
@@ -738,17 +736,19 @@ fn format_unix_local(unix_secs: i64) -> Option<String> {
         wSecond: 0,
         wMilliseconds: 0,
     };
+    let mut utc_st = zero_st;
+    let mut local_st = zero_st;
     unsafe {
-        if FileTimeToLocalFileTime(&utc, &mut local) == 0 {
+        if FileTimeToSystemTime(&utc_ft, &mut utc_st) == 0 {
             return None;
         }
-        if FileTimeToSystemTime(&local, &mut st) == 0 {
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) == 0 {
             return None;
         }
     }
     Some(format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+        local_st.wYear, local_st.wMonth, local_st.wDay, local_st.wHour, local_st.wMinute,
     ))
 }
 

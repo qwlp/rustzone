@@ -19,6 +19,7 @@ mod scroll;
 mod startup;
 mod theme;
 mod ui;
+mod updater;
 mod views;
 
 use api::{
@@ -274,6 +275,11 @@ pub enum AppMsg {
         completed: usize,
         cancelled: bool,
     },
+    UpdateChecked {
+        manual: bool,
+        result: Result<updater::UpdateCheckResult, String>,
+    },
+    UpdateInstallFinished(Result<updater::InstallOutcome, String>),
     Toast(String),
     Error(String),
 }
@@ -379,6 +385,11 @@ pub struct RustZone {
     pub error: Option<String>,
     pub toast: Option<(String, Instant)>,
     pub status_message: Option<String>,
+    pub update_available: Option<updater::UpdateInfo>,
+    pub update_dismissed: bool,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_status: Option<String>,
     last_theme_poll: f64,
     started_data_load: bool,
     is_demo_scene: bool,
@@ -492,6 +503,11 @@ impl RustZone {
             error: None,
             toast: None,
             status_message: None,
+            update_available: None,
+            update_dismissed: false,
+            update_checking: false,
+            update_installing: false,
+            update_status: None,
             last_theme_poll: 0.0,
             started_data_load: false,
             is_demo_scene: false,
@@ -590,7 +606,51 @@ impl RustZone {
         if !self.is_demo_scene && !self.started_data_load {
             self.started_data_load = true;
             self.refresh();
+            if self.state.auto_update_check {
+                self.check_for_updates(false);
+            }
         }
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = Some("Checking for updates…".into());
+        }
+        self.spawn_bg(move |tx, waker| {
+            let result = updater::check_for_update().map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(AppMsg::UpdateChecked { manual, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn install_available_update(&mut self) {
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        if self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.update_status = Some(format!("Downloading RustZone v{}…", info.version));
+        self.status_message = Some(format!("Downloading update v{}…", info.version));
+        self.spawn_bg(move |tx, waker| {
+            let result = updater::download_and_install(&info).map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(AppMsg::UpdateInstallFinished(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn toggle_auto_update_check(&mut self) {
+        self.state.auto_update_check = !self.state.auto_update_check;
+        self.state.save();
     }
 
     pub fn refresh(&mut self) {
@@ -2779,6 +2839,61 @@ impl RustZone {
                         format!("Offline sync complete ({completed} files)")
                     });
                 }
+                AppMsg::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(updater::UpdateCheckResult::Available(info)) => {
+                            let ver = info.version.clone();
+                            self.update_status = Some(format!("RustZone v{ver} is available"));
+                            self.update_available = Some(info);
+                            if manual {
+                                self.update_dismissed = false;
+                                self.push_toast(format!("RustZone v{ver} is available"));
+                            }
+                        }
+                        Ok(updater::UpdateCheckResult::UpToDate) => {
+                            self.update_available = None;
+                            if manual {
+                                self.update_status = Some(format!(
+                                    "You're up to date (v{})",
+                                    updater::CURRENT_VERSION
+                                ));
+                                self.push_toast(format!(
+                                    "RustZone v{} is up to date",
+                                    updater::CURRENT_VERSION
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_status = Some(format!("Update check failed: {e}"));
+                                self.push_toast("Could not check for updates");
+                            }
+                        }
+                    }
+                }
+                AppMsg::UpdateInstallFinished(result) => {
+                    self.update_installing = false;
+                    self.status_message = None;
+                    match result {
+                        Ok(updater::InstallOutcome::Restarting(msg)) => {
+                            self.update_status = Some(msg.clone());
+                            self.push_toast(msg);
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(350));
+                                std::process::exit(0);
+                            });
+                        }
+                        Ok(updater::InstallOutcome::ManualAction(msg)) => {
+                            self.update_status = Some(msg.clone());
+                            self.push_toast(msg);
+                        }
+                        Err(e) => {
+                            self.update_status = Some(format!("Update failed: {e}"));
+                            self.push_toast(format!("Update failed: {e}"));
+                        }
+                    }
+                }
                 AppMsg::Toast(msg) => self.push_toast(msg),
                 AppMsg::Error(e) => {
                     self.loading = false;
@@ -3721,14 +3836,80 @@ impl RustZone {
             .pl(safe_left)
             .fill(rgb(p.background))
             .motion(motion::SMOOTH)
-            .child(self.header(is_mobile))
-            .child(
-                col()
+            .child(self.header(is_mobile));
+
+        // Dismissible update banner when a newer GitHub Release is available
+        if let Some(info) = &self.update_available
+            && !self.update_dismissed
+        {
+            let release_url = info.html_url.clone();
+            let installing = self.update_installing;
+            let update_label = if installing {
+                format!("Updating to v{}…", info.version)
+            } else {
+                format!("Update to v{}", info.version)
+            };
+            root = root.child(
+                row()
+                    .key("app/update-banner")
                     .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(animated_body),
+                    .px(16.0)
+                    .py(7.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .fill(tint(p.accent, 0x22))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], tint(p.accent, 0x44))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .min_w(0.0)
+                            .child(icon("download", 14.0, rgb(p.accent)))
+                            .child(
+                                text(format!(
+                                    "RustZone v{} is available (current v{})",
+                                    info.version,
+                                    updater::CURRENT_VERSION
+                                ))
+                                .font(font_ui(12.5, 600.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                ui::button_accent("update/install", update_label)
+                                    .on_press(|s: &mut RustZone| s.install_available_update()),
+                            )
+                            .child(
+                                ui::button_icon("update/notes", "external", "Notes").on_press(
+                                    move |_: &mut RustZone| {
+                                        let _ = platform::open_target(&release_url);
+                                    },
+                                ),
+                            )
+                            .child(
+                                icon_button("update/dismiss", "close", "Dismiss").on_press(
+                                    |s: &mut RustZone| {
+                                        s.update_dismissed = true;
+                                    },
+                                ),
+                            ),
+                    ),
             );
+        }
+
+        root = root.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(animated_body),
+        );
 
         // Status banner (auth in progress or offline sync)
         if let Some(status) = &self.status_message {

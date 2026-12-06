@@ -198,7 +198,8 @@ pub fn ensure_pdf_path(
 /// using bundled MuPDF on desktop or Android's native `PdfRenderer` on Android.
 #[cfg(not(target_os = "android"))]
 pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>)> {
-    let doc = MuDocument::open(pdf_path)
+    let path_str = pdf_path.to_string_lossy();
+    let doc = MuDocument::open(&*path_str)
         .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
     let total = doc
         .page_count()
@@ -300,7 +301,8 @@ pub fn stream_pdf_pages(
     target_width_px: f32,
     mut on_page: impl FnMut(usize, Pixels) -> bool,
 ) -> Result<()> {
-    let doc = MuDocument::open(pdf_path)
+    let path_str = pdf_path.to_string_lossy();
+    let doc = MuDocument::open(&*path_str)
         .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
     let total = doc
         .page_count()

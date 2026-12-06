@@ -918,6 +918,83 @@ impl RustZone {
                                 }),
                             ),
                     )
+                    .child(
+                        col()
+                            .w_full()
+                            .px(14.0)
+                            .py(12.0)
+                            .gap(10.0)
+                            .radius(r_md())
+                            .fill(rgb(p.background))
+                            .border(1.0, divider_subtle())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0)
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(10.0)
+                                            .min_w(0.0)
+                                            .child(icon("refresh", 16.0, rgb(p.accent)))
+                                            .child(
+                                                col()
+                                                    .gap(2.0)
+                                                    .min_w(0.0)
+                                                    .child(
+                                                        text(format!(
+                                                            "Updates (v{})",
+                                                            crate::updater::CURRENT_VERSION
+                                                        ))
+                                                        .font(font_ui(13.0, 600.0))
+                                                        .color(rgb(p.foreground)),
+                                                    )
+                                                    .child(caption(
+                                                        self.update_status
+                                                            .as_deref()
+                                                            .unwrap_or("Check GitHub Releases for new versions"),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(if let Some(info) = &self.update_available {
+                                        let label = if self.update_installing {
+                                            "Updating…".to_owned()
+                                        } else {
+                                            format!("Update to v{}", info.version)
+                                        };
+                                        button_accent("settings/install-update", label)
+                                            .on_press(|s: &mut RustZone| s.install_available_update())
+                                    } else {
+                                        let label = if self.update_checking {
+                                            "Checking…"
+                                        } else {
+                                            "Check for Updates"
+                                        };
+                                        button_icon("settings/check-updates", "refresh", label)
+                                            .on_press(|s: &mut RustZone| s.check_for_updates(true))
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(caption("Automatically check on startup"))
+                                    .child(
+                                        button(
+                                            "settings/auto-update-toggle",
+                                            if self.state.auto_update_check {
+                                                "On"
+                                            } else {
+                                                "Off"
+                                            },
+                                        )
+                                        .on_press(|s: &mut RustZone| s.toggle_auto_update_check()),
+                                    ),
+                            ),
+                    )
             }
         };
 

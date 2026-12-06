@@ -36,7 +36,11 @@ class RustZoneBridge private constructor(private val appContext: Context) {
                 val file = File(target)
                 val uri = RustZoneFileProvider.uriForFile(file)
                 val ext = file.extension.lowercase()
-                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                val mime = if (ext == "apk") {
+                    "application/vnd.android.package-archive"
+                } else {
+                    MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                }
                 Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, mime)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
