@@ -667,45 +667,93 @@ impl RustZone {
             }
             1 => {
                 // ── Account Tab ──────────────────────────────────────────────
-                if cfg!(target_os = "android") {
+                let username_box = el()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(r_sm())
+                    .fill(rgb(p.background))
+                    .border(1.0, divider_color())
+                    .child(
+                        text_input(&self.cred_username_edit, font_ui(13.0, 400.0))
+                            .key("settings/username")
+                            .label("DMU username")
+                            .single_line()
+                            .w_full()
+                            .color(rgb(p.foreground))
+                            .placeholder("Username (e.g. p1234567)", rgb(p.muted))
+                            .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
+                    );
+                let password_box = el()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(r_sm())
+                    .fill(rgb(p.background))
+                    .border(1.0, divider_color())
+                    .child(
+                        text_input(&self.cred_password_edit, font_ui(13.0, 400.0))
+                            .key("settings/password")
+                            .label("DMU password")
+                            .single_line()
+                            .secure()
+                            .w_full()
+                            .color(rgb(p.foreground))
+                            .placeholder("Password", rgb(p.muted))
+                            .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
+                    );
+                let inputs = if is_mobile {
                     col()
                         .w_full()
-                        .padding(20.0)
-                        .gap(14.0)
+                        .gap(10.0)
+                        .child(username_box)
+                        .child(password_box)
+                } else {
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(username_box)
+                        .child(password_box)
+                };
+
+                let sign_in_label = if cfg!(target_os = "android") {
+                    "DMU SSO sign-in"
+                } else {
+                    "Browser sign-in"
+                };
+
+                let actions = if is_mobile {
+                    col()
+                        .w_full()
+                        .gap(8.0)
                         .child(
                             row()
                                 .w_full()
-                                .items_center()
-                                .justify_between()
+                                .gap(8.0)
                                 .child(
-                                    row()
-                                        .items_center()
-                                        .gap(7.0)
-                                        .child(icon("key", 14.5, rgb(p.accent)))
-                                        .child(
-                                            text("DMU LearningZone Account")
-                                                .font(font_ui(13.5, 600.0))
-                                                .color(rgb(p.foreground)),
-                                        ),
+                                    button_accent("settings/save-creds", "Save")
+                                        .grow(1.0)
+                                        .justify_center()
+                                        .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
                                 )
-                                .child(pill(
-                                    if self.offline { "Signed out" } else { "Signed in" },
-                                    if self.offline { p.muted } else { p.green },
-                                )),
-                        )
-                        .child(
-                            text("Sign in using the built-in DMU SSO window (supports Microsoft MFA) or paste a session cookie manually.")
-                                .font(font_ui(12.5, 400.0))
-                                .color(rgb(p.muted))
-                                .wrap(),
-                        )
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(10.0)
                                 .child(
-                                    button_accent("settings/browser-login", "Sign in with DMU SSO")
-                                        .w_full()
+                                    button("settings/clear-creds", "Clear")
+                                        .grow(1.0)
+                                        .justify_center()
+                                        .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .child(
+                                    button_icon("settings/browser-login", "external", sign_in_label)
+                                        .grow(1.0)
                                         .justify_center()
                                         .on_press(|s: &mut RustZone| {
                                             s.settings_modal = false;
@@ -713,130 +761,86 @@ impl RustZone {
                                         }),
                                 )
                                 .child(
-                                    button("settings/paste-cookie", "Paste Session Cookie")
-                                        .w_full()
-                                        .justify_center()
-                                        .on_press(|s: &mut RustZone| {
-                                            s.settings_modal = false;
-                                            s.cookie_modal = true;
-                                        }),
+                                    button_icon("settings/onboarding", "star", "Setup")
+                                        .on_press(|s: &mut RustZone| s.open_onboarding()),
                                 ),
                         )
                 } else {
-                    col()
+                    row()
                         .w_full()
-                        .padding(20.0)
-                        .gap(14.0)
+                        .items_center()
+                        .justify_between()
                         .child(
                             row()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
+                                .gap(8.0)
                                 .child(
-                                    row()
-                                        .items_center()
-                                        .gap(7.0)
-                                        .child(icon("key", 14.5, rgb(p.accent)))
-                                        .child(
-                                            text("DMU Auto Sign-in")
-                                                .font(font_ui(13.5, 600.0))
-                                                .color(rgb(p.foreground)),
-                                        ),
-                                )
-                                .child(pill(
-                                    if self.has_saved_credentials {
-                                        "Saved"
-                                    } else {
-                                        "Not saved"
-                                    },
-                                    if self.has_saved_credentials {
-                                        p.green
-                                    } else {
-                                        p.muted
-                                    },
-                                )),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(10.0)
-                                .child(
-                                    el().grow(1.0)
-                                        .px(10.0)
-                                        .py(8.0)
-                                        .radius(r_sm())
-                                        .fill(rgb(p.background))
-                                        .border(1.0, divider_color())
-                                        .child(
-                                            text_input(&self.cred_username_edit, font_ui(13.0, 400.0))
-                                                .key("settings/username")
-                                                .label("DMU username")
-                                                .single_line()
-                                                .w_full()
-                                                .color(rgb(p.foreground))
-                                                .placeholder("Username (e.g. p1234567)", rgb(p.muted))
-                                                .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
-                                        ),
+                                    button_accent("settings/save-creds", "Save")
+                                        .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
                                 )
                                 .child(
-                                    el().grow(1.0)
-                                        .px(10.0)
-                                        .py(8.0)
-                                        .radius(r_sm())
-                                        .fill(rgb(p.background))
-                                        .border(1.0, divider_color())
-                                        .child(
-                                            text_input(&self.cred_password_edit, font_ui(13.0, 400.0))
-                                                .key("settings/password")
-                                                .label("DMU password")
-                                                .single_line()
-                                                .secure()
-                                                .w_full()
-                                                .color(rgb(p.foreground))
-                                                .placeholder("Password", rgb(p.muted))
-                                                .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
-                                        ),
+                                    button("settings/clear-creds", "Clear")
+                                        .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
                                 ),
                         )
                         .child(
                             row()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
+                                .gap(8.0)
                                 .child(
-                                    row()
-                                        .gap(8.0)
-                                        .child(
-                                            button_accent("settings/save-creds", "Save")
-                                                .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
-                                        )
-                                        .child(
-                                            button("settings/clear-creds", "Clear")
-                                                .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
-                                        ),
+                                    button_icon("settings/onboarding", "star", "Setup wizard")
+                                        .on_press(|s: &mut RustZone| s.open_onboarding()),
                                 )
                                 .child(
-                                    row()
-                                        .gap(8.0)
-                                        .child(
-                                            button_icon(
-                                                "settings/onboarding",
-                                                "star",
-                                                "Setup wizard",
-                                            )
-                                            .on_press(|s: &mut RustZone| s.open_onboarding()),
-                                        )
-                                        .child(
-                                            button_icon(
-                                                "settings/browser-login",
-                                                "external",
-                                                "Browser sign-in",
-                                            )
-                                            .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                                        ),
+                                    button_icon("settings/browser-login", "external", sign_in_label)
+                                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
                                 ),
                         )
-                }
+                };
+
+                col()
+                    .w_full()
+                    .padding(if is_mobile { 14.0 } else { 20.0 })
+                    .gap(14.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(7.0)
+                                    .child(icon("key", 14.5, rgb(p.accent)))
+                                    .child(
+                                        text("DMU Auto Sign-in")
+                                            .font(font_ui(13.5, 600.0))
+                                            .color(rgb(p.foreground)),
+                                    ),
+                            )
+                            .child(pill(
+                                if self.has_saved_credentials {
+                                    "Saved"
+                                } else {
+                                    "Not saved"
+                                },
+                                if self.has_saved_credentials {
+                                    p.green
+                                } else {
+                                    p.muted
+                                },
+                            )),
+                    )
+                    .child(
+                        text(if cfg!(target_os = "android") {
+                            "Encrypted in Android Keystore. Used to automatically sign back into DMU LearningZone when your session expires."
+                        } else {
+                            "Stored in your OS keyring to automatically sign back into DMU LearningZone when your session expires."
+                        })
+                        .font(font_ui(12.0, 400.0))
+                        .color(rgb(p.muted))
+                        .wrap(),
+                    )
+                    .child(inputs)
+                    .child(actions)
             }
             _ => {
                 // ── Storage Tab ──────────────────────────────────────────────

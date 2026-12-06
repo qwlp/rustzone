@@ -34,7 +34,14 @@ pub fn auth_profile_dir() -> PathBuf {
 }
 
 pub fn has_saved_profile() -> bool {
-    auth_profile_dir().is_dir()
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::has_webview_profile()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        auth_profile_dir().is_dir()
+    }
 }
 
 pub fn clear_saved_profile() -> Result<()> {
@@ -73,7 +80,7 @@ fn find_security_tool() -> Option<PathBuf> {
 pub fn keyring_available() -> bool {
     #[cfg(target_os = "android")]
     {
-        false
+        true
     }
     #[cfg(target_os = "macos")]
     {
@@ -141,8 +148,7 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
 
     #[cfg(target_os = "android")]
     {
-        let _ = payload;
-        bail!("System keyring credential storage is not used on Android; use WebView sign-in instead.")
+        crate::android_bridge::save_credentials(&payload)
     }
 
     #[cfg(target_os = "macos")]
@@ -247,7 +253,9 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
 pub fn load_credentials() -> Option<SavedCredentials> {
     #[cfg(target_os = "android")]
     {
-        None
+        let raw = crate::android_bridge::load_credentials()?;
+        let creds: SavedCredentials = serde_json::from_str(&raw).ok()?;
+        (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
     }
 
     #[cfg(target_os = "macos")]
@@ -338,7 +346,7 @@ pub fn has_saved_credentials() -> bool {
 pub fn clear_credentials() -> Result<()> {
     #[cfg(target_os = "android")]
     {
-        Ok(())
+        crate::android_bridge::clear_credentials()
     }
 
     #[cfg(target_os = "macos")]
@@ -693,10 +701,28 @@ impl Drop for BrowserGuard {
 pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
     #[cfg(target_os = "android")]
     {
-        if silent {
-            return Ok(LoginOutcome::NeedsInteractive);
-        }
         let login_url = format!("{BASE}/d2l/home");
+        if silent {
+            if !has_saved_profile() && load_credentials().is_none() {
+                return Ok(LoginOutcome::NeedsInteractive);
+            }
+            match crate::android_bridge::silent_webview_login(&login_url, Duration::from_secs(28))?
+            {
+                crate::android_bridge::SilentLoginOutcome::Cookie(cookie_header) => {
+                    if verify_cookie_live(&cookie_header) {
+                        cache::save_cookie_atomic(cookie_file, &cookie_header)?;
+                        return Ok(LoginOutcome::SignedIn);
+                    }
+                    return Ok(LoginOutcome::NeedsInteractive);
+                }
+                crate::android_bridge::SilentLoginOutcome::InvalidCredentials => {
+                    return Ok(LoginOutcome::InvalidCredentials);
+                }
+                crate::android_bridge::SilentLoginOutcome::NeedsInteractive => {
+                    return Ok(LoginOutcome::NeedsInteractive);
+                }
+            }
+        }
         let cookie_header =
             crate::android_bridge::webview_login(&login_url, Duration::from_secs(300))?;
         if !verify_cookie_live(&cookie_header) {

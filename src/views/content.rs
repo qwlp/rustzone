@@ -169,7 +169,7 @@ impl RustZone {
         });
     }
 
-    pub fn content_browser_view(&self) -> El {
+    pub fn content_browser_view(&self, is_mobile: bool) -> El {
         let p = palette();
         let Some(toc) = &self.toc else {
             return col()
@@ -294,25 +294,72 @@ impl RustZone {
 
         // Middle: entries list for selected module
         let entries = entries_for(toc, self.module, self.query());
-        let mut list_col = col().w_full().padding(16.0).gap(6.0);
+        let mut list_col = col()
+            .w_full()
+            .padding(if is_mobile { 12.0 } else { 16.0 })
+            .gap(6.0);
 
         if let Some(mid) = self.module
             && let Some(m) = toc.modules.iter().find_map(|m| m.find(mid))
         {
-            list_col = list_col.child(
-                row()
-                    .w_full()
-                    .pb(8.0)
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(m.title.as_str())
-                            .font(font_ui(16.0, 700.0))
-                            .color(rgb(p.foreground))
-                            .truncate(),
-                    )
-                    .child(caption(format!("{} items", entries.len()))),
-            );
+            if is_mobile {
+                list_col = list_col.child(
+                    row()
+                        .w_full()
+                        .pb(6.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(motion::interactive(
+                            row()
+                                .key("content/back-modules")
+                                .px(10.0)
+                                .py(6.0)
+                                .items_center()
+                                .gap(6.0)
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(rgb(p.panel))
+                                .border(1.0, divider_subtle())
+                                .hover_fill(rgb(p.raised))
+                                .cursor(Cursor::Pointer)
+                                .on_press(|s: &mut RustZone| s.select_module(None))
+                                .child(icon("back", 13.5, rgb(p.accent)))
+                                .child(
+                                    text("All Modules")
+                                        .font(font_ui(12.5, 600.0))
+                                        .color(rgb(p.foreground)),
+                                ),
+                        ))
+                        .child(caption(format!("{} items", entries.len()))),
+                );
+                list_col = list_col.child(
+                    text(m.title.as_str())
+                        .w_full()
+                        .pb(4.0)
+                        .font(font_ui(16.0, 700.0))
+                        .color(rgb(p.foreground))
+                        .wrap(),
+                );
+            } else {
+                list_col = list_col.child(
+                    row()
+                        .w_full()
+                        .pb(8.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(10.0)
+                        .child(
+                            text(m.title.as_str())
+                                .font(font_ui(16.0, 700.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(caption(format!("{} items", entries.len()))),
+                );
+            }
         }
 
         if entries.is_empty() {
@@ -423,7 +470,8 @@ impl RustZone {
                                 .hover_fill(rgb(p.raised))
                                 .cursor(Cursor::Pointer)
                                 .on_press(move |s: &mut RustZone| {
-                                    if s.content_selected == ix {
+                                    if is_mobile || s.content_selected == ix {
+                                        s.content_selected = ix;
                                         s.open_topic(Arc::clone(&topic_open));
                                     } else {
                                         s.content_selected = ix;
@@ -482,6 +530,17 @@ impl RustZone {
                     }
                 }
             }
+        }
+
+        if is_mobile {
+            return col()
+                .key("scroll/content-list")
+                .w_full()
+                .grow(1.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(list_col);
         }
 
         let middle = col()

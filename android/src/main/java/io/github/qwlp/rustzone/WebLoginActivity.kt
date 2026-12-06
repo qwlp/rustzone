@@ -4,10 +4,15 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -30,12 +35,40 @@ class WebLoginActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private var completed: Boolean = false
+    private var savedCreds: CredentialStore.Credentials? = null
+    private var submittedIdp: Boolean = false
+    private var clickedKmsi: Boolean = false
+    private var clickedTile: Boolean = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val autofillPoller = object : Runnable {
+        override fun run() {
+            if (completed || !this@WebLoginActivity::webView.isInitialized) return
+            val cur = webView.url
+            if (!cur.isNullOrEmpty()) {
+                runPageAutomation(cur)
+            }
+            if (!completed) {
+                mainHandler.postDelayed(this, 600L)
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        window.statusBarColor = Color.parseColor("#101010")
+        window.navigationBarColor = Color.parseColor("#181818")
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+        }
+
         val startUrl = intent.getStringExtra(EXTRA_URL) ?: DEFAULT_URL
+        savedCreds = CredentialStore.loadParsed(applicationContext)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -126,6 +159,7 @@ class WebLoginActivity : Activity() {
                 super.onPageFinished(view, url)
                 if (url != null) {
                     checkCookiesForUrl(url)
+                    runPageAutomation(url)
                 }
             }
         }
@@ -135,7 +169,40 @@ class WebLoginActivity : Activity() {
         root.addView(webView)
         setContentView(root)
 
+        mainHandler.postDelayed(autofillPoller, 600L)
         webView.loadUrl(startUrl)
+    }
+
+    private fun runPageAutomation(url: String) {
+        if (completed || !this::webView.isInitialized) return
+        val host = try {
+            Uri.parse(url).host?.lowercase().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (host == "idpedir.dmu.ac.uk") {
+            val c = savedCreds ?: return
+            if (!submittedIdp) {
+                webView.evaluateJavascript(WebAuthAutomation.buildIdpAutofillJs(c)) { res ->
+                    if (!completed && WebAuthAutomation.decodeEvalResult(res) == "submitted") {
+                        submittedIdp = true
+                    }
+                }
+            }
+        } else if (host == "login.microsoftonline.com") {
+            val js = WebAuthAutomation.buildMicrosoftStepJs(
+                clickKmsi = !clickedKmsi,
+                clickTile = !clickedTile,
+                usernameHint = savedCreds?.username,
+            )
+            webView.evaluateJavascript(js) { res ->
+                if (completed) return@evaluateJavascript
+                when (WebAuthAutomation.decodeEvalResult(res)) {
+                    "kmsi-clicked" -> clickedKmsi = true
+                    "tile-clicked" -> clickedTile = true
+                }
+            }
+        }
     }
 
     private fun checkCookiesForUrl(url: String) {
@@ -191,6 +258,7 @@ class WebLoginActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(autofillPoller)
         if (this::webView.isInitialized) {
             webView.stopLoading()
             webView.destroy()

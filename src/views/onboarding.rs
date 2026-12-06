@@ -573,16 +573,21 @@ impl RustZone {
                             .child(stagger_rise(
                                 "onboard/s2-sub",
                                 0.14,
-                                text("Saved in your OS keyring for silent re-login")
-                                    .font(font_ui(13.0, 400.0))
-                                    .color(rgb(p.muted)),
+                                text(if cfg!(target_os = "android") {
+                                    "Encrypted in Android Keystore for silent re-login"
+                                } else {
+                                    "Saved in your OS keyring for silent re-login"
+                                })
+                                .font(font_ui(13.0, 400.0))
+                                .color(rgb(p.muted)),
                             )),
                     )
                     .child(stagger_rise(
                         "onboard/s2-form",
                         0.18,
                         col()
-                            .w(340.0)
+                            .w_full()
+                            .max_w(340.0)
                             .gap(10.0)
                             .child(
                                 el().w_full()

@@ -106,7 +106,7 @@ impl RustZone {
         (cnt > 0).then_some(sum / cnt as f64)
     }
 
-    fn course_card(&self, course: &Course) -> El {
+    fn course_card(&self, course: &Course, is_narrow: bool) -> El {
         let p = palette();
         let id = course.id;
         let pinned = self.state.is_course_pinned(id);
@@ -121,9 +121,14 @@ impl RustZone {
         let img = self.images.get(&id).and_then(|path| self.cached_image(path));
         let course_open = course.clone();
 
+        let (thumb_w, thumb_h) = if is_narrow {
+            (72.0, 72.0)
+        } else {
+            (144.0, 104.0)
+        };
         let thumb = if let Some(image) = img.filter(|i| i.size().is_some()) {
-            el().w(144.0)
-                .h(104.0)
+            el().w(thumb_w)
+                .h(thumb_h)
                 .radius(r_md())
                 .clip_rounded(r_md())
                 .pixels_fit(image.pixels(), SurfaceFit::Fill)
@@ -135,14 +140,14 @@ impl RustZone {
                 3 => p.green,
                 _ => p.yellow,
             };
-            el().w(144.0)
-                .h(104.0)
+            el().w(thumb_w)
+                .h(thumb_h)
                 .radius(r_md())
                 .continuous_corners()
                 .fill(tint(accent_hue, 0x20))
                 .border(1.0, tint(accent_hue, 0x33))
                 .center()
-                .child(icon("book", 24.0, rgb(accent_hue)))
+                .child(icon("book", if is_narrow { 20.0 } else { 24.0 }, rgb(accent_hue)))
         };
 
         let pin_btn = motion::interactive(
@@ -266,27 +271,87 @@ impl RustZone {
             );
         }
 
+        let quick_tabs = row()
+            .items_center()
+            .gap(2.0)
+            .child(quick_tab_btn("content", "book", "Content", CourseTab::Content))
+            .child(quick_tab_btn("files", "folder_open", "Files", CourseTab::Files))
+            .child(quick_tab_btn(
+                "quizzes",
+                "clipboard-check",
+                "Quizzes",
+                CourseTab::Quizzes,
+            ))
+            .child(quick_tab_btn("grades", "award", "Grades", CourseTab::Grades));
+
         let footer = row()
             .w_full()
             .items_center()
             .justify_between()
-            .child(footer_left)
-            .child(
-                row()
-                    .items_center()
-                    .gap(2.0)
-                    .child(quick_tab_btn("content", "book", "Content", CourseTab::Content))
-                    .child(quick_tab_btn("files", "folder_open", "Files", CourseTab::Files))
-                    .child(quick_tab_btn(
-                        "quizzes",
-                        "clipboard-check",
-                        "Quizzes",
-                        CourseTab::Quizzes,
-                    ))
-                    .child(quick_tab_btn("grades", "award", "Grades", CourseTab::Grades)),
-            );
+            .gap(8.0)
+            .child(footer_left.flex_wrap())
+            .child(quick_tabs);
 
-        motion::interactive_card(
+        let card_body = if is_narrow {
+            col()
+                .key(format!("course-card/{id}"))
+                .grow(1.0)
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .gap(10.0)
+                .radius(r_lg())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, tint(p.foreground, 0x16))
+                .hover_fill(rgb(p.raised))
+                .hover_border(tint(p.accent, 0x66))
+                .box_shadow(card_shadow())
+                .motion(motion::SNAPPY)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(12.0)
+                        .child(thumb)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(6.0)
+                                        .child(
+                                            col()
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .gap(2.0)
+                                                .child(
+                                                    text(course.title())
+                                                        .font(font_ui(14.0, 600.0))
+                                                        .color(rgb(p.foreground))
+                                                        .max_lines(2),
+                                                )
+                                                .child(
+                                                    text(course.label())
+                                                        .font(font_ui(11.0, 400.0))
+                                                        .color(rgb(p.muted))
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .child(pin_btn),
+                                )
+                                .child(progress_bar),
+                        ),
+                )
+                .child(footer)
+        } else {
             row()
                 .key(format!("course-card/{id}"))
                 .grow(1.0)
@@ -344,8 +409,10 @@ impl RustZone {
                                 .child(progress_bar)
                                 .child(footer),
                         ),
-                ),
-        )
+                )
+        };
+
+        motion::interactive_card(card_body)
     }
 
     fn course_list_row(&self, course: &Course) -> El {
@@ -736,7 +803,7 @@ impl RustZone {
         let p = palette();
         let now = now_unix_secs();
         let is_wide = viewport_w >= 1120.0;
-        let is_narrow = viewport_w > 0.0 && viewport_w < 720.0;
+        let is_narrow = cfg!(target_os = "android") || (viewport_w > 0.0 && viewport_w < 720.0);
         let card_cols: usize = if is_narrow { 1 } else { 2 };
 
         let active_courses: Vec<&Course> = self
@@ -918,30 +985,62 @@ impl RustZone {
             s.state.save();
         });
 
-        let courses_header = row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(icon("book", 15.5, rgb(p.accent)))
-                    .child(
-                        text("Courses")
-                            .font(font_ui(15.5, 700.0))
-                            .color(rgb(p.foreground)),
-                    ),
-            )
-            .child(
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .child(year_bar)
-                    .child(sort_btn)
-                    .child(view_toggle),
-            );
+        let courses_header = if is_narrow {
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(icon("book", 15.5, rgb(p.accent)))
+                                .child(
+                                    text("Courses")
+                                        .font(font_ui(15.5, 700.0))
+                                        .color(rgb(p.foreground)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(sort_btn)
+                                .child(view_toggle),
+                        ),
+                )
+                .child(year_bar.w_full().flex_wrap())
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon("book", 15.5, rgb(p.accent)))
+                        .child(
+                            text("Courses")
+                                .font(font_ui(15.5, 700.0))
+                                .color(rgb(p.foreground)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(year_bar)
+                        .child(sort_btn)
+                        .child(view_toggle),
+                )
+        };
 
         let courses_section = if self.visible_courses_cache.is_empty() {
             if self.loading {
@@ -1015,7 +1114,7 @@ impl RustZone {
                     for chunk in self.visible_courses_cache.chunks(card_cols) {
                         let mut r = row().w_full().gap(16.0);
                         for c in chunk {
-                            r = r.child(self.course_card(c));
+                            r = r.child(self.course_card(c, is_narrow));
                         }
                         if card_cols == 2 && chunk.len() == 1 {
                             r = r.child(el().grow(1.0).min_w(0.0));

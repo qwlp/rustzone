@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.lang.ref.WeakReference
@@ -73,6 +74,42 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         return true
     }
 
+    /** Launches silent offscreen WebView re-authentication using persisted cookies and/or Keystore credentials. */
+    fun launchSilentWebLogin(startUrl: String): Boolean {
+        return try {
+            WebAuthAutomation.runSilentLogin(appContext, startUrl) { status, cookie ->
+                deliverSilentLoginResult(status, cookie)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Returns true if Android WebView has persisted session cookies (e.g. Microsoft KMSI). */
+    fun hasWebViewProfile(): Boolean {
+        return try {
+            val cm = CookieManager.getInstance()
+            val lz = cm.getCookie("https://learningzone.dmu.ac.uk").orEmpty()
+            val ms = cm.getCookie("https://login.microsoftonline.com").orEmpty()
+            lz.isNotBlank() || ms.isNotBlank()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun saveCredentials(jsonPayload: String): Boolean {
+        return CredentialStore.saveJson(appContext, jsonPayload)
+    }
+
+    fun loadCredentials(): String? {
+        return CredentialStore.loadJson(appContext)
+    }
+
+    fun clearCredentials(): Boolean {
+        return CredentialStore.clear(appContext)
+    }
+
     /** Inspects PDF page aspect ratios using Android's native [android.graphics.pdf.PdfRenderer]. */
     fun inspectPdfAspects(path: String): FloatArray? {
         return PdfRendererHelper.inspectAspects(path)
@@ -134,6 +171,9 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         @JvmStatic
         external fun nativeOnWebLoginResult(cookieHeader: String, errorMessage: String)
 
+        @JvmStatic
+        external fun nativeOnSilentLoginResult(status: String, cookieHeader: String)
+
         fun attach(activity: RustZoneActivity) {
             val appCtx = activity.applicationContext
             val bridge = instance ?: synchronized(this) {
@@ -153,6 +193,10 @@ class RustZoneBridge private constructor(private val appContext: Context) {
 
         fun deliverWebLoginResult(cookieHeader: String, errorMessage: String) {
             nativeOnWebLoginResult(cookieHeader, errorMessage)
+        }
+
+        fun deliverSilentLoginResult(status: String, cookieHeader: String) {
+            nativeOnSilentLoginResult(status, cookieHeader)
         }
     }
 }

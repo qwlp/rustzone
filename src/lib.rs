@@ -3419,7 +3419,7 @@ impl RustZone {
         }
     }
 
-    fn header(&self, is_mobile: bool) -> El {
+    fn header(&self, is_mobile: bool, safe_top: f32, safe_left: f32, safe_right: f32) -> El {
         let p = palette();
         let nav_pill = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
             let fg = if active {
@@ -3475,12 +3475,16 @@ impl RustZone {
             row()
                 .items_center()
                 .gap(8.0)
+                .grow(1.0)
+                .min_w(0.0)
                 .child(
                     icon_button("header/back", "back", back_hint)
                         .on_press(|s: &mut RustZone| s.navigate_back()),
                 )
                 .child(
                     col()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(1.0)
                         .child(
                             text(course.title())
@@ -3698,21 +3702,28 @@ impl RustZone {
             );
         }
 
-        row()
+        col()
             .key("app/header")
             .w_full()
-            .h(if is_mobile { 54.0 } else { 52.0 })
-            .px(if is_mobile { 12.0 } else { 16.0 })
-            .items_center()
-            .justify_between()
+            .pt(safe_top)
+            .pl(safe_left)
+            .pr(safe_right)
             .fill(rgb(p.sidebar))
             .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
             .window_drag()
-            .child(left)
-            .child(right)
+            .child(
+                row()
+                    .w_full()
+                    .h(if is_mobile { 54.0 } else { 52.0 })
+                    .px(if is_mobile { 12.0 } else { 16.0 })
+                    .items_center()
+                    .justify_between()
+                    .child(left)
+                    .child(right),
+            )
     }
 
-    fn mobile_bottom_nav(&self) -> El {
+    fn mobile_bottom_nav(&self, safe_bottom: f32, safe_left: f32, safe_right: f32) -> El {
         let p = palette();
         let tab = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
             let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
@@ -3746,42 +3757,49 @@ impl RustZone {
             )
         };
 
-        row()
+        col()
             .key("app/mobile-bottom-nav")
             .w_full()
-            .h(58.0)
-            .px(6.0)
-            .items_center()
+            .pb(safe_bottom)
+            .pl(safe_left)
+            .pr(safe_right)
             .fill(rgb(p.sidebar))
             .border_sides([1.0, 0.0, 0.0, 0.0], divider_color())
-            .child(tab(
-                "mnav/courses",
-                "Courses",
-                "grid",
-                self.view == View::Courses,
-                View::Courses,
-            ))
-            .child(tab(
-                "mnav/deadlines",
-                "Deadlines",
-                "calendar",
-                self.view == View::Deadlines,
-                View::Deadlines,
-            ))
-            .child(tab(
-                "mnav/announcements",
-                "News",
-                "bell",
-                self.view == View::Announcements,
-                View::Announcements,
-            ))
-            .child(tab(
-                "mnav/grades",
-                "Grades",
-                "award",
-                self.view == View::Grades,
-                View::Grades,
-            ))
+            .child(
+                row()
+                    .w_full()
+                    .h(58.0)
+                    .px(6.0)
+                    .items_center()
+                    .child(tab(
+                        "mnav/courses",
+                        "Courses",
+                        "grid",
+                        self.view == View::Courses,
+                        View::Courses,
+                    ))
+                    .child(tab(
+                        "mnav/deadlines",
+                        "Deadlines",
+                        "calendar",
+                        self.view == View::Deadlines,
+                        View::Deadlines,
+                    ))
+                    .child(tab(
+                        "mnav/announcements",
+                        "News",
+                        "bell",
+                        self.view == View::Announcements,
+                        View::Announcements,
+                    ))
+                    .child(tab(
+                        "mnav/grades",
+                        "Grades",
+                        "award",
+                        self.view == View::Grades,
+                        View::Grades,
+                    )),
+            )
     }
 
     fn render_view(&self, cx: &mut Cx<Self>) -> El {
@@ -3802,7 +3820,7 @@ impl RustZone {
         let (body_key, body_content) = if self.quiz.is_some() {
             ("body/quiz", self.quiz_view())
         } else if self.doc_preview.is_some() {
-            ("body/doc-preview", self.doc_preview_view(viewport_w))
+            ("body/doc-preview", self.doc_preview_view(viewport_w, is_mobile))
         } else if self.reader.is_some() {
             ("body/reader", self.reader_view())
         } else if self.assignment.is_some() {
@@ -3811,9 +3829,9 @@ impl RustZone {
             match self.view {
                 View::Courses => ("body/courses", self.dashboard(viewport_w)),
                 View::Deadlines => ("body/deadlines", self.deadlines_view(is_mobile)),
-                View::Announcements => ("body/announcements", self.announcements_view()),
-                View::Grades => ("body/grades", self.all_grades_view()),
-                View::Course => ("body/course", self.course_view()),
+                View::Announcements => ("body/announcements", self.announcements_view(is_mobile)),
+                View::Grades => ("body/grades", self.all_grades_view(is_mobile)),
+                View::Course => ("body/course", self.course_view(is_mobile)),
             }
         };
 
@@ -3830,13 +3848,9 @@ impl RustZone {
             .key("app/root")
             .w_full()
             .h_full()
-            .pt(safe_top)
-            .pr(safe_right)
-            .pb(bottom_inset)
-            .pl(safe_left)
             .fill(rgb(p.background))
             .motion(motion::SMOOTH)
-            .child(self.header(is_mobile));
+            .child(self.header(is_mobile, safe_top, safe_left, safe_right));
 
         // Dismissible update banner when a newer GitHub Release is available
         if let Some(info) = &self.update_available
@@ -3903,11 +3917,19 @@ impl RustZone {
             );
         }
 
+        let body_bottom_pad = if show_mobile_nav || self.status_message.is_some() {
+            0.0
+        } else {
+            bottom_inset
+        };
         root = root.child(
             col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .pl(safe_left)
+                .pr(safe_right)
+                .pb(body_bottom_pad)
                 .child(animated_body),
         );
 
@@ -3917,8 +3939,14 @@ impl RustZone {
                 row()
                     .key("app/status-bar")
                     .w_full()
-                    .px(16.0)
-                    .py(6.0)
+                    .pl(16.0 + safe_left)
+                    .pr(16.0 + safe_right)
+                    .pt(6.0)
+                    .pb(if show_mobile_nav {
+                        6.0
+                    } else {
+                        6.0 + bottom_inset
+                    })
                     .items_center()
                     .gap(8.0)
                     .fill(tint(p.accent, 0x20))
@@ -3932,7 +3960,7 @@ impl RustZone {
         }
 
         if show_mobile_nav {
-            root = root.child(self.mobile_bottom_nav());
+            root = root.child(self.mobile_bottom_nav(safe_bottom, safe_left, safe_right));
         }
 
         // Modals & Overlays (with frosted backdrop + spring pop, respecting safe areas & keyboard)

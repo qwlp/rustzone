@@ -22,6 +22,15 @@ struct BridgeState {
 static BRIDGE: OnceLock<Mutex<Option<BridgeState>>> = OnceLock::new();
 static LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<Result<String, String>>>>> =
     OnceLock::new();
+static SILENT_LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<SilentLoginOutcome>>>> =
+    OnceLock::new();
+
+#[derive(Clone, Debug)]
+pub enum SilentLoginOutcome {
+    Cookie(String),
+    NeedsInteractive,
+    InvalidCredentials,
+}
 
 fn bridge_slot() -> &'static Mutex<Option<BridgeState>> {
     BRIDGE.get_or_init(|| Mutex::new(None))
@@ -29,6 +38,10 @@ fn bridge_slot() -> &'static Mutex<Option<BridgeState>> {
 
 fn login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<Result<String, String>>>> {
     LOGIN_WAITERS.get_or_init(|| Mutex::new(None))
+}
+
+fn silent_login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<SilentLoginOutcome>>> {
+    SILENT_LOGIN_WAITERS.get_or_init(|| Mutex::new(None))
 }
 
 /// Called from Kotlin `RustZoneBridge.nativeInit(...)` in `RustZoneActivity.onCreate`.
@@ -109,6 +122,46 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLo
             };
             let _ = tx.send(Err(msg));
         }
+    }
+}
+
+/// Called from Kotlin when silent offscreen WebView re-auth completes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnSilentLoginResult<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    status: JString<'local>,
+    cookie_header: JString<'local>,
+) {
+    let status_str: String = if status.is_null() {
+        String::new()
+    } else {
+        env.get_string(&status)
+            .map(Into::into)
+            .unwrap_or_default()
+    };
+    let cookie: String = if cookie_header.is_null() {
+        String::new()
+    } else {
+        env.get_string(&cookie_header)
+            .map(Into::into)
+            .unwrap_or_default()
+    };
+
+    let outcome = match status_str.as_str() {
+        "ok" if !cookie.trim().is_empty() => SilentLoginOutcome::Cookie(cookie),
+        "invalid_credentials" => SilentLoginOutcome::InvalidCredentials,
+        _ => SilentLoginOutcome::NeedsInteractive,
+    };
+
+    let tx = silent_login_waiter_slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(tx) = tx {
+        let _ = tx.send(outcome);
     }
 }
 
@@ -234,6 +287,101 @@ pub fn webview_login(start_url: &str, timeout: Duration) -> Result<String> {
             bail!("Timed out waiting for WebView sign-in")
         }
     }
+}
+
+/// Runs offscreen WebView auto-sign-in using persisted Microsoft KMSI cookies and/or Android Keystore credentials.
+pub fn silent_webview_login(start_url: &str, timeout: Duration) -> Result<SilentLoginOutcome> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut guard = silent_login_waiter_slot()
+            .lock()
+            .map_err(|_| anyhow!("Silent login waiter mutex poisoned"))?;
+        *guard = Some(tx);
+    }
+
+    let launch_res = with_bridge(|env, bridge| {
+        let jurl = env.new_string(start_url)?;
+        let ok = env
+            .call_method(
+                bridge,
+                "launchSilentWebLogin",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&jurl)],
+            )?
+            .z()?;
+        if !ok {
+            bail!("Could not launch silent Android WebView sign-in");
+        }
+        Ok(())
+    });
+
+    if let Err(err) = launch_res {
+        if let Ok(mut g) = silent_login_waiter_slot().lock() {
+            *g = None;
+        }
+        return Err(err);
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(outcome) => Ok(outcome),
+        Err(_) => {
+            if let Ok(mut g) = silent_login_waiter_slot().lock() {
+                *g = None;
+            }
+            Ok(SilentLoginOutcome::NeedsInteractive)
+        }
+    }
+}
+
+pub fn has_webview_profile() -> bool {
+    with_bridge(|env, bridge| {
+        let ok = env
+            .call_method(bridge, "hasWebViewProfile", "()Z", &[])?
+            .z()?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
+}
+
+pub fn save_credentials(json_payload: &str) -> Result<()> {
+    with_bridge(|env, bridge| {
+        let jpayload = env.new_string(json_payload)?;
+        let ok = env
+            .call_method(
+                bridge,
+                "saveCredentials",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&jpayload)],
+            )?
+            .z()?;
+        if !ok {
+            bail!("Failed to encrypt and save credentials in Android Keystore");
+        }
+        Ok(())
+    })
+}
+
+pub fn load_credentials() -> Option<String> {
+    with_bridge(|env, bridge| {
+        let obj = env
+            .call_method(bridge, "loadCredentials", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = JString::from(obj);
+        let s: String = env.get_string(&jstr)?.into();
+        Ok(Some(s))
+    })
+    .ok()
+    .flatten()
+}
+
+pub fn clear_credentials() -> Result<()> {
+    with_bridge(|env, bridge| {
+        let _ = env.call_method(bridge, "clearCredentials", "()Z", &[])?;
+        Ok(())
+    })
 }
 
 /// Inspects a PDF via Android's `android.graphics.pdf.PdfRenderer` and returns each page's aspect ratio (`h / w`).

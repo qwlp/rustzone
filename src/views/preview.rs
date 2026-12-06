@@ -11,7 +11,7 @@ use rune::{Cursor, El, ScrollPos, SurfaceFit, Tx, WheelEvent, col, el, row, text
 use std::sync::Arc;
 
 impl RustZone {
-    pub fn doc_preview_view(&self, viewport_w: f32) -> El {
+    pub fn doc_preview_view(&self, viewport_w: f32, is_mobile: bool) -> El {
         let p = palette();
         let Some(prev) = &self.doc_preview else {
             return el();
@@ -23,10 +23,9 @@ impl RustZone {
         let local_path = prev.local_path.clone();
         let zoom_pct = (prev.zoom * 100.0).round() as i32;
 
-        let mut right_tools = row().items_center().gap(6.0);
-
+        let mut zoom_tools = row().items_center().gap(4.0);
         if prev.pdf_path.is_some() {
-            right_tools = right_tools
+            zoom_tools = zoom_tools
                 .child(
                     icon_button("preview/zoom-out", "minus", "Zoom out (-)")
                         .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
@@ -60,7 +59,9 @@ impl RustZone {
         }
 
         let is_pinned = self.state.is_topic_pinned(course_id, tid);
-        right_tools = right_tools
+        let mut action_tools = row()
+            .items_center()
+            .gap(if is_mobile { 2.0 } else { 6.0 })
             .child(
                 icon_button(
                     "preview/pin",
@@ -86,63 +87,125 @@ impl RustZone {
             let p_reveal = path.clone();
             let p_copy = path.clone();
             let copy_label = topic.title.clone();
-            right_tools = right_tools
-                .child(
-                    icon_button("preview/copy", "copy", "Yank file to clipboard (y)").on_press(
-                        move |s: &mut RustZone| {
-                            s.yank_file_to_clipboard(&p_copy, &copy_label);
-                        },
-                    ),
-                )
-                .child(
-                    icon_button("preview/folder", "folder_open", "Show in folder").on_press(
+            if !cfg!(target_os = "android") {
+                action_tools = action_tools
+                    .child(
+                        icon_button("preview/copy", "copy", "Yank file to clipboard (y)").on_press(
+                            move |s: &mut RustZone| {
+                                s.yank_file_to_clipboard(&p_copy, &copy_label);
+                            },
+                        ),
+                    )
+                    .child(
+                        icon_button("preview/folder", "folder_open", "Show in folder").on_press(
+                            move |_: &mut RustZone| {
+                                let _ = platform::show_in_folder(&p_reveal);
+                            },
+                        ),
+                    );
+            }
+            if is_mobile {
+                action_tools = action_tools.child(
+                    icon_button("preview/open-ext", "external", "Open in external app").on_press(
                         move |_: &mut RustZone| {
-                            let _ = platform::show_in_folder(&p_reveal);
+                            let _ = platform::open_target(&p_open);
                         },
                     ),
-                )
-                .child(
+                );
+            } else {
+                action_tools = action_tools.child(
                     button_icon("preview/open-ext", "external", "Open").on_press(
                         move |_: &mut RustZone| {
                             let _ = platform::open_target(&p_open);
                         },
                     ),
                 );
+            }
         }
 
-        let toolbar = row()
-            .key("preview/toolbar")
-            .w_full()
-            .px(20.0)
-            .py(10.0)
-            .items_center()
-            .justify_between()
-            .fill(rgb(p.panel))
-            .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-            .child(
-                row()
-                    .items_center()
-                    .gap(10.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(topic.title.as_str())
-                            .font(font_ui(14.5, 600.0))
-                            .color(rgb(p.foreground))
-                            .truncate(),
-                    )
-                    .child(pill(prev.kind.clone(), p.accent))
-                    .child(if prev.total_pages > 0 {
-                        text(format!("Page {} / {}", prev.total_pages, prev.total_pages))
-                            .min_w(96.0)
-                            .font(font_ui(12.0, 500.0))
-                            .color(rgb(p.muted))
-                            .live_text(&prev.page_label)
-                    } else {
-                        el()
-                    }),
-            )
-            .child(right_tools);
+        let toolbar = if is_mobile {
+            col()
+                .key("preview/toolbar")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(6.0)
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text(topic.title.as_str())
+                                .font(font_ui(13.5, 600.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(pill(prev.kind.clone(), p.accent))
+                        .child(if prev.total_pages > 0 {
+                            text(format!("{} / {}", prev.total_pages, prev.total_pages))
+                                .font(font_ui(11.5, 500.0))
+                                .color(rgb(p.muted))
+                                .live_text(&prev.page_label)
+                        } else {
+                            el()
+                        }),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(zoom_tools)
+                        .child(action_tools),
+                )
+        } else {
+            row()
+                .key("preview/toolbar")
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .items_center()
+                .justify_between()
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(10.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(topic.title.as_str())
+                                .font(font_ui(14.5, 600.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
+                        )
+                        .child(pill(prev.kind.clone(), p.accent))
+                        .child(if prev.total_pages > 0 {
+                            text(format!("Page {} / {}", prev.total_pages, prev.total_pages))
+                                .min_w(96.0)
+                                .font(font_ui(12.0, 500.0))
+                                .color(rgb(p.muted))
+                                .live_text(&prev.page_label)
+                        } else {
+                            el()
+                        }),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(zoom_tools)
+                        .child(action_tools),
+                )
+        };
 
         let body = if prev.loading {
             col()
@@ -208,24 +271,39 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
-                .child(col().w_full().items_center().px(24.0).py(24.0).child(text_col))
+                .child(
+                    col()
+                        .w_full()
+                        .items_center()
+                        .px(if is_mobile { 12.0 } else { 24.0 })
+                        .py(if is_mobile { 14.0 } else { 24.0 })
+                        .child(text_col),
+                )
         } else {
-            let page_w = (820.0 * prev.zoom).clamp(420.0, 1800.0);
-            let content_w = (page_w + 48.0).max(viewport_w);
+            let pad_x = if is_mobile { 10.0 } else { 24.0 };
+            let pad_y = if is_mobile { 12.0 } else { 24.0 };
+            let page_gap = if is_mobile { 12.0 } else { 18.0 };
+            let base_page_w = if viewport_w > 0.0 && (is_mobile || viewport_w < 868.0) {
+                (viewport_w - pad_x * 2.0).max(240.0)
+            } else {
+                820.0
+            };
+            let page_w = (base_page_w * prev.zoom).clamp(220.0, 1800.0);
+            let content_w = (page_w + pad_x * 2.0).max(viewport_w);
             let mut pages_col = col()
                 .w(content_w)
                 .items_center()
-                .px(24.0)
-                .py(24.0)
-                .gap(18.0)
+                .px(pad_x)
+                .py(pad_y)
+                .gap(page_gap)
                 .motion(rune::Spring::NONE);
 
             let mut page_bottoms = Vec::with_capacity(prev.total_pages);
-            let mut cursor_y = 24.0_f32;
+            let mut cursor_y = pad_y;
             for ix in 0..prev.total_pages {
                 let aspect = prev.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
-                let page_h = (page_w * aspect).max(200.0);
-                cursor_y += page_h + 18.0;
+                let page_h = (page_w * aspect).max(160.0);
+                cursor_y += page_h + page_gap;
                 page_bottoms.push(cursor_y);
 
                 if let Some(px) = prev.page_images.get(&ix) {

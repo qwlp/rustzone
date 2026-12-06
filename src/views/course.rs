@@ -15,7 +15,7 @@ use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::Arc;
 
 impl RustZone {
-    pub fn course_view(&self) -> El {
+    pub fn course_view(&self, is_mobile: bool) -> El {
         let p = palette();
         let Some(course) = &self.course else {
             return col().w_full().h_full().center().child(caption("No course selected"));
@@ -29,36 +29,73 @@ impl RustZone {
             } else {
                 rgb(p.muted)
             };
-            motion::interactive(
-                row()
-                    .key(key)
-                    .role("tab")
-                    .px(12.0)
-                    .py(6.0)
-                    .items_center()
-                    .gap(6.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(if active {
-                        rgb(p.accent)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(if active {
-                        rgb(p.accent)
-                    } else {
-                        tint(p.foreground, 0x10)
-                    })
-                    .motion(motion::SNAPPY)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| s.set_course_tab(tab))
-                    .child(icon(icon_name, 13.5, fg))
-                    .child(
-                        text(label)
-                            .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
-                            .color(fg),
-                    ),
-            )
+            if is_mobile {
+                motion::interactive(
+                    col()
+                        .key(key)
+                        .role("tab")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .py(6.0)
+                        .px(4.0)
+                        .items_center()
+                        .justify_center()
+                        .gap(3.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(if active {
+                            rgb(p.accent)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(if active {
+                            rgb(p.accent)
+                        } else {
+                            tint(p.foreground, 0x10)
+                        })
+                        .motion(motion::SNAPPY)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.set_course_tab(tab))
+                        .child(icon(icon_name, 14.0, fg))
+                        .child(
+                            text(label)
+                                .font(font_ui(10.5, if active { 600.0 } else { 500.0 }))
+                                .color(fg)
+                                .truncate(),
+                        ),
+                )
+            } else {
+                motion::interactive(
+                    row()
+                        .key(key)
+                        .role("tab")
+                        .px(12.0)
+                        .py(6.0)
+                        .items_center()
+                        .gap(6.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(if active {
+                            rgb(p.accent)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(if active {
+                            rgb(p.accent)
+                        } else {
+                            tint(p.foreground, 0x10)
+                        })
+                        .motion(motion::SNAPPY)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.set_course_tab(tab))
+                        .child(icon(icon_name, 13.5, fg))
+                        .child(
+                            text(label)
+                                .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
+                                .color(fg),
+                        ),
+                )
+            }
         };
 
         let sync_control = if let Some(sync) = &self.course_sync
@@ -114,36 +151,83 @@ impl RustZone {
                 )
         };
 
-        let tab_bar = row()
-            .key("course/tabbar")
+        let tabs_row = row()
             .w_full()
-            .px(20.0)
-            .py(10.0)
             .items_center()
-            .justify_between()
-            .fill(rgb(p.panel))
-            .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-            .child(
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .child(tab_btn("tab/activity", "Activity", "bell", CourseTab::Activity))
-                    .child(tab_btn("tab/content", "Content", "layers", CourseTab::Content))
-                    .child(tab_btn("tab/files", "Files", "folder", CourseTab::Files))
-                    .child(tab_btn("tab/quizzes", "Quizzes", "clipboard-check", CourseTab::Quizzes))
-                    .child(tab_btn("tab/grades", "Grades", "award", CourseTab::Grades)),
-            )
-            .child(sync_control);
+            .gap(if is_mobile { 4.0 } else { 6.0 })
+            .child(tab_btn("tab/activity", "Activity", "bell", CourseTab::Activity))
+            .child(tab_btn("tab/content", "Content", "layers", CourseTab::Content))
+            .child(tab_btn("tab/files", "Files", "folder", CourseTab::Files))
+            .child(tab_btn("tab/quizzes", "Quizzes", "clipboard-check", CourseTab::Quizzes))
+            .child(tab_btn("tab/grades", "Grades", "award", CourseTab::Grades));
+
+        let is_syncing = self
+            .course_sync
+            .as_ref()
+            .is_some_and(|s| s.course_id == course_id);
+
+        let tab_bar = if is_mobile {
+            let mut bar = col()
+                .key("course/tabbar")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(tabs_row);
+            if is_syncing {
+                bar = bar.child(
+                    row()
+                        .w_full()
+                        .px(4.0)
+                        .items_center()
+                        .justify_between()
+                        .child(sync_control),
+                );
+            }
+            bar
+        } else {
+            row()
+                .key("course/tabbar")
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .items_center()
+                .justify_between()
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(tab_btn("tab/activity", "Activity", "bell", CourseTab::Activity))
+                        .child(tab_btn("tab/content", "Content", "layers", CourseTab::Content))
+                        .child(tab_btn("tab/files", "Files", "folder", CourseTab::Files))
+                        .child(tab_btn("tab/quizzes", "Quizzes", "clipboard-check", CourseTab::Quizzes))
+                        .child(tab_btn("tab/grades", "Grades", "award", CourseTab::Grades)),
+                )
+                .child(sync_control)
+        };
 
         let (tab_key, tab_body) = match self.course_tab {
-            CourseTab::Content => ("course-tab/content", self.content_browser_view()),
+            CourseTab::Content => ("course-tab/content", self.content_browser_view(is_mobile)),
             CourseTab::Activity => (
                 "course-tab/activity",
-                self.course_activity_view(course_id),
+                self.course_activity_view(course_id, is_mobile),
             ),
-            CourseTab::Files => ("course-tab/files", self.course_files_view(course_id)),
-            CourseTab::Quizzes => ("course-tab/quizzes", self.course_quizzes_view(course_id)),
-            CourseTab::Grades => ("course-tab/grades", self.course_grades_list(course_id)),
+            CourseTab::Files => (
+                "course-tab/files",
+                self.course_files_view(course_id, is_mobile),
+            ),
+            CourseTab::Quizzes => (
+                "course-tab/quizzes",
+                self.course_quizzes_view(course_id, is_mobile),
+            ),
+            CourseTab::Grades => (
+                "course-tab/grades",
+                self.course_grades_list(course_id, is_mobile),
+            ),
         };
 
         col()
@@ -163,7 +247,7 @@ impl RustZone {
             )
     }
 
-    fn course_files_view(&self, course_id: u64) -> El {
+    fn course_files_view(&self, course_id: u64, is_mobile: bool) -> El {
         let p = palette();
 
         let mut filters = row().items_center().gap(6.0).flex_wrap();
@@ -213,50 +297,59 @@ impl RustZone {
             ));
         }
 
-        let controls = row()
-            .w_full()
+        let action_controls = row()
             .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(filters)
+            .gap(8.0)
+            .flex_wrap()
             .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        button(
-                            "files/sort",
-                            format!("Sort: {}", self.state.resource_sort.label()),
-                        )
-                        .on_press(|s: &mut RustZone| {
-                            s.state.resource_sort = s.state.resource_sort.next();
-                            s.state.save();
-                            s.rebuild_rows();
-                        }),
-                    )
-                    .child(
-                        button(
-                            "files/layout",
-                            match self.state.resource_view_mode {
-                                ResourceViewMode::List => "List",
-                                ResourceViewMode::Compact => "Compact",
-                                ResourceViewMode::Grid => "Grid",
-                            },
-                        )
-                        .on_press(|s: &mut RustZone| {
-                            s.state.resource_view_mode = match s.state.resource_view_mode {
-                                ResourceViewMode::List => ResourceViewMode::Compact,
-                                ResourceViewMode::Compact => ResourceViewMode::Grid,
-                                ResourceViewMode::Grid => ResourceViewMode::List,
-                            };
-                            s.state.save();
-                        }),
-                    )
-                    .child(
-                        button_icon("files/download-all", "download", "Download all")
-                            .on_press(|s: &mut RustZone| s.download_visible_resources()),
-                    ),
+                button(
+                    "files/sort",
+                    format!("Sort: {}", self.state.resource_sort.label()),
+                )
+                .on_press(|s: &mut RustZone| {
+                    s.state.resource_sort = s.state.resource_sort.next();
+                    s.state.save();
+                    s.rebuild_rows();
+                }),
+            )
+            .child(
+                button(
+                    "files/layout",
+                    match self.state.resource_view_mode {
+                        ResourceViewMode::List => "List",
+                        ResourceViewMode::Compact => "Compact",
+                        ResourceViewMode::Grid => "Grid",
+                    },
+                )
+                .on_press(|s: &mut RustZone| {
+                    s.state.resource_view_mode = match s.state.resource_view_mode {
+                        ResourceViewMode::List => ResourceViewMode::Compact,
+                        ResourceViewMode::Compact => ResourceViewMode::Grid,
+                        ResourceViewMode::Grid => ResourceViewMode::List,
+                    };
+                    s.state.save();
+                }),
+            )
+            .child(
+                button_icon("files/download-all", "download", "Download all")
+                    .on_press(|s: &mut RustZone| s.download_visible_resources()),
             );
+
+        let controls = if is_mobile {
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(filters.w_full())
+                .child(action_controls.w_full())
+        } else {
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(filters)
+                .child(action_controls)
+        };
 
         let mut body = col().w_full().gap(6.0);
         if self.rows.is_empty() {
@@ -280,7 +373,107 @@ impl RustZone {
                 let is_dl = self.downloading.contains(&tid);
                 let is_cached = r.is_cached;
 
-                body = body.child(motion::interactive(
+                let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes")
+                    .on_press(move |s: &mut RustZone| {
+                        s.open_note_editor(course_id, tid, title_note.clone());
+                    });
+                let dl_btn = icon_button(
+                    format!("file-dl/{tid}"),
+                    if r.is_cached { "folder_open" } else { "download" },
+                    if r.is_cached {
+                        "Show in folder"
+                    } else {
+                        "Download"
+                    },
+                )
+                .on_press(move |s: &mut RustZone| {
+                    s.resource(Arc::clone(&topic_dl), false, is_cached);
+                });
+
+                let file_card = if is_mobile {
+                    col()
+                        .key(format!("file-row/{tid}"))
+                        .w_full()
+                        .px(12.0)
+                        .py(if compact { 8.0 } else { 10.0 })
+                        .gap(6.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.panel))
+                        .border(1.0, divider_subtle())
+                        .hover_fill(rgb(p.raised))
+                        .hover_border(tint(color, 0x55))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(8.0)
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(10.0)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .child(
+                                            el().size(28.0, 28.0)
+                                                .radius(r_sm())
+                                                .continuous_corners()
+                                                .fill(tint(color, 0x22))
+                                                .center()
+                                                .child(icon(ic, 14.0, rgb(color))),
+                                        )
+                                        .child(
+                                            text(r.title.as_str())
+                                                .font(font_ui(13.0, 500.0))
+                                                .color(rgb(p.foreground))
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .max_lines(2),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(2.0)
+                                        .child(note_btn)
+                                        .child(dl_btn),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .pl(38.0)
+                                .items_center()
+                                .justify_between()
+                                .gap(8.0)
+                                .child(if !compact {
+                                    text(r.folder.as_str())
+                                        .font(font_ui(11.5, 400.0))
+                                        .color(rgb(p.muted))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate()
+                                } else {
+                                    el().grow(1.0).min_w(0.0)
+                                })
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(4.0)
+                                        .child(pill(r.kind.clone(), color))
+                                        .child(if r.is_cached {
+                                            pill("Cached", p.green)
+                                        } else if is_dl {
+                                            pill("Downloading…", p.yellow)
+                                        } else {
+                                            el()
+                                        }),
+                                ),
+                        )
+                } else {
                     row()
                         .key(format!("file-row/{tid}"))
                         .w_full()
@@ -323,7 +516,10 @@ impl RustZone {
                                                 .truncate(),
                                         )
                                         .child(if !compact {
-                                            caption(r.folder.clone())
+                                            text(r.folder.as_str())
+                                                .font(font_ui(12.0, 400.0))
+                                                .color(rgb(p.muted))
+                                                .truncate()
                                         } else {
                                             el()
                                         }),
@@ -341,28 +537,12 @@ impl RustZone {
                                 } else {
                                     el()
                                 })
-                                .child(
-                                    icon_button(
-                                        format!("file-note/{tid}"),
-                                        "file_text",
-                                        "Notes",
-                                    )
-                                    .on_press(move |s: &mut RustZone| {
-                                        s.open_note_editor(course_id, tid, title_note.clone());
-                                    }),
-                                )
-                                .child(
-                                    icon_button(
-                                        format!("file-dl/{tid}"),
-                                        if r.is_cached { "folder_open" } else { "download" },
-                                        if r.is_cached { "Show in folder" } else { "Download" },
-                                    )
-                                    .on_press(move |s: &mut RustZone| {
-                                        s.resource(Arc::clone(&topic_dl), false, is_cached);
-                                    }),
-                                ),
-                        ),
-                ));
+                                .child(note_btn)
+                                .child(dl_btn),
+                        )
+                };
+
+                body = body.child(motion::interactive(file_card));
             }
         }
 
@@ -375,15 +555,15 @@ impl RustZone {
             .child(
                 col()
                     .w_full()
-                    .px(24.0)
-                    .py(18.0)
+                    .px(if is_mobile { 14.0 } else { 24.0 })
+                    .py(if is_mobile { 14.0 } else { 18.0 })
                     .gap(14.0)
                     .child(controls)
                     .child(body),
             )
     }
 
-    fn course_activity_view(&self, course_id: u64) -> El {
+    fn course_activity_view(&self, course_id: u64, is_mobile: bool) -> El {
         let p = palette();
         let divider = tint(p.foreground, 0x24);
         let posts = self.activity_cache.get(&course_id).cloned().unwrap_or_default();
@@ -413,7 +593,11 @@ impl RustZone {
         };
 
         // Left column: Activity feed with date dividers, author avatars, attachments, and "Read post"
-        let mut feed = col().grow(1.0).min_w(0.0).gap(20.0);
+        let mut feed = if is_mobile {
+            col().w_full().min_w(0.0).gap(20.0)
+        } else {
+            col().grow(1.0).min_w(0.0).gap(20.0)
+        };
         if posts.is_empty() {
             feed = feed.child(
                 col()
@@ -527,9 +711,10 @@ impl RustZone {
                         ),
                 );
 
+            let body_indent = if is_mobile { 0.0 } else { 54.0 };
             for para in body_text.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
                 entry = entry.child(
-                    col().w_full().pl(54.0).child(
+                    col().w_full().pl(body_indent).child(
                         text(para)
                             .w_full()
                             .font(font_ui(13.0, 400.0).lh(21.0))
@@ -541,7 +726,7 @@ impl RustZone {
             }
 
             if !post.attachments.is_empty() {
-                let mut files = col().w_full().pl(54.0).gap(6.0);
+                let mut files = col().w_full().pl(body_indent).gap(6.0);
                 for (aix, att) in post.attachments.iter().enumerate() {
                     let (ic, color) = kind_icon_and_color(&att.kind);
                     let att_clone = att.clone();
@@ -581,7 +766,7 @@ impl RustZone {
             entry = entry.child(
                 row()
                     .w_full()
-                    .pl(54.0)
+                    .pl(body_indent)
                     .justify_end()
                     .child(motion::interactive(
                         row()
@@ -610,7 +795,11 @@ impl RustZone {
 
         // Right rail: Course Deadlines + Course Announcements
         let has_side = !deadlines.is_empty() || !news.is_empty();
-        let mut sidebar = col().w(310.0).gap(24.0);
+        let mut sidebar = if is_mobile {
+            col().w_full().gap(22.0)
+        } else {
+            col().w(310.0).gap(24.0)
+        };
 
         if !deadlines.is_empty() {
             let now = now_unix_secs();
@@ -875,16 +1064,30 @@ impl RustZone {
             sidebar = sidebar.child(news_col);
         }
 
-        let mut layout = row()
-            .w_full()
-            .px(28.0)
-            .py(22.0)
-            .items_start()
-            .gap(28.0)
-            .child(feed);
-        if has_side {
-            layout = layout.child(sidebar);
-        }
+        let layout = if is_mobile {
+            let mut stacked = col()
+                .w_full()
+                .px(14.0)
+                .py(16.0)
+                .gap(24.0)
+                .child(feed);
+            if has_side {
+                stacked = stacked.child(sidebar);
+            }
+            stacked
+        } else {
+            let mut split = row()
+                .w_full()
+                .px(28.0)
+                .py(22.0)
+                .items_start()
+                .gap(28.0)
+                .child(feed);
+            if has_side {
+                split = split.child(sidebar);
+            }
+            split
+        };
 
         col()
             .key("scroll/activity")
@@ -895,7 +1098,7 @@ impl RustZone {
             .child(layout)
     }
 
-    fn course_grades_list(&self, course_id: u64) -> El {
+    fn course_grades_list(&self, course_id: u64, is_mobile: bool) -> El {
         let p = palette();
         let mut list = col().w_full().gap(8.0);
         match self.grades_cache.get(&course_id) {
@@ -940,6 +1143,8 @@ impl RustZone {
                                     text(g.grade_object_name.as_str())
                                         .font(font_ui(13.5, 600.0))
                                         .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
                                         .truncate(),
                                 )
                                 .child(pill(score, color)),
@@ -974,10 +1179,16 @@ impl RustZone {
             .grow(1.0)
             .min_h(0.0)
             .scroll(scroll_spec())
-            .child(col().w_full().px(24.0).py(20.0).child(list))
+            .child(
+                col()
+                    .w_full()
+                    .px(if is_mobile { 14.0 } else { 24.0 })
+                    .py(if is_mobile { 16.0 } else { 20.0 })
+                    .child(list),
+            )
     }
 
-    fn course_quizzes_view(&self, course_id: u64) -> El {
+    fn course_quizzes_view(&self, course_id: u64, is_mobile: bool) -> El {
         let p = palette();
         let mut list = col().w_full().gap(10.0);
 
@@ -1143,6 +1354,12 @@ impl RustZone {
             .grow(1.0)
             .min_h(0.0)
             .scroll(scroll_spec())
-            .child(col().w_full().px(24.0).py(20.0).child(list))
+            .child(
+                col()
+                    .w_full()
+                    .px(if is_mobile { 14.0 } else { 24.0 })
+                    .py(if is_mobile { 16.0 } else { 20.0 })
+                    .child(list),
+            )
     }
 }
