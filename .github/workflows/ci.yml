@@ -90,9 +90,42 @@ jobs:
           name: rustzone-macos-arm64
           path: target/release/RustZone-*.dmg
 
+  android:
+    name: Android (arm64-v8a + x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android icon rasterizer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android
+
+      - name: Build & sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          bin/bundle-android --release --abi universal
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustzone-android
+          path: target/android/RustZone-*.apk
+
   release:
     name: Publish GitHub Release
-    needs: [linux, macos]
+    needs: [linux, macos, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -664,6 +664,8 @@ pub struct AppState {
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub theme_override: Option<String>,
+    #[serde(default)]
+    pub ui_font_override: Option<String>,
     pub ui_font_size: Option<f32>,
     #[serde(default)]
     pub text_size_version: u8,
@@ -673,6 +675,8 @@ pub struct AppState {
     pub seen_grades: HashMap<u64, HashSet<String>>,
     pub notifications_enabled: bool,
     pub preview_cache_limit_mb: u64,
+    #[serde(default)]
+    pub onboarded: bool,
 }
 
 impl Default for AppState {
@@ -693,6 +697,7 @@ impl Default for AppState {
             sidebar_open: true,
             sidebar_width: 272.0,
             theme_override: None,
+            ui_font_override: None,
             ui_font_size: None,
             text_size_version: 2,
             completed_topics: HashSet::new(),
@@ -701,6 +706,7 @@ impl Default for AppState {
             seen_grades: HashMap::new(),
             notifications_enabled: true,
             preview_cache_limit_mb: 500,
+            onboarded: false,
         }
     }
 }

@@ -46,7 +46,7 @@ pub fn clear_saved_profile() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
 pub fn find_secret_tool() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -67,11 +67,15 @@ fn find_security_tool() -> Option<PathBuf> {
 }
 
 pub fn keyring_available() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
     #[cfg(target_os = "macos")]
     {
         find_security_tool().is_some()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         find_secret_tool().is_some()
     }
@@ -115,6 +119,12 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
         password: password.to_owned(),
     })?;
 
+    #[cfg(target_os = "android")]
+    {
+        let _ = payload;
+        bail!("System keyring credential storage is not used on Android; use WebView sign-in instead.")
+    }
+
     #[cfg(target_os = "macos")]
     {
         let tool = find_security_tool()
@@ -144,7 +154,7 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         let tool = find_secret_tool()
             .context("`secret-tool` is not installed; cannot access the system keyring.")?;
@@ -178,6 +188,11 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
 }
 
 pub fn load_credentials() -> Option<SavedCredentials> {
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
+
     #[cfg(target_os = "macos")]
     {
         let tool = find_security_tool()?;
@@ -209,7 +224,7 @@ pub fn load_credentials() -> Option<SavedCredentials> {
         (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         let tool = find_secret_tool()?;
         let output = Command::new(tool)
@@ -232,6 +247,11 @@ pub fn has_saved_credentials() -> bool {
 }
 
 pub fn clear_credentials() -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     {
         let Some(tool) = find_security_tool() else {
@@ -252,7 +272,7 @@ pub fn clear_credentials() -> Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         let Some(tool) = find_secret_tool() else {
             return Ok(());
@@ -268,6 +288,11 @@ pub fn clear_credentials() -> Result<()> {
 }
 
 pub fn find_chromium() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        return None;
+    }
+
     #[cfg(target_os = "macos")]
     {
         let bundles = [
@@ -465,55 +490,73 @@ impl Drop for BrowserGuard {
 /// When `silent` is true, runs `--headless=new` without showing a window and fails fast if
 /// interactive input (e.g. MFA) is required.
 pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
-    let browser = find_chromium().context(
-        "No Chromium-based browser found (chromium, google-chrome, brave). Use Paste Cookie instead.",
-    )?;
-    let profile = auth_profile_dir();
-    let creds = load_credentials();
-    if silent && !profile.is_dir() && creds.is_none() {
-        return Ok(LoginOutcome::NeedsInteractive);
-    }
-    crate::api::private_dir(&profile)?;
-    cleanup_stale_auth_browsers(&profile);
-
-    let port = pick_free_port()?;
-    let login_url = format!("{BASE}/d2l/home");
-
-    let mut cmd = Command::new(&browser);
-    cmd.arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-default-apps")
-        .arg("--disable-extensions")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    if silent {
-        #[cfg(target_os = "macos")]
-        let ua = "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-        #[cfg(not(target_os = "macos"))]
-        let ua = "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
-        cmd.arg("--headless=new").arg(ua).arg(&login_url);
-    } else {
-        cmd.arg(format!("--app={login_url}"))
-            .arg("--window-size=540,760");
-        #[cfg(target_os = "linux")]
-        cmd.arg("--class=rustzone-auth");
+    #[cfg(target_os = "android")]
+    {
+        if silent {
+            return Ok(LoginOutcome::NeedsInteractive);
+        }
+        let login_url = format!("{BASE}/d2l/home");
+        let cookie_header =
+            crate::android_bridge::webview_login(&login_url, Duration::from_secs(300))?;
+        if !verify_cookie_live(&cookie_header) {
+            bail!("Captured Android WebView cookies were not accepted by LearningZone.");
+        }
+        cache::save_cookie_atomic(cookie_file, &cookie_header)?;
+        return Ok(LoginOutcome::SignedIn);
     }
 
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to launch {}", browser.display()))?;
-    let mut guard = BrowserGuard {
-        child,
-        port,
-        profile,
-    };
+    #[cfg(not(target_os = "android"))]
+    {
+        let browser = find_chromium().context(
+            "No Chromium-based browser found (chromium, google-chrome, brave). Use Paste Cookie instead.",
+        )?;
+        let profile = auth_profile_dir();
+        let creds = load_credentials();
+        if silent && !profile.is_dir() && creds.is_none() {
+            return Ok(LoginOutcome::NeedsInteractive);
+        }
+        crate::api::private_dir(&profile)?;
+        cleanup_stale_auth_browsers(&profile);
 
-    monitor_cdp_for_cookies(&mut guard.child, port, cookie_file, silent, creds.as_ref())
+        let port = pick_free_port()?;
+        let login_url = format!("{BASE}/d2l/home");
+
+        let mut cmd = Command::new(&browser);
+        cmd.arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-address=127.0.0.1")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-default-apps")
+            .arg("--disable-extensions")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if silent {
+            #[cfg(target_os = "macos")]
+            let ua = "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+            #[cfg(not(target_os = "macos"))]
+            let ua = "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+            cmd.arg("--headless=new").arg(ua).arg(&login_url);
+        } else {
+            cmd.arg(format!("--app={login_url}"))
+                .arg("--window-size=540,760");
+            #[cfg(target_os = "linux")]
+            cmd.arg("--class=rustzone-auth");
+        }
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to launch {}", browser.display()))?;
+        let mut guard = BrowserGuard {
+            child,
+            port,
+            profile,
+        };
+
+        monitor_cdp_for_cookies(&mut guard.child, port, cookie_file, silent, creds.as_ref())
+    }
 }
 
 fn pick_free_port() -> Result<u16> {

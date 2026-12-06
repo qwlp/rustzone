@@ -41,10 +41,6 @@ impl RustZone {
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
-                        icon_button("assign/back", "back", "Back (Esc)")
-                            .on_press(|s: &mut RustZone| s.close_assignment()),
-                    )
-                    .child(
                         text(title.as_str())
                             .font(font_ui(14.5, 600.0))
                             .color(rgb(p.foreground))

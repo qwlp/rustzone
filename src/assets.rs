@@ -7,6 +7,8 @@ pub static ICON_AWARD: Icon = Icon::svg("award", r#"<svg xmlns="http://www.w3.or
 pub static ICON_BACK: Icon = Icon::svg("back", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /></svg>"#);
 pub static ICON_BELL: Icon = Icon::svg("bell", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0" /> <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" /></svg>"#);
 pub static ICON_BOOK: Icon = Icon::svg("book", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v16" /> <path d="M20.001 19A2 2 0 0022 17V5a2 2 0 00-1.999-2L16 3.002A5 5 0 0012 5a5 5 0 00-4-2H4a2 2 0 00-2 2v12a2 2 0 001.999 2H8a5 5 0 014 2 5 5 0 014-2z" /></svg>"#);
+pub static ICON_BRAND: Icon = Icon::svg("brand", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><path fill="currentColor" fill-rule="evenodd" d="M164 336H310C374 336 416 376 416 436C416 482 390 516 346 530L424 688H348L278 538H230V688H164ZM230 396V480H306C334 480 350 462 350 438C350 414 334 396 306 396Z"/><path fill="none" stroke="currentColor" stroke-width="38" stroke-linecap="butt" stroke-linejoin="round" d="M458 402C458 368 484 352 516 352C548 352 570 370 570 398C570 424 552 442 516 466L462 504H586"/><path fill="currentColor" d="M642 336H708V624H858V688H642Z"/></svg>"#);
+pub static ICON_BRAND_BAR: Icon = Icon::svg("brand-bar", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><rect x="448" y="566" width="138" height="36" rx="3" fill="currentColor"/></svg>"#);
 pub static ICON_CALENDAR: Icon = Icon::svg("calendar", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v3" /> <path d="M16 2v3" /> <rect x="3" y="3" width="18" height="18" rx="2" /> <path d="M3 9h18" /></svg>"#);
 pub static ICON_CAP: Icon = Icon::svg("cap", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z" /> <path d="M22 10v6" /> <path d="M6 12.5V16a6 3 0 0 0 12 0v-3.5" /></svg>"#);
 pub static ICON_CHECK: Icon = Icon::svg("check", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5" /></svg>"#);
@@ -62,6 +64,8 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "back" => &ICON_BACK,
         "bell" => &ICON_BELL,
         "book" => &ICON_BOOK,
+        "brand" => &ICON_BRAND,
+        "brand-bar" => &ICON_BRAND_BAR,
         "calendar" => &ICON_CALENDAR,
         "cap" => &ICON_CAP,
         "check" => &ICON_CHECK,

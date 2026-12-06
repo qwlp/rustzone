@@ -1,7 +1,8 @@
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 #[cfg(target_os = "macos")]
@@ -22,19 +23,33 @@ pub fn open_command_name() -> &'static str {
 
 /// Opens a URL or local file/directory in the user's default system application.
 pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
-    Command::new(open_command_name())
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+    #[cfg(target_os = "android")]
+    {
+        let s = target.as_ref().to_string_lossy();
+        crate::android_bridge::open_target(&s)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Command::new(open_command_name())
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
 }
 
 /// Reveals a local file in the system file manager (selecting it when supported),
 /// falling back to opening its parent directory.
 pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    #[cfg(target_os = "android")]
+    {
+        open_target(&abs)
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -48,7 +63,7 @@ pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         if !abs.is_dir()
             && let Ok(uri) = url::Url::from_file_path(&abs)
@@ -85,6 +100,12 @@ pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
 pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
+    #[cfg(target_os = "android")]
+    {
+        let _ = abs;
+        anyhow::bail!("Copying local files to the clipboard is not supported on Android")
+    }
+
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("osascript")
@@ -106,7 +127,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         use std::io::Write;
 
@@ -149,6 +170,12 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
 
+    #[cfg(target_os = "android")]
+    {
+        let _ = push_path;
+        return out;
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = Command::new("osascript")
@@ -174,7 +201,7 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
         return out;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         let candidates: &[(&str, &[&str])] = &[
             ("wl-paste", &["--no-newline", "--type", "text/uri-list"]),
@@ -236,6 +263,11 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
 
 /// Sends a best-effort desktop notification.
 pub fn send_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::send_notification(title, body);
+    }
+
     #[cfg(target_os = "macos")]
     {
         let _ = Command::new("osascript")
@@ -256,7 +288,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
             .spawn();
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         let _ = Command::new("notify-send")
             .args(["-a", "RustZone", "-i", "rustzone", title, body])
@@ -268,6 +300,11 @@ pub fn send_desktop_notification(title: &str, body: &str) {
 }
 
 pub fn cache_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::cache_dir().join("rustzone")
+    }
+
     #[cfg(target_os = "macos")]
     {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -276,7 +313,7 @@ pub fn cache_dir() -> PathBuf {
             .join("rustzone")
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -289,6 +326,11 @@ pub fn cache_dir() -> PathBuf {
 }
 
 pub fn state_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bridge::files_dir().join("state")
+    }
+
     #[cfg(target_os = "macos")]
     {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -297,7 +339,7 @@ pub fn state_dir() -> PathBuf {
             .join("rustzone")
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     {
         std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -312,13 +354,19 @@ pub fn state_dir() -> PathBuf {
 }
 
 pub fn downloads_dir() -> PathBuf {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "android")]
+    {
+        return crate::android_bridge::downloads_dir().join("LearningZone");
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
     if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR")
         && !dir.is_empty()
     {
         return PathBuf::from(dir).join("LearningZone");
     }
 
+    #[cfg(not(target_os = "android"))]
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
         .join("Downloads")
         .join("LearningZone")

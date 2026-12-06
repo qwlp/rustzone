@@ -15,6 +15,8 @@ fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .px(16.0)
+        .py(16.0)
         .center()
         .fill(Color::BLACK.alpha(0.52))
         .backdrop_blur(8.0)
@@ -37,7 +39,8 @@ impl RustZone {
             ("Refresh data", "Sync courses & content now", "Action", PaletteAction::Refresh),
             ("Sign in with Browser", "Open DMU SSO sign-in popup", "Auth", PaletteAction::BrowserLogin),
             ("Paste Session Cookie", "Manually update session cookie", "Auth", PaletteAction::CookieModal),
-            ("Settings", "Themes, font size, keyring, cache", "App", PaletteAction::Settings),
+            ("Settings", "Themes, font, keyring, cache", "App", PaletteAction::Settings),
+            ("Setup & Onboarding", "Guided DMU sign-in, keyring & theme setup", "App", PaletteAction::Onboarding),
         ];
         for (title, sub, badge, action) in builtins {
             if q.is_empty()
@@ -153,7 +156,8 @@ impl RustZone {
 
         let card = col()
             .key("modal/palette-card")
-            .w(580.0)
+            .w_full()
+            .max_w(580.0)
             .h(480.0)
             .radius(r_lg())
             .continuous_corners()
@@ -199,116 +203,486 @@ impl RustZone {
 
     pub fn settings_modal(&self) -> El {
         let p = palette();
+        let tab = self.settings_tab;
 
-        // Theme swatches
-        let mut themes_row = row().w_full().gap(8.0).flex_wrap();
-        let auto_active = self.state.theme_override.is_none();
-        themes_row = themes_row.child(motion::interactive(
-            el().key("theme/auto")
-                .px(11.0)
-                .py(7.0)
-                .radius(r_sm())
-                .continuous_corners()
-                .fill(if auto_active { rgb(p.accent) } else { rgb(p.raised) })
-                .border(1.0, if auto_active { rgb(p.accent) } else { divider_subtle() })
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut RustZone| s.set_theme_override(None))
-                .child(
-                    text("System / Omarchy")
-                        .font(font_ui(12.0, 600.0))
-                        .color(if auto_active {
-                            contrast_text(p.accent)
-                        } else {
-                            rgb(p.foreground)
-                        }),
-                ),
-        ));
-        for entry in &self.available_themes {
-            let active = self.state.theme_override.as_deref() == Some(entry.name.as_str());
-            let name = entry.name.clone();
-            themes_row = themes_row.child(motion::interactive(
+        let tab_btn = |ix: usize, ic: &str, label: &str| {
+            let active = tab == ix;
+            let fg = if active {
+                contrast_text(p.accent)
+            } else {
+                rgb(p.muted)
+            };
+            motion::interactive(
                 row()
-                    .key(format!("theme/{}", entry.name))
+                    .key(format!("settings/tab/{ix}"))
                     .px(10.0)
-                    .py(6.5)
+                    .py(5.0)
                     .items_center()
-                    .gap(7.0)
-                    .radius(r_sm())
+                    .gap(6.0)
+                    .radius(r_pill())
                     .continuous_corners()
-                    .fill(if active { tint(p.accent, 0x26) } else { rgb(p.raised) })
-                    .border(1.0, if active { rgb(p.accent) } else { divider_subtle() })
+                    .fill(if active {
+                        rgb(p.accent)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(if active {
+                        rgb(p.accent)
+                    } else {
+                        tint(p.foreground, 0x12)
+                    })
+                    .motion(motion::SNAPPY)
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| s.set_theme_override(Some(name.clone())))
+                    .on_press(move |s: &mut RustZone| s.settings_tab = ix)
+                    .child(icon(ic, 12.5, fg))
                     .child(
-                        el().size(12.0, 12.0)
-                            .radius(6.0)
-                            .fill(rgb(entry.accent))
-                            .border(1.0, rgb(entry.foreground)),
+                        text(label)
+                            .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                            .color(fg),
+                    ),
+            )
+        };
+
+        let body = match tab {
+            0 => {
+                // ── Appearance Tab ───────────────────────────────────────────
+                let render_theme_tile =
+                    |key: String, label: String, bg: u32, acc: u32, grn: u32, active: bool, target: Option<String>| {
+                        motion::interactive(
+                            row()
+                                .key(key)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(10.0)
+                                .py(8.0)
+                                .items_center()
+                                .justify_between()
+                                .gap(8.0)
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(if active {
+                                    tint(p.accent, 0x22)
+                                } else {
+                                    rgb(p.background)
+                                })
+                                .border(
+                                    1.0,
+                                    if active {
+                                        rgb(p.accent)
+                                    } else {
+                                        divider_subtle()
+                                    },
+                                )
+                                .hover_fill(rgb(p.raised))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut RustZone| {
+                                    s.set_theme_override(target.clone())
+                                })
+                                .child(
+                                    text(label)
+                                        .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(3.0)
+                                        .child(
+                                            el().size(9.0, 9.0)
+                                                .radius(5.0)
+                                                .fill(rgb(bg))
+                                                .border(1.0, tint(p.foreground, 0x30)),
+                                        )
+                                        .child(el().size(9.0, 9.0).radius(5.0).fill(rgb(acc)))
+                                        .child(el().size(9.0, 9.0).radius(5.0).fill(rgb(grn))),
+                                ),
+                        )
+                    };
+
+                // Built-in themes (System + 8 curated built-in palettes) in a strict 3-col grid
+                let mut builtin_tiles: Vec<El> = Vec::new();
+                builtin_tiles.push(render_theme_tile(
+                    "theme/auto".into(),
+                    "System".into(),
+                    p.background,
+                    p.accent,
+                    p.green,
+                    self.state.theme_override.is_none(),
+                    None,
+                ));
+                for entry in self.available_themes.iter().filter(|e| e.builtin) {
+                    let active =
+                        self.state.theme_override.as_deref() == Some(entry.name.as_str());
+                    builtin_tiles.push(render_theme_tile(
+                        format!("theme/{}", entry.name),
+                        entry.name.clone(),
+                        entry.background,
+                        entry.accent,
+                        entry.green,
+                        active,
+                        Some(entry.name.clone()),
+                    ));
+                }
+
+                let mut builtin_grid = col().w_full().gap(8.0);
+                let mut iter = builtin_tiles.into_iter();
+                loop {
+                    let mut r = row().w_full().gap(8.0);
+                    let mut count = 0;
+                    for _ in 0..3 {
+                        if let Some(tile) = iter.next() {
+                            r = r.child(tile);
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        break;
+                    }
+                    for _ in count..3 {
+                        r = r.child(el().grow(1.0).min_w(0.0));
+                    }
+                    builtin_grid = builtin_grid.child(r);
+                }
+
+                // Optional Omarchy themes on disk
+                let omarchy_entries: Vec<_> =
+                    self.available_themes.iter().filter(|e| !e.builtin).collect();
+                let omarchy_section = if !omarchy_entries.is_empty() {
+                    let mut grid = col().w_full().gap(8.0);
+                    for chunk in omarchy_entries.chunks(3) {
+                        let mut r = row().w_full().gap(8.0);
+                        for entry in chunk {
+                            let active = self.state.theme_override.as_deref()
+                                == Some(entry.name.as_str());
+                            r = r.child(render_theme_tile(
+                                format!("theme/omarchy/{}", entry.name),
+                                entry.name.clone(),
+                                entry.background,
+                                entry.accent,
+                                entry.green,
+                                active,
+                                Some(entry.name.clone()),
+                            ));
+                        }
+                        for _ in chunk.len()..3 {
+                            r = r.child(el().grow(1.0).min_w(0.0));
+                        }
+                        grid = grid.child(r);
+                    }
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(caption("Omarchy"))
+                        .child(grid)
+                } else {
+                    el()
+                };
+
+                // Font dropdown selector (System / Sans / Mono + installed system fonts)
+                let cur_font_label = match self.state.ui_font_override.as_deref() {
+                    None => "System (Default)".to_owned(),
+                    Some("sans-serif") => "System Sans".to_owned(),
+                    Some("monospace") => "System Mono".to_owned(),
+                    Some(name) => name.to_owned(),
+                };
+                let dd_open = self.font_dropdown_open;
+
+                let mut font_section = col().w_full().gap(8.0).child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(7.0)
+                                .child(icon("type", 14.0, rgb(p.muted)))
+                                .child(
+                                    text("Font")
+                                        .font(font_ui(13.0, 600.0))
+                                        .color(rgb(p.foreground)),
+                                ),
+                        )
+                        .child(motion::interactive(
+                            row()
+                                .key("settings/font-dropdown-trigger")
+                                .w(260.0)
+                                .px(11.0)
+                                .py(7.0)
+                                .items_center()
+                                .justify_between()
+                                .gap(8.0)
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(rgb(p.background))
+                                .border(
+                                    1.0,
+                                    if dd_open {
+                                        rgb(p.accent)
+                                    } else {
+                                        divider_color()
+                                    },
+                                )
+                                .hover_fill(rgb(p.raised))
+                                .cursor(Cursor::Pointer)
+                                .on_press(|s: &mut RustZone| {
+                                    s.font_dropdown_open = !s.font_dropdown_open;
+                                    if s.font_dropdown_open {
+                                        s.font_override_edit.clear();
+                                    }
+                                })
+                                .child(
+                                    text(cur_font_label)
+                                        .font(font_ui(12.5, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(
+                                    icon("chevron", 12.5, rgb(p.muted))
+                                        .icon_rotation(if dd_open {
+                                            std::f32::consts::FRAC_PI_2
+                                        } else {
+                                            0.0
+                                        })
+                                        .motion(motion::SNAPPY),
+                                ),
+                        )),
+                );
+
+                if dd_open {
+                    let q = self.font_override_edit.text.trim().to_lowercase();
+                    let cur = self.state.ui_font_override.as_deref();
+                    let mut opts = col().w_full().gap(2.0);
+
+                    let built_in_fonts: &[(&str, Option<&str>)] = &[
+                        ("System (Default)", None),
+                        ("System Sans", Some("sans-serif")),
+                        ("System Mono", Some("monospace")),
+                    ];
+                    for (ix, (label, val)) in built_in_fonts.iter().enumerate() {
+                        if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                            continue;
+                        }
+                        let active = cur == *val;
+                        let target = val.map(str::to_owned);
+                        opts = opts.child(motion::interactive(
+                            row()
+                                .key(format!("font-opt/builtin/{ix}"))
+                                .w_full()
+                                .px(10.0)
+                                .py(6.5)
+                                .items_center()
+                                .justify_between()
+                                .radius(r_sm())
+                                .fill(if active {
+                                    tint(p.accent, 0x22)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .hover_fill(rgb(p.raised))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut RustZone| {
+                                    s.set_ui_font_override(target.clone());
+                                })
+                                .child(
+                                    text(*label)
+                                        .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
+                                        .color(if active {
+                                            rgb(p.accent)
+                                        } else {
+                                            rgb(p.foreground)
+                                        }),
+                                )
+                                .child(if active {
+                                    icon("check", 12.5, rgb(p.accent))
+                                } else {
+                                    el()
+                                }),
+                        ));
+                    }
+
+                    for (ix, fname) in self
+                        .available_fonts
+                        .iter()
+                        .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+                        .take(80)
+                        .enumerate()
+                    {
+                        let active = cur == Some(fname.as_str());
+                        let target = fname.clone();
+                        opts = opts.child(motion::interactive(
+                            row()
+                                .key(format!("font-opt/sys/{ix}"))
+                                .w_full()
+                                .px(10.0)
+                                .py(6.5)
+                                .items_center()
+                                .justify_between()
+                                .radius(r_sm())
+                                .fill(if active {
+                                    tint(p.accent, 0x22)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .hover_fill(rgb(p.raised))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut RustZone| {
+                                    s.set_ui_font_override(Some(target.clone()));
+                                })
+                                .child(
+                                    text(fname.as_str())
+                                        .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
+                                        .color(if active {
+                                            rgb(p.accent)
+                                        } else {
+                                            rgb(p.foreground)
+                                        })
+                                        .truncate(),
+                                )
+                                .child(if active {
+                                    icon("check", 12.5, rgb(p.accent))
+                                } else {
+                                    el()
+                                }),
+                        ));
+                    }
+
+                    font_section = font_section.child(
+                        col()
+                            .key("settings/font-dropdown-panel")
+                            .w_full()
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(rgb(p.background))
+                            .border(1.0, divider_color())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .px(10.0)
+                                    .py(8.0)
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(icon("search", 13.0, rgb(p.muted)))
+                                    .child(
+                                        text_input(&self.font_override_edit, font_ui(12.5, 400.0))
+                                            .key("settings/font-search")
+                                            .label("Filter fonts")
+                                            .single_line()
+                                            .grow(1.0)
+                                            .color(rgb(p.foreground))
+                                            .placeholder("Filter installed fonts…", rgb(p.muted))
+                                            .on_edit(|s: &mut RustZone| &mut s.font_override_edit),
+                                    ),
+                            )
+                            .child(h_divider())
+                            .child(
+                                col()
+                                    .key("scroll/font-list")
+                                    .w_full()
+                                    .h(190.0)
+                                    .padding(6.0)
+                                    .scroll(scroll_spec())
+                                    .child(opts),
+                            ),
+                    );
+                }
+
+                let font_row = font_section;
+
+                let size_row = row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(7.0)
+                            .child(icon("type", 14.0, rgb(p.muted)))
+                            .child(
+                                text("Size")
+                                    .font(font_ui(13.0, 600.0))
+                                    .color(rgb(p.foreground)),
+                            ),
                     )
                     .child(
-                        text(entry.name.as_str())
-                            .font(font_ui(12.0, 500.0))
-                            .color(rgb(p.foreground)),
-                    ),
-            ));
-        }
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                button("settings/font-minus", "−")
+                                    .on_press(|s: &mut RustZone| s.adjust_ui_font_size(-1.0)),
+                            )
+                            .child(
+                                el().w(48.0).center().child(
+                                    text(format!("{:.0}px", palette().font_size))
+                                        .font(font_ui(12.5, 600.0))
+                                        .color(rgb(p.foreground)),
+                                ),
+                            )
+                            .child(
+                                button("settings/font-plus", "+")
+                                    .on_press(|s: &mut RustZone| s.adjust_ui_font_size(1.0)),
+                            )
+                            .child(
+                                icon_button("settings/font-reset", "refresh", "Reset font size")
+                                    .on_press(|s: &mut RustZone| s.reset_ui_font_size()),
+                            ),
+                    );
 
-        let body = col()
-            .w_full()
-            .padding(20.0)
-            .gap(18.0)
-            // Appearance
-            .child(
                 col()
                     .w_full()
-                    .gap(10.0)
+                    .padding(20.0)
+                    .gap(16.0)
                     .child(
-                        text("Appearance")
-                            .font(font_ui(13.5, 700.0))
-                            .color(rgb(p.foreground)),
+                        col()
+                            .w_full()
+                            .gap(10.0)
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(7.0)
+                                    .child(icon("star", 14.0, rgb(p.accent)))
+                                    .child(
+                                        text("Theme")
+                                            .font(font_ui(13.0, 600.0))
+                                            .color(rgb(p.foreground)),
+                                    ),
+                            )
+                            .child(builtin_grid)
+                            .child(omarchy_section),
                     )
-                    .child(themes_row)
+                    .child(h_divider())
+                    .child(font_row)
+                    .child(h_divider())
+                    .child(size_row)
+            }
+            1 => {
+                // ── Account Tab ──────────────────────────────────────────────
+                col()
+                    .w_full()
+                    .padding(20.0)
+                    .gap(14.0)
                     .child(
                         row()
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .child(caption(format!(
-                                "Interface font size: {:.0} px",
-                                palette().font_size
-                            )))
                             .child(
                                 row()
-                                    .gap(6.0)
+                                    .items_center()
+                                    .gap(7.0)
+                                    .child(icon("key", 14.5, rgb(p.accent)))
                                     .child(
-                                        button("settings/font-minus", "−")
-                                            .on_press(|s: &mut RustZone| s.adjust_ui_font_size(-1.0)),
-                                    )
-                                    .child(
-                                        button("settings/font-reset", "Reset")
-                                            .on_press(|s: &mut RustZone| s.reset_ui_font_size()),
-                                    )
-                                    .child(
-                                        button("settings/font-plus", "+")
-                                            .on_press(|s: &mut RustZone| s.adjust_ui_font_size(1.0)),
+                                        text("DMU Auto Sign-in")
+                                            .font(font_ui(13.5, 600.0))
+                                            .color(rgb(p.foreground)),
                                     ),
-                            ),
-                    ),
-            )
-            .child(h_divider())
-            // DMU Keyring Credentials
-            .child(
-                col()
-                    .w_full()
-                    .gap(10.0)
-                    .child(
-                        row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("DMU Auto Sign-in (System Keyring)")
-                                    .font(font_ui(13.5, 700.0))
-                                    .color(rgb(p.foreground)),
                             )
                             .child(pill(
                                 if self.has_saved_credentials {
@@ -326,7 +700,7 @@ impl RustZone {
                     .child(
                         row()
                             .w_full()
-                            .gap(8.0)
+                            .gap(10.0)
                             .child(
                                 el().grow(1.0)
                                     .px(10.0)
@@ -341,7 +715,7 @@ impl RustZone {
                                             .single_line()
                                             .w_full()
                                             .color(rgb(p.foreground))
-                                            .placeholder("DMU username (e.g. p1234567)", rgb(p.muted))
+                                            .placeholder("Username (e.g. p1234567)", rgb(p.muted))
                                             .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
                                     ),
                             )
@@ -367,70 +741,131 @@ impl RustZone {
                     )
                     .child(
                         row()
-                            .gap(8.0)
+                            .w_full()
+                            .items_center()
+                            .justify_between()
                             .child(
-                                button_accent("settings/save-creds", "Save credentials")
-                                    .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
-                            )
-                            .child(
-                                button("settings/clear-creds", "Clear")
-                                    .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
-                            )
-                            .child(
-                                button("settings/browser-login", "Sign in via browser")
-                                    .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                            ),
-                    ),
-            )
-            .child(h_divider())
-            // Cache stats
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Preview & Download Cache")
-                                    .font(font_ui(13.5, 700.0))
-                                    .color(rgb(p.foreground)),
+                                row()
+                                    .gap(8.0)
+                                    .child(
+                                        button_accent("settings/save-creds", "Save")
+                                            .on_press(|s: &mut RustZone| s.save_dmu_credentials()),
+                                    )
+                                    .child(
+                                        button("settings/clear-creds", "Clear")
+                                            .on_press(|s: &mut RustZone| s.clear_dmu_credentials()),
+                                    ),
                             )
                             .child(
                                 row()
-                                    .items_center()
-                                    .gap(12.0)
+                                    .gap(8.0)
                                     .child(
-                                        row()
-                                            .items_center()
-                                            .gap(5.0)
-                                            .child(icon("layers", 12.0, rgb(p.muted)))
+                                        button_icon(
+                                            "settings/onboarding",
+                                            "star",
+                                            "Setup wizard",
+                                        )
+                                        .on_press(|s: &mut RustZone| s.open_onboarding()),
+                                    )
+                                    .child(
+                                        button_icon(
+                                            "settings/browser-login",
+                                            "external",
+                                            "Browser sign-in",
+                                        )
+                                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                                    ),
+                            ),
+                    )
+            }
+            _ => {
+                // ── Storage Tab ──────────────────────────────────────────────
+                col()
+                    .w_full()
+                    .padding(20.0)
+                    .gap(14.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .px(14.0)
+                            .py(12.0)
+                            .items_center()
+                            .justify_between()
+                            .radius(r_md())
+                            .fill(rgb(p.background))
+                            .border(1.0, divider_subtle())
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(10.0)
+                                    .child(icon("layers", 16.0, rgb(p.accent)))
+                                    .child(
+                                        col()
+                                            .gap(2.0)
+                                            .child(
+                                                text("Preview Cache")
+                                                    .font(font_ui(13.0, 600.0))
+                                                    .color(rgb(p.foreground)),
+                                            )
                                             .child(caption(cache::format_bytes(
                                                 self.cache_stats.previews_bytes,
                                             ))),
-                                    )
+                                    ),
+                            )
+                            .child(
+                                button_icon("settings/clear-cache", "trash", "Clear")
+                                    .on_press(|s: &mut RustZone| s.clear_preview_cache()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .px(14.0)
+                            .py(12.0)
+                            .items_center()
+                            .justify_between()
+                            .radius(r_md())
+                            .fill(rgb(p.background))
+                            .border(1.0, divider_subtle())
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(10.0)
+                                    .child(icon("download", 16.0, rgb(p.green)))
                                     .child(
-                                        row()
-                                            .items_center()
-                                            .gap(5.0)
-                                            .child(icon("download", 12.0, rgb(p.muted)))
+                                        col()
+                                            .gap(2.0)
+                                            .child(
+                                                text("Downloads")
+                                                    .font(font_ui(13.0, 600.0))
+                                                    .color(rgb(p.foreground)),
+                                            )
                                             .child(caption(cache::format_bytes(
                                                 self.cache_stats.downloads_bytes,
                                             ))),
                                     ),
+                            )
+                            .child(
+                                icon_button(
+                                    "settings/open-downloads",
+                                    "folder_open",
+                                    "Open Downloads folder",
+                                )
+                                .on_press(|_: &mut RustZone| {
+                                    let dir = cache::downloads_dir();
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let _ = crate::platform::open_target(&dir);
+                                }),
                             ),
                     )
-                    .child(
-                        button_icon("settings/clear-cache", "trash", "Clear previews")
-                            .on_press(|s: &mut RustZone| s.clear_preview_cache()),
-                    ),
-            );
+            }
+        };
 
         let card = col()
             .key("modal/settings-card")
-            .w(640.0)
-            .h(560.0)
+            .w_full()
+            .max_w(660.0)
+            .h(540.0)
             .radius(r_lg())
             .continuous_corners()
             .clip_rounded(r_lg())
@@ -443,13 +878,28 @@ impl RustZone {
                 row()
                     .w_full()
                     .px(20.0)
-                    .py(14.0)
+                    .py(13.0)
                     .items_center()
                     .justify_between()
+                    .gap(12.0)
                     .child(
-                        text("Settings")
-                            .font(font_ui(16.0, 700.0))
-                            .color(rgb(p.foreground)),
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(icon("settings", 16.0, rgb(p.accent)))
+                            .child(
+                                text("Settings")
+                                    .font(font_ui(15.5, 700.0))
+                                    .color(rgb(p.foreground)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(4.0)
+                            .child(tab_btn(0, "star", "Appearance"))
+                            .child(tab_btn(1, "key", "Account"))
+                            .child(tab_btn(2, "layers", "Storage")),
                     )
                     .child(
                         icon_button("settings/close", "close", "Close (Esc)")
@@ -515,7 +965,8 @@ impl RustZone {
 
         let card = col()
             .key("modal/cookie-card")
-            .w(500.0)
+            .w_full()
+            .max_w(500.0)
             .radius(r_lg())
             .continuous_corners()
             .fill(rgb(p.panel))
@@ -557,7 +1008,8 @@ impl RustZone {
 
         let card = col()
             .key("modal/note-card")
-            .w(680.0)
+            .w_full()
+            .max_w(680.0)
             .h(520.0)
             .radius(r_lg())
             .continuous_corners()
@@ -721,6 +1173,7 @@ impl RustZone {
             ("/".into(), "Focus search filter"),
             ("1 – 4".into(), "Switch top-level view or course tab"),
             ("R".into(), "Refresh current data"),
+            ("y".into(), "Yank selected file to clipboard"),
             (format!("{m},"), "Open Settings"),
             (format!("{m}+ / {m}- / {m}0"), "Zoom PDF or adjust UI font size"),
             (format!("{m}S"), "Save topic note"),
@@ -749,7 +1202,8 @@ impl RustZone {
 
         let card = col()
             .key("modal/help-card")
-            .w(460.0)
+            .w_full()
+            .max_w(460.0)
             .radius(r_lg())
             .continuous_corners()
             .fill(rgb(p.panel))

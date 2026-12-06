@@ -1,5 +1,6 @@
 use crate::cache;
 use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "android"))]
 use mupdf::{Colorspace, Document as MuDocument, Matrix, TextExtractOptions};
 use rune::Pixels;
 use serde::{Deserialize, Serialize};
@@ -194,7 +195,8 @@ pub fn ensure_pdf_path(
 }
 
 /// Extracts all page aspect ratios, normalized word bounding boxes, and clickable links in-process
-/// using bundled MuPDF (~10–30ms for a typical lecture deck, zero subprocesses).
+/// using bundled MuPDF on desktop or Android's native `PdfRenderer` on Android.
+#[cfg(not(target_os = "android"))]
 pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>)> {
     let doc = MuDocument::open(pdf_path)
         .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
@@ -265,6 +267,7 @@ pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>
 
 /// Renders a single PDF page directly in-memory via MuPDF into a Rune `Pixels` buffer
 /// at exact physical pixel width `target_width_px` (~3–6ms/page, zero disk I/O).
+#[cfg(not(target_os = "android"))]
 pub fn render_page_to_gpu_image(
     doc: &MuDocument,
     page_ix: usize,
@@ -289,6 +292,7 @@ pub fn render_page_to_gpu_image(
 }
 
 /// Opens a PDF with MuPDF and streams rendered GPU `Pixels` pages in memory.
+#[cfg(not(target_os = "android"))]
 pub fn stream_pdf_pages(
     pdf_path: &Path,
     from_page: usize,
@@ -308,6 +312,45 @@ pub fn stream_pdf_pages(
             && !on_page(ix, img)
         {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.
+#[cfg(target_os = "android")]
+pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>)> {
+    let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
+    let total = aspects.len();
+    let layouts = aspects
+        .into_iter()
+        .map(|aspect| PdfPageLayout {
+            aspect: aspect.clamp(0.35, 2.5),
+            words: Vec::new(),
+            links: Vec::new(),
+        })
+        .collect();
+    Ok((total, layouts))
+}
+
+/// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.
+#[cfg(target_os = "android")]
+pub fn stream_pdf_pages(
+    pdf_path: &Path,
+    from_page: usize,
+    to_page: usize,
+    target_width_px: f32,
+    mut on_page: impl FnMut(usize, Pixels) -> bool,
+) -> Result<()> {
+    let width_px = target_width_px.round().clamp(320.0, 2048.0) as u32;
+    let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
+    let end = to_page.min(aspects.len());
+    for ix in from_page..end {
+        if let Ok((w, h, rgba)) = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px) {
+            let img = Pixels::from_rgba(w, h, rgba);
+            if !on_page(ix, img) {
+                break;
+            }
         }
     }
     Ok(())

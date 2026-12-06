@@ -1,6 +1,6 @@
 # Maintainer: Sokpiseth Thin <sokpiseth.thin@gmail.com>
 pkgname=rustzone
-pkgver=0.5.1
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Native student client for DMU LearningZone'
 arch=('x86_64')

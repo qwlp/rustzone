@@ -20,19 +20,27 @@ fn intern_font_name(name: &str) -> &'static str {
 
 fn ui_family() -> Family {
     let f = palette().font.clone();
-    if f.is_empty() || f.eq_ignore_ascii_case("monospace") {
+    let t = f.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("monospace") || t.eq_ignore_ascii_case("mono") {
         Family::SystemMono
+    } else if t.eq_ignore_ascii_case("sans-serif")
+        || t.eq_ignore_ascii_case("sans")
+        || t.eq_ignore_ascii_case("system")
+        || t == ".AppleSystemUIFont"
+    {
+        Family::Sans
     } else {
-        Family::Named(intern_font_name(&f))
+        Family::Named(intern_font_name(t))
     }
 }
 
 fn prose_family() -> Family {
     let f = palette().prose_font.clone();
-    if f.is_empty() || f.eq_ignore_ascii_case("sans-serif") {
+    let t = f.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("sans-serif") || t == ".AppleSystemUIFont" {
         Family::Sans
     } else {
-        Family::Named(intern_font_name(&f))
+        Family::Named(intern_font_name(t))
     }
 }
 

@@ -4,6 +4,7 @@ mod content;
 mod courses;
 mod feeds;
 mod modals;
+mod onboarding;
 mod preview;
 pub mod quiz;
 

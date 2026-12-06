@@ -114,11 +114,67 @@ echo "Bundled $APP (v${VERSION}, ${ARCH}, signed with '${SIGN_ID}')"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
   DMG="target/release/RustZone-${VERSION}-${ARCH}.dmg"
-  rm -f "$DMG"
+  RW_DMG="$TMP_DIR/RustZone-rw.dmg"
+  VOL_NAME="RustZone ${VERSION}"
+  rm -f "$DMG" "$RW_DMG"
   STAGING="$TMP_DIR/dmg-staging"
-  mkdir -p "$STAGING"
+  mkdir -p "$STAGING/.background"
   cp -R "$APP" "$STAGING/"
   ln -s /Applications "$STAGING/Applications"
-  hdiutil create -volname "RustZone ${VERSION}" -srcfolder "$STAGING" -ov -format UDZO "$DMG"
-  echo "Created $DMG"
+
+  # Render Retina DMG background image from packaging/dmg-background.svg
+  BG_PNG="$STAGING/.background/background.png"
+  if [[ -f packaging/dmg-background.svg ]]; then
+    if command -v rsvg-convert >/dev/null 2>&1; then
+      rsvg-convert -w 1280 -h 800 packaging/dmg-background.svg -o "$BG_PNG"
+    elif command -v resvg >/dev/null 2>&1; then
+      resvg -w 1280 -h 800 packaging/dmg-background.svg "$BG_PNG"
+    fi
+  fi
+
+  # Attach custom volume icon if .icns was generated
+  if [[ -f "$APP/Contents/Resources/RustZone.icns" ]]; then
+    cp "$APP/Contents/Resources/RustZone.icns" "$STAGING/.VolumeIcon.icns"
+  fi
+
+  hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGING" -ov -format UDRW -fs HFS+ "$RW_DMG"
+
+  MOUNT_POINT="/Volumes/$VOL_NAME"
+  ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" 2>&1 || true)"
+  if [[ -d "$MOUNT_POINT" ]]; then
+    if command -v SetFile >/dev/null 2>&1 && [[ -f "$MOUNT_POINT/.VolumeIcon.icns" ]]; then
+      SetFile -a C "$MOUNT_POINT" || true
+    fi
+
+    # Style Finder DMG window (best-effort; skipped cleanly if headless CI has no Finder UI)
+    if [[ -f "$MOUNT_POINT/.background/background.png" ]]; then
+      osascript <<APPLESCRIPT || true
+tell application "Finder"
+  tell disk "$VOL_NAME"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 140, 840, 540}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 104
+    set background picture of viewOptions to file ".background:background.png"
+    set position of item "RustZone.app" of container window to {180, 205}
+    set position of item "Applications" of container window to {460, 205}
+    close
+    open
+    update without registering applications
+    delay 1
+  end tell
+end tell
+APPLESCRIPT
+    fi
+
+    sync
+    hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force || true
+  fi
+
+  hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG"
+  echo "Created styled $DMG"
 fi

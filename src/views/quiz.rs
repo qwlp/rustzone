@@ -123,10 +123,6 @@ impl RustZone {
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
-                        icon_button("quiz/back", "back", "Exit quiz (Esc)")
-                            .on_press(|s: &mut RustZone| s.close_quiz()),
-                    )
-                    .child(
                         text(title.as_str())
                             .font(font_ui(14.5, 700.0))
                             .color(rgb(p.foreground))

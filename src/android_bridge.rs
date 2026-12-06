@@ -1,0 +1,310 @@
+#![cfg(target_os = "android")]
+
+use anyhow::{Context, Result, anyhow, bail};
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JByteArray, JClass, JFloatArray, JObject, JString, JValue},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock, mpsc},
+    time::Duration,
+};
+
+struct BridgeState {
+    vm: JavaVM,
+    bridge_obj: GlobalRef,
+    files_dir: PathBuf,
+    cache_dir: PathBuf,
+    downloads_dir: PathBuf,
+}
+
+static BRIDGE: OnceLock<Mutex<Option<BridgeState>>> = OnceLock::new();
+static LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<Result<String, String>>>>> =
+    OnceLock::new();
+
+fn bridge_slot() -> &'static Mutex<Option<BridgeState>> {
+    BRIDGE.get_or_init(|| Mutex::new(None))
+}
+
+fn login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<Result<String, String>>>> {
+    LOGIN_WAITERS.get_or_init(|| Mutex::new(None))
+}
+
+/// Called from Kotlin `RustZoneBridge.nativeInit(...)` in `RustZoneActivity.onCreate`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeInit<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    bridge_instance: JObject<'local>,
+    files_dir: JString<'local>,
+    cache_dir: JString<'local>,
+    downloads_dir: JString<'local>,
+) {
+    let Ok(vm) = env.get_java_vm() else {
+        return;
+    };
+    let Ok(bridge_obj) = env.new_global_ref(bridge_instance) else {
+        return;
+    };
+    let files: String = env
+        .get_string(&files_dir)
+        .map(Into::into)
+        .unwrap_or_else(|_| "/data/local/tmp/rustzone/files".into());
+    let cache: String = env
+        .get_string(&cache_dir)
+        .map(Into::into)
+        .unwrap_or_else(|_| "/data/local/tmp/rustzone/cache".into());
+    let downloads: String = env
+        .get_string(&downloads_dir)
+        .map(Into::into)
+        .unwrap_or_else(|_| format!("{files}/downloads"));
+
+    if let Ok(mut guard) = bridge_slot().lock() {
+        *guard = Some(BridgeState {
+            vm,
+            bridge_obj,
+            files_dir: PathBuf::from(files),
+            cache_dir: PathBuf::from(cache),
+            downloads_dir: PathBuf::from(downloads),
+        });
+    }
+}
+
+/// Called from Kotlin when `WebLoginActivity` finishes with either a cookie header or an error/cancellation.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLoginResult<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    cookie_header: JString<'local>,
+    error_message: JString<'local>,
+) {
+    let cookie: String = if cookie_header.is_null() {
+        String::new()
+    } else {
+        env.get_string(&cookie_header)
+            .map(Into::into)
+            .unwrap_or_default()
+    };
+    let error: String = if error_message.is_null() {
+        String::new()
+    } else {
+        env.get_string(&error_message)
+            .map(Into::into)
+            .unwrap_or_default()
+    };
+
+    let tx = login_waiter_slot()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(tx) = tx {
+        if !cookie.trim().is_empty() {
+            let _ = tx.send(Ok(cookie));
+        } else {
+            let msg = if error.trim().is_empty() {
+                "Sign-in was cancelled.".to_owned()
+            } else {
+                error
+            };
+            let _ = tx.send(Err(msg));
+        }
+    }
+}
+
+pub fn files_dir() -> PathBuf {
+    bridge_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.files_dir.clone()))
+        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/rustzone/files"))
+}
+
+pub fn cache_dir() -> PathBuf {
+    bridge_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.cache_dir.clone()))
+        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/rustzone/cache"))
+}
+
+pub fn downloads_dir() -> PathBuf {
+    bridge_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.downloads_dir.clone()))
+        .unwrap_or_else(|| files_dir().join("LearningZone"))
+}
+
+fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
+    let (vm_ptr, bridge_ref) = {
+        let guard = bridge_slot()
+            .lock()
+            .map_err(|_| anyhow!("Android bridge mutex poisoned"))?;
+        let state = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("Android bridge is not initialized"))?;
+        (state.vm.get_java_vm_pointer(), state.bridge_obj.clone())
+    };
+    // SAFETY: `vm_ptr` comes from the live process-wide `JavaVM` stored in `BRIDGE`.
+    let vm = unsafe { JavaVM::from_raw(vm_ptr) }
+        .context("Failed to acquire JavaVM handle")?;
+    let mut env = vm
+        .attach_current_thread()
+        .context("Failed to attach thread to Android JVM")?;
+    let result = f(&mut env, bridge_ref.as_obj());
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    result
+}
+
+pub fn open_target(target: &str) -> Result<()> {
+    with_bridge(|env, bridge| {
+        let jtarget = env.new_string(target)?;
+        let ok = env
+            .call_method(
+                bridge,
+                "openTarget",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&jtarget)],
+            )?
+            .z()?;
+        if !ok {
+            bail!("No Android app could open {target}");
+        }
+        Ok(())
+    })
+}
+
+pub fn send_notification(title: &str, body: &str) {
+    let _ = with_bridge(|env, bridge| {
+        let jtitle = env.new_string(title)?;
+        let jbody = env.new_string(body)?;
+        let _ = env.call_method(
+            bridge,
+            "sendNotification",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&jtitle), JValue::Object(&jbody)],
+        );
+        Ok(())
+    });
+}
+
+/// Launches `WebLoginActivity` for DMU LearningZone SSO + MFA and waits for the captured cookies.
+pub fn webview_login(start_url: &str, timeout: Duration) -> Result<String> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut guard = login_waiter_slot()
+            .lock()
+            .map_err(|_| anyhow!("Login waiter mutex poisoned"))?;
+        *guard = Some(tx);
+    }
+
+    let launch_res = with_bridge(|env, bridge| {
+        let jurl = env.new_string(start_url)?;
+        let ok = env
+            .call_method(
+                bridge,
+                "launchWebLogin",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&jurl)],
+            )?
+            .z()?;
+        if !ok {
+            bail!("Could not launch Android WebView sign-in activity");
+        }
+        Ok(())
+    });
+
+    if let Err(err) = launch_res {
+        if let Ok(mut g) = login_waiter_slot().lock() {
+            *g = None;
+        }
+        return Err(err);
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(cookie)) => Ok(cookie),
+        Ok(Err(msg)) => bail!("{msg}"),
+        Err(_) => {
+            if let Ok(mut g) = login_waiter_slot().lock() {
+                *g = None;
+            }
+            bail!("Timed out waiting for WebView sign-in")
+        }
+    }
+}
+
+/// Inspects a PDF via Android's `android.graphics.pdf.PdfRenderer` and returns each page's aspect ratio (`h / w`).
+pub fn pdf_inspect_aspects(pdf_path: &Path) -> Result<Vec<f32>> {
+    let path_str = pdf_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid UTF-8 PDF path"))?;
+    with_bridge(|env, bridge| {
+        let jpath = env.new_string(path_str)?;
+        let obj = env
+            .call_method(
+                bridge,
+                "inspectPdfAspects",
+                "(Ljava/lang/String;)[F",
+                &[JValue::Object(&jpath)],
+            )?
+            .l()?;
+        if obj.is_null() {
+            bail!("Android PdfRenderer could not open {}", pdf_path.display());
+        }
+        let arr = JFloatArray::from(obj);
+        let len = env.get_array_length(&arr)?.max(0) as usize;
+        let mut aspects = vec![1.414f32; len];
+        if len > 0 {
+            env.get_float_array_region(&arr, 0, &mut aspects)?;
+        }
+        Ok(aspects)
+    })
+}
+
+/// Renders a single PDF page via Android's `PdfRenderer` into `(width, height, rgba_bytes)`.
+pub fn pdf_render_page(
+    pdf_path: &Path,
+    page_index: usize,
+    target_width_px: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let path_str = pdf_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid UTF-8 PDF path"))?;
+    with_bridge(|env, bridge| {
+        let jpath = env.new_string(path_str)?;
+        let obj = env
+            .call_method(
+                bridge,
+                "renderPdfPage",
+                "(Ljava/lang/String;II)[B",
+                &[
+                    JValue::Object(&jpath),
+                    JValue::Int(page_index as i32),
+                    JValue::Int(target_width_px.clamp(128, 2400) as i32),
+                ],
+            )?
+            .l()?;
+        if obj.is_null() {
+            bail!("Android PdfRenderer failed to render page {page_index}");
+        }
+        let bytes = env.convert_byte_array(JByteArray::from(obj))?;
+        if bytes.len() < 8 {
+            bail!("Invalid rendered PDF buffer from Android PdfRenderer");
+        }
+        let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let rgba = bytes[8..].to_vec();
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if rgba.len() != expected {
+            bail!(
+                "Rendered PDF buffer size mismatch: got {}, expected {}",
+                rgba.len(),
+                expected
+            );
+        }
+        Ok((width, height, rgba))
+    })
+}

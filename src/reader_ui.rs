@@ -525,10 +525,6 @@ impl RustZone {
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
-                        icon_button("reader/back", "back", "Close reader (Esc)")
-                            .on_press(|s: &mut RustZone| s.close_reader()),
-                    )
-                    .child(
                         text(topic.title.as_str())
                             .font(font_ui(14.5, 600.0))
                             .color(rgb(p.foreground))

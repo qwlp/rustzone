@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.qwlp.rustzone"
+    android:versionCode="600"
+    android:versionName="0.6.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:label="RustZone"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:hasCode="true">
+
+        <activity
+            android:name="io.github.qwlp.rustzone.RustZoneActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="rustzone" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="io.github.qwlp.rustzone.WebLoginActivity"
+            android:exported="false"
+            android:label="Sign in to LearningZone"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden" />
+
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="io.github.qwlp.rustzone.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
+            android:name="io.github.qwlp.rustzone.RustZoneFileProvider"
+            android:authorities="io.github.qwlp.rustzone.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

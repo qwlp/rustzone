@@ -5150,7 +5150,7 @@ dependencies = [
 
 [[package]]
 name = "rustzone"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5161,6 +5161,7 @@ dependencies = [
  "deckcraft-pptx",
  "html5ever",
  "image",
+ "jni 0.21.1",
  "markup5ever_rcdom",
  "mupdf",
  "rune",

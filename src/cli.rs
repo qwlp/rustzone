@@ -11,6 +11,7 @@ pub struct CliOptions {
     pub initial_page: Option<u64>,
     pub benchmark: bool,
     pub scroll_check: bool,
+    pub onboarding: bool,
 }
 
 pub enum CliAction {
@@ -29,6 +30,7 @@ Usage: rustzone [--cookie PATH] [--course ID] [--page ID]
 --cookie PATH       Session header file (default: ~/.local/state/rustzone/cookie
                     or /tmp/learningzone-cookie.txt)
 --login             Sign in via DMU SSO browser popup and save the session cookie
+--onboarding        Launch directly into the guided onboarding wizard
 --save-login        Save DMU username & password to the system keyring for auto sign-in
 --clear-login       Remove saved DMU credentials from the system keyring
 --course ID         Open an enrolled course
@@ -122,6 +124,7 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
 
     let scroll_check = args.iter().any(|a| a == "--scroll-check");
     let benchmark = args.iter().any(|a| a == "--benchmark-frames") || scroll_check;
+    let onboarding = args.iter().any(|a| a == "--onboarding");
 
     let initial_page = args
         .iter()
@@ -139,6 +142,7 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
         initial_page,
         benchmark,
         scroll_check,
+        onboarding,
     }))
 }
 

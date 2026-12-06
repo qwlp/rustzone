@@ -55,6 +55,15 @@ fn entries_for(toc: &Toc, module_id: Option<u64>, query: &str) -> Vec<Entry> {
 }
 
 impl RustZone {
+    pub fn selected_content_topic(&self) -> Option<Arc<Topic>> {
+        let toc = self.toc.as_ref()?;
+        let entries = entries_for(toc, self.module, self.query());
+        match entries.get(self.content_selected)? {
+            Entry::Topic(topic) => Some(Arc::clone(topic)),
+            _ => None,
+        }
+    }
+
     pub fn ensure_content_preview_for_selected(&mut self) {
         let Some(toc) = self.toc.clone() else {
             return;
@@ -583,11 +592,24 @@ impl RustZone {
                         }),
                     );
                 }
+                let is_pinned = self.state.is_topic_pinned(course_id, tid);
+                icon_tools = icon_tools.child(
+                    icon_button(
+                        "inspector/pin",
+                        if is_pinned { "star_filled" } else { "star" },
+                        if is_pinned {
+                            "Unpin from dashboard"
+                        } else {
+                            "Pin to dashboard"
+                        },
+                    )
+                    .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
+                );
                 if let Some(path) = cached_path {
                     icon_tools = icon_tools.child(
-                        icon_button("inspector/copy", "copy", "Copy file to clipboard").on_press(
+                        icon_button("inspector/copy", "copy", "Yank file to clipboard (y)").on_press(
                             move |s: &mut RustZone| match platform::copy_file_to_clipboard(&path) {
-                                Ok(()) => s.push_toast("Copied file to clipboard"),
+                                Ok(()) => s.push_toast("Yanked file to clipboard"),
                                 Err(e) => s.push_toast(format!("Copy failed: {e}")),
                             },
                         ),

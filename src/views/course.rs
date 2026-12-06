@@ -610,38 +610,92 @@ impl RustZone {
 
         // Right rail: Course Deadlines + Course Announcements
         let has_side = !deadlines.is_empty() || !news.is_empty();
-        let mut sidebar = col().w(290.0).gap(24.0);
+        let mut sidebar = col().w(310.0).gap(24.0);
 
         if !deadlines.is_empty() {
             let now = now_unix_secs();
-            let mut dl_col = col()
-                .w_full()
-                .gap(10.0)
-                .child(section_heading("calendar", "Deadlines"));
-            for (ix, dl) in deadlines.into_iter().enumerate() {
+            let mut active_dls = Vec::new();
+            let mut done_dls = Vec::new();
+            for dl in deadlines {
+                let is_done = dl.submitted == Some(true) || dl.score.is_some();
+                let is_past = dl.urgency(now) == DeadlineUrgency::Overdue;
+                if is_done || is_past {
+                    done_dls.push(dl);
+                } else {
+                    active_dls.push(dl);
+                }
+            }
+            active_dls.sort_by(|a, b| a.due_date.cmp(&b.due_date));
+            done_dls.sort_by(|a, b| b.due_date.cmp(&a.due_date));
+
+            let render_dl_item = |key_prefix: &str, ix: usize, dl: &crate::api::Deadline| {
                 let is_assignment = dl.kind == DeadlineKind::Assignment;
+                let is_sub = dl.submitted == Some(true) || dl.score.is_some();
                 let urgency = dl.urgency(now);
-                let due_color = match urgency {
-                    DeadlineUrgency::DueSoon => p.yellow,
-                    DeadlineUrgency::ThisWeek => p.accent,
-                    DeadlineUrgency::Overdue
-                    | DeadlineUrgency::Later
-                    | DeadlineUrgency::NoDueDate => p.muted,
-                };
                 let due = dl
                     .due_date
                     .as_deref()
-                    .map(format_iso_short)
-                    .unwrap_or_else(|| "No due date".into());
+                    .map(crate::views::feeds::format_compact_due)
+                    .unwrap_or_else(|| "Undated".into());
+                let cd = dl
+                    .due_date
+                    .as_deref()
+                    .and_then(|iso| crate::views::feeds::format_relative_countdown(iso, now));
                 let dl_id = dl.id;
 
-                dl_col = dl_col.child(motion::interactive(
+                let status_el = if let Some(sc) = &dl.score {
+                    let short_sc = sc.split(" (").next().unwrap_or(sc).to_owned();
                     row()
-                        .key(format!("course-dl/{ix}"))
+                        .px(7.0)
+                        .py(2.0)
+                        .items_center()
+                        .gap(4.0)
+                        .radius(r_pill())
+                        .fill(tint(p.green, 0x22))
+                        .help(sc.clone())
+                        .child(icon("award", 11.0, rgb(p.green)))
+                        .child(
+                            text(short_sc)
+                                .font(font_ui(11.0, 600.0))
+                                .color(rgb(p.green)),
+                        )
+                } else if is_sub {
+                    el().size(22.0, 22.0)
+                        .center()
+                        .radius(r_pill())
+                        .fill(tint(p.green, 0x20))
+                        .help("Submitted")
+                        .child(icon("upload", 11.5, rgb(p.green)))
+                } else if urgency == DeadlineUrgency::Overdue {
+                    if dl.submitted == Some(false) {
+                        el().size(22.0, 22.0)
+                            .center()
+                            .radius(r_pill())
+                            .fill(tint(p.red, 0x20))
+                            .help("Not submitted")
+                            .child(icon("close", 11.5, rgb(p.red)))
+                    } else {
+                        icon("clock", 12.5, rgb(p.muted))
+                    }
+                } else if let Some(cd) = cd {
+                    let c = if urgency == DeadlineUrgency::DueSoon {
+                        p.yellow
+                    } else {
+                        p.blue
+                    };
+                    pill(cd, c)
+                } else {
+                    el()
+                };
+
+                motion::interactive(
+                    row()
+                        .key(format!("course-dl/{key_prefix}/{ix}"))
                         .w_full()
                         .px(10.0)
-                        .py(9.0)
-                        .items_start()
+                        .py(8.0)
+                        .items_center()
+                        .justify_between()
                         .gap(10.0)
                         .radius(r_sm())
                         .continuous_corners()
@@ -654,30 +708,108 @@ impl RustZone {
                                 s.open_quiz(course_id, dl_id);
                             }
                         })
-                        .child(icon(
-                            if is_assignment { "award" } else { "clock" },
-                            15.0,
-                            rgb(due_color),
-                        ))
                         .child(
-                            col()
+                            row()
+                                .items_center()
+                                .gap(9.0)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .gap(3.0)
+                                .child(icon(
+                                    if is_assignment {
+                                        "file_text"
+                                    } else {
+                                        "clipboard-check"
+                                    },
+                                    13.5,
+                                    rgb(p.muted),
+                                ))
                                 .child(
-                                    text(dl.title.as_str())
-                                        .font(font_ui(12.5, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .wrap(),
-                                )
-                                .child(
-                                    text(due)
-                                        .font(font_ui(11.5, 500.0))
-                                        .color(rgb(due_color)),
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(dl.title.as_str())
+                                                .font(font_ui(12.5, 500.0))
+                                                .color(if is_sub {
+                                                    tint(p.foreground, 0xc8)
+                                                } else {
+                                                    rgb(p.foreground)
+                                                })
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            row()
+                                                .items_center()
+                                                .gap(4.0)
+                                                .child(icon("clock", 11.0, rgb(p.muted)))
+                                                .child(caption(due)),
+                                        ),
                                 ),
+                        )
+                        .child(status_el),
+                )
+            };
+
+            let mut dl_col = col()
+                .w_full()
+                .gap(6.0)
+                .child(section_heading("calendar", "Deadlines"));
+
+            if active_dls.is_empty() {
+                dl_col = dl_col.child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(4.0)
+                        .items_center()
+                        .child(caption("No upcoming deadlines")),
+                );
+            } else {
+                for (ix, dl) in active_dls.iter().enumerate() {
+                    dl_col = dl_col.child(render_dl_item("active", ix, dl));
+                }
+            }
+
+            if !done_dls.is_empty() {
+                let open = self.show_course_done_deadlines;
+                dl_col = dl_col.child(motion::interactive(
+                    row()
+                        .key("course-dl/toggle-done")
+                        .w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .items_center()
+                        .gap(7.0)
+                        .radius(r_sm())
+                        .hover_fill(tint(p.foreground, 0x0e))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustZone| {
+                            s.show_course_done_deadlines = !s.show_course_done_deadlines;
+                        })
+                        .child(
+                            icon("chevron", 12.5, rgb(p.muted))
+                                .icon_rotation(if open {
+                                    std::f32::consts::FRAC_PI_2
+                                } else {
+                                    0.0
+                                })
+                                .motion(motion::SNAPPY),
+                        )
+                        .child(icon("clock", 12.5, rgb(p.muted)))
+                        .child(
+                            text(format!("Past ({})", done_dls.len()))
+                                .font(font_ui(12.0, 600.0))
+                                .color(rgb(p.muted)),
                         ),
                 ));
+                if open {
+                    for (ix, dl) in done_dls.iter().enumerate() {
+                        dl_col = dl_col.child(render_dl_item("done", ix, dl));
+                    }
+                }
             }
+
             sidebar = sidebar.child(dl_col);
         }
 
@@ -847,7 +979,7 @@ impl RustZone {
 
     fn course_quizzes_view(&self, course_id: u64) -> El {
         let p = palette();
-        let mut list = col().w_full().max_w(860.0).gap(10.0);
+        let mut list = col().w_full().gap(10.0);
 
         if self.course_quizzes_loading.contains(&course_id)
             && !self.course_quizzes.contains_key(&course_id)

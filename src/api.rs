@@ -484,6 +484,10 @@ pub struct Deadline {
     pub title: String,
     pub due_date: Option<String>,
     pub url: String,
+    #[serde(default)]
+    pub submitted: Option<bool>,
+    #[serde(default)]
+    pub score: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -710,6 +714,21 @@ fn format_unix_local(_unix_secs: i64) -> Option<String> {
     None
 }
 
+/// Returns today's local `(year, month 1..=12, day 1..=31)`.
+pub fn today_local_ymd() -> (i32, u32, u32) {
+    if let Some(s) = format_unix_local(now_unix_secs())
+        && s.len() >= 10
+        && let (Ok(y), Ok(m), Ok(d)) = (
+            s[0..4].parse::<i32>(),
+            s[5..7].parse::<u32>(),
+            s[8..10].parse::<u32>(),
+        )
+    {
+        return (y, m, d);
+    }
+    (2026, 1, 1)
+}
+
 #[cfg(test)]
 fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
     let shifted = unix_secs + offset_secs;
@@ -775,14 +794,47 @@ pub fn strip_html_plain(html: &str) -> String {
             _ => {}
         }
     }
-    let decoded = out
+    let named = out
         .replace("&nbsp;", " ")
         .replace('\u{00a0}', " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+        .replace("&apos;", "'")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&rsquo;", "’")
+        .replace("&lsquo;", "‘")
+        .replace("&rdquo;", "”")
+        .replace("&ldquo;", "“");
+
+    // Decode numeric HTML entities like &#160; (NBSP), &#39;, &#x27;, &#8217;.
+    let mut decoded = String::with_capacity(named.len());
+    let mut rest = named.as_str();
+    while let Some(amp) = rest.find("&#") {
+        decoded.push_str(&rest[..amp]);
+        let after = &rest[amp + 2..];
+        if let Some(semi) = after.find(';').filter(|&i| i <= 10) {
+            let num_str = &after[..semi];
+            let code = if let Some(hex) = num_str
+                .strip_prefix('x')
+                .or_else(|| num_str.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num_str.parse::<u32>().ok()
+            };
+            if let Some(ch) = code.and_then(char::from_u32) {
+                decoded.push(if ch == '\u{00a0}' { ' ' } else { ch });
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        decoded.push_str("&#");
+        rest = after;
+    }
+    decoded.push_str(rest);
     let mut paragraphs = Vec::new();
     for para in decoded.split("\n\n") {
         let cleaned = para.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1498,11 +1550,21 @@ impl Client {
 
     pub fn deadlines(&self, course_id: u64) -> Vec<Deadline> {
         let mut items = Vec::new();
+        let status_map = self
+            .get_text(&format!(
+                "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
+            ))
+            .map(|html| parse_folders_list_status_html(&html))
+            .unwrap_or_default();
         if let Ok(folders) = self.json::<Vec<DropboxFolder>>(&format!(
             "/d2l/api/le/{}/{course_id}/dropbox/folders/",
             self.le
         )) {
             for folder in folders.into_iter().filter(|f| !f.is_hidden) {
+                let (submitted, score) = status_map
+                    .get(&folder.id)
+                    .map(|(s, sc)| (Some(*s), sc.clone()))
+                    .unwrap_or((None, None));
                 items.push(Deadline {
                     id: folder.id,
                     course_id,
@@ -1513,6 +1575,8 @@ impl Client {
                         "/d2l/lms/dropbox/user/folder_submit_files.d2l?db={}&ou={course_id}",
                         folder.id
                     ),
+                    submitted,
+                    score,
                 });
             }
         }
@@ -1530,6 +1594,8 @@ impl Client {
                         "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={}&ou={course_id}",
                         quiz.quiz_id
                     ),
+                    submitted: None,
+                    score: None,
                 });
             }
         }
@@ -1931,6 +1997,129 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
     submissions
 }
 
+/// Parses Brightspace's student assignment list HTML (`/d2l/lms/dropbox/user/folders_list.d2l`)
+/// to extract each folder's real submission status (`submitted`) and graded score (`45/50 (90%)`).
+pub(crate) fn parse_folders_list_status_html(
+    html: &str,
+) -> std::collections::HashMap<u64, (bool, Option<String>)> {
+    use html5ever::{parse_document, tendril::TendrilSink};
+    use markup5ever_rcdom::{Handle, NodeData, RcDom};
+
+    fn elem_name(node: &Handle) -> Option<&str> {
+        match &node.data {
+            NodeData::Element { name, .. } => Some(name.local.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn attr(node: &Handle, key: &str) -> Option<String> {
+        let NodeData::Element { attrs, .. } = &node.data else {
+            return None;
+        };
+        attrs
+            .borrow()
+            .iter()
+            .find(|a| a.name.local.as_ref().eq_ignore_ascii_case(key))
+            .map(|a| a.value.to_string())
+    }
+
+    fn collect_text(node: &Handle, out: &mut String) {
+        match &node.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { .. } | NodeData::Document => {
+                for child in node.children.borrow().iter() {
+                    collect_text(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clean_text(node: &Handle) -> String {
+        let mut raw = String::new();
+        collect_text(node, &mut raw);
+        raw.replace('\u{00a0}', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn find_db_id(node: &Handle) -> Option<u64> {
+        if elem_name(node) == Some("a")
+            && let Some(href) = attr(node, "href")
+            && let Some(rest) = href.split("db=").nth(1)
+        {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                return Some(id);
+            }
+        }
+        for child in node.children.borrow().iter() {
+            if let Some(id) = find_db_id(child) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn collect_trs(node: &Handle, out: &mut Vec<Handle>) {
+        if elem_name(node) == Some("tr") {
+            out.push(node.clone());
+        }
+        for child in node.children.borrow().iter() {
+            collect_trs(child, out);
+        }
+    }
+
+    let dom = parse_document(RcDom::default(), Default::default()).one(html);
+    let mut trs = Vec::new();
+    collect_trs(&dom.document, &mut trs);
+
+    let mut map = std::collections::HashMap::new();
+    for tr in trs {
+        let cells: Vec<Handle> = tr
+            .children
+            .borrow()
+            .iter()
+            .filter(|c| matches!(elem_name(c), Some("td" | "th")))
+            .cloned()
+            .collect();
+        if cells.len() < 3 {
+            continue;
+        }
+        let Some(folder_id) = find_db_id(&tr) else {
+            continue;
+        };
+        let sub_text = clean_text(&cells[1]);
+        let sub_lower = sub_text.to_ascii_lowercase();
+        let submitted = if sub_lower.contains("not submitted") {
+            false
+        } else if sub_lower.contains("submission") {
+            true
+        } else {
+            continue;
+        };
+
+        let raw_score = clean_text(&cells[2]);
+        let score = if !raw_score.is_empty()
+            && !raw_score.starts_with('-')
+            && raw_score.chars().any(|c| c.is_ascii_digit())
+        {
+            let compact = raw_score.replace(" / ", "/").replace(" %", "%");
+            let formatted = if let Some((pts, pct)) = compact.split_once(" - ") {
+                format!("{} ({})", pts.trim(), pct.trim())
+            } else {
+                compact
+            };
+            Some(formatted)
+        } else {
+            None
+        };
+        map.insert(folder_id, (submitted, score));
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,6 +2289,8 @@ mod tests {
             title: title.into(),
             due_date: due.map(str::to_owned),
             url: "https://learningzone.dmu.ac.uk/d2l/lms/dropbox/1".into(),
+            submitted: None,
+            score: None,
         };
         let overdue = make(1, "Past Lab", Some("2026-11-29T23:59:00Z"));
         let soon = make(2, "Essay, Part 1", Some("2026-12-01T18:00:00Z"));
@@ -2182,5 +2373,31 @@ mod tests {
             format_unix_with_offset(parse_iso_unix("2026-12-08T16:59:00.000Z").unwrap(), 7 * 3600),
             "2026-12-08 23:59"
         );
+    }
+
+    #[test]
+    fn parses_folders_list_submission_status_and_scores() {
+        let html = r#"
+            <table>
+              <tr>
+                <th><a href="/d2l/lms/dropbox/user/folder_submit_files.d2l?db=108587&ou=1548002">Assessment 2</a></th>
+                <td><a href="/d2l/lms/dropbox/user/folders_history.d2l?db=108587&ou=1548002">2 Submissions, 4 Files</a></td>
+                <td>45 / 50 - 90 %</td>
+                <td>Feedback: Read</td>
+              </tr>
+              <tr>
+                <th><a href="/d2l/lms/dropbox/user/folder_submit_files.d2l?db=99784&ou=1548002">Lab Journal</a></th>
+                <td>Not Submitted</td>
+                <td>- / 10 -</td>
+                <td>&nbsp;</td>
+              </tr>
+            </table>
+        "#;
+        let map = parse_folders_list_status_html(html);
+        assert_eq!(
+            map.get(&108587),
+            Some(&(true, Some("45/50 (90%)".to_owned())))
+        );
+        assert_eq!(map.get(&99784), Some(&(false, None)));
     }
 }

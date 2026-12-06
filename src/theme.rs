@@ -36,8 +36,11 @@ pub struct Theme {
 pub struct ThemeEntry {
     pub name: String,
     pub background: u32,
+    pub panel: u32,
     pub accent: u32,
+    pub green: u32,
     pub foreground: u32,
+    pub builtin: bool,
 }
 
 impl Default for Theme {
@@ -113,8 +116,8 @@ impl Theme {
             blue: 0x64d2ff,
             purple: 0xbf5af2,
             radius: 8.,
-            font: macos_monospace_font(),
-            prose_font: ".AppleSystemUIFont".into(),
+            font: "sans-serif".into(),
+            prose_font: "sans-serif".into(),
             font_size: DEFAULT_TEXT_SIZE,
         }
     }
@@ -137,8 +140,8 @@ impl Theme {
             blue: 0x0071e3,
             purple: 0x8944ab,
             radius: 8.,
-            font: macos_monospace_font(),
-            prose_font: ".AppleSystemUIFont".into(),
+            font: "sans-serif".into(),
+            prose_font: "sans-serif".into(),
             font_size: DEFAULT_TEXT_SIZE,
         }
     }
@@ -244,25 +247,265 @@ fn parse_colors_toml(text: &str) -> HashMap<String, u32> {
         .collect()
 }
 
+pub fn builtin_theme(name: &str) -> Option<Theme> {
+    let base = Theme::default();
+    let t = match name {
+        "Catppuccin Mocha" => Theme {
+            background: 0x1e1e2e,
+            panel: 0x242436,
+            sidebar: 0x181825,
+            raised: 0x313244,
+            foreground: 0xcdd6f4,
+            muted: 0xa6adc8,
+            accent: 0x89b4fa,
+            selection: 0x45475a,
+            border: 0x313244,
+            red: 0xf38ba8,
+            green: 0xa6e3a1,
+            yellow: 0xf9e2af,
+            blue: 0x89b4fa,
+            purple: 0xcba6f7,
+            ..base
+        },
+        "Catppuccin Latte" => Theme {
+            background: 0xeff1f5,
+            panel: 0xffffff,
+            sidebar: 0xe6e9ef,
+            raised: 0xdce0e8,
+            foreground: 0x4c4f69,
+            muted: 0x6c6f85,
+            accent: 0x1e66f5,
+            selection: 0xccd0da,
+            border: 0xccd0da,
+            red: 0xd20f39,
+            green: 0x40a02b,
+            yellow: 0xdf8e1d,
+            blue: 0x1e66f5,
+            purple: 0x8839ef,
+            ..base
+        },
+        "Tokyo Night" => Theme {
+            background: 0x1a1b26,
+            panel: 0x222436,
+            sidebar: 0x16161e,
+            raised: 0x292e42,
+            foreground: 0xc0caf5,
+            muted: 0x828bb8,
+            accent: 0x7aa2f7,
+            selection: 0x33467c,
+            border: 0x292e42,
+            red: 0xf7768e,
+            green: 0x9ece6a,
+            yellow: 0xe0af68,
+            blue: 0x7aa2f7,
+            purple: 0xbb9af7,
+            ..base
+        },
+        "Gruvbox Dark" => Theme {
+            background: 0x1d2021,
+            panel: 0x282828,
+            sidebar: 0x181a1b,
+            raised: 0x3c3836,
+            foreground: 0xebdbb2,
+            muted: 0xa89984,
+            accent: 0xfabd2f,
+            selection: 0x504945,
+            border: 0x3c3836,
+            red: 0xfb4934,
+            green: 0xb8bb26,
+            yellow: 0xfabd2f,
+            blue: 0x83a598,
+            purple: 0xd3869b,
+            ..base
+        },
+        "Nord" => Theme {
+            background: 0x2e3440,
+            panel: 0x353c4a,
+            sidebar: 0x272c36,
+            raised: 0x434c5e,
+            foreground: 0xeceff4,
+            muted: 0x9aa5b8,
+            accent: 0x88c0d0,
+            selection: 0x4c566a,
+            border: 0x434c5e,
+            red: 0xbf616a,
+            green: 0xa3be8c,
+            yellow: 0xebcb8b,
+            blue: 0x81a1c1,
+            purple: 0xb48ead,
+            ..base
+        },
+        "Rosé Pine" => Theme {
+            background: 0x191724,
+            panel: 0x1f1d2e,
+            sidebar: 0x14121d,
+            raised: 0x26233a,
+            foreground: 0xe0def4,
+            muted: 0x908caa,
+            accent: 0xc4a7e7,
+            selection: 0x403d52,
+            border: 0x26233a,
+            red: 0xeb6f92,
+            green: 0x9ccfd8,
+            yellow: 0xf6c177,
+            blue: 0x31748f,
+            purple: 0xc4a7e7,
+            ..base
+        },
+        "Kanagawa" => Theme {
+            background: 0x1f1f28,
+            panel: 0x262632,
+            sidebar: 0x181820,
+            raised: 0x363646,
+            foreground: 0xdcd7ba,
+            muted: 0x938aa9,
+            accent: 0x7e9cd8,
+            selection: 0x2d4f67,
+            border: 0x363646,
+            red: 0xe82424,
+            green: 0x98bb6c,
+            yellow: 0xe6c384,
+            blue: 0x7e9cd8,
+            purple: 0x957fb8,
+            ..base
+        },
+        "Matte Black" => Theme {
+            background: 0x121212,
+            panel: 0x1a1a1a,
+            sidebar: 0x0d0d0d,
+            raised: 0x242424,
+            foreground: 0xeaeaea,
+            muted: 0x8e8e93,
+            accent: 0xffd60a,
+            selection: 0x38383a,
+            border: 0x28282a,
+            red: 0xff453a,
+            green: 0x30d158,
+            yellow: 0xffd60a,
+            blue: 0x64d2ff,
+            purple: 0xbf5af2,
+            ..base
+        },
+        _ => return None,
+    };
+    Some(t)
+}
+
+const BUILTIN_THEME_NAMES: &[&str] = &[
+    "Catppuccin Mocha",
+    "Catppuccin Latte",
+    "Tokyo Night",
+    "Gruvbox Dark",
+    "Nord",
+    "Rosé Pine",
+    "Kanagawa",
+    "Matte Black",
+];
+
+pub fn available_fonts() -> Vec<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut set = std::collections::BTreeSet::new();
+        if let Ok(output) = std::process::Command::new("fc-list")
+            .args([":", "family"])
+            .output()
+            && output.status.success()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                for part in line.split(',') {
+                    let name = part.trim().replace("\\-", "-");
+                    if !name.is_empty() && !name.starts_with('.') {
+                        set.insert(name);
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut set = std::collections::BTreeSet::new();
+        for base in [
+            "SF Pro Display",
+            "SF Pro Text",
+            "SF Mono",
+            "New York",
+            "Helvetica Neue",
+            "Avenir Next",
+            "Menlo",
+            "Inter",
+            "JetBrains Mono",
+        ] {
+            set.insert(base.to_owned());
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        for dir in [
+            PathBuf::from("/Library/Fonts"),
+            home.join("Library/Fonts"),
+        ] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let clean = stem.split('-').next().unwrap_or(stem).trim();
+                        if !clean.is_empty() && !clean.starts_with('.') {
+                            set.insert(clean.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
 pub fn available_themes() -> Vec<ThemeEntry> {
+    let mut entries: Vec<ThemeEntry> = BUILTIN_THEME_NAMES
+        .iter()
+        .filter_map(|&name| {
+            let t = builtin_theme(name)?;
+            Some(ThemeEntry {
+                name: name.to_owned(),
+                background: t.background,
+                panel: t.panel,
+                accent: t.accent,
+                green: t.green,
+                foreground: t.foreground,
+                builtin: true,
+            })
+        })
+        .collect();
+
     #[cfg(target_os = "macos")]
     {
         let dark = Theme::macos_dark();
         let light = Theme::macos_light();
-        vec![
-            ThemeEntry {
-                name: "macOS Dark".into(),
-                background: dark.background,
-                accent: dark.accent,
-                foreground: dark.foreground,
-            },
+        entries.insert(
+            0,
             ThemeEntry {
                 name: "macOS Light".into(),
                 background: light.background,
+                panel: light.panel,
                 accent: light.accent,
+                green: light.green,
                 foreground: light.foreground,
+                builtin: true,
             },
-        ]
+        );
+        entries.insert(
+            0,
+            ThemeEntry {
+                name: "macOS Dark".into(),
+                background: dark.background,
+                panel: dark.panel,
+                accent: dark.accent,
+                green: dark.green,
+                foreground: dark.foreground,
+                builtin: true,
+            },
+        );
+        entries
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -272,8 +515,11 @@ pub fn available_themes() -> Vec<ThemeEntry> {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| home.join(".config"));
-        let mut seen = std::collections::HashSet::new();
-        let mut entries = Vec::new();
+        let mut seen: std::collections::HashSet<String> = entries
+            .iter()
+            .map(|e| e.name.to_lowercase())
+            .collect();
+        let mut omarchy = Vec::new();
         for root in [
             config.join("omarchy/themes"),
             PathBuf::from("/usr/share/omarchy/themes"),
@@ -284,22 +530,31 @@ pub fn available_themes() -> Vec<ThemeEntry> {
             for item in rd.flatten() {
                 let name = item.file_name().to_string_lossy().to_string();
                 let colors_path = item.path().join("colors.toml");
-                if !colors_path.is_file() || !seen.insert(name.clone()) {
+                if !colors_path.is_file() || !seen.insert(name.to_lowercase()) {
                     continue;
                 }
                 let Ok(text) = fs::read_to_string(&colors_path) else {
                     continue;
                 };
                 let values = parse_colors_toml(&text);
-                entries.push(ThemeEntry {
+                let bg = values.get("background").copied().unwrap_or(0x181818);
+                omarchy.push(ThemeEntry {
                     name,
-                    background: values.get("background").copied().unwrap_or(0x181818),
+                    background: bg,
+                    panel: values.get("lighter_background").copied().unwrap_or(bg),
                     accent: values.get("accent").copied().unwrap_or(0xffd60a),
+                    green: values
+                        .get("bright_green")
+                        .or_else(|| values.get("green"))
+                        .copied()
+                        .unwrap_or(0x73d936),
                     foreground: values.get("foreground").copied().unwrap_or(0xe4e4ef),
+                    builtin: false,
                 });
             }
         }
-        entries.sort_by_key(|a| a.name.to_lowercase());
+        omarchy.sort_by_key(|a| a.name.to_lowercase());
+        entries.extend(omarchy);
         entries
     }
 }
@@ -339,65 +594,92 @@ impl ThemeStamp {
 impl Theme {
     pub fn load_with_overrides(
         theme_override: Option<&str>,
+        font_override: Option<&str>,
         font_size_override: Option<f32>,
     ) -> Self {
         #[cfg(target_os = "macos")]
-        {
-            let mut theme = match theme_override {
-                Some("macOS Dark") => Self::macos_dark(),
-                Some("macOS Light") => Self::macos_light(),
-                _ => {
-                    if macos_is_dark_mode() {
-                        Self::macos_dark()
-                    } else {
-                        Self::macos_light()
-                    }
+        let mut theme = {
+            if let Some(name) = theme_override {
+                match name {
+                    "macOS Dark" => Self::macos_dark(),
+                    "macOS Light" => Self::macos_light(),
+                    other => builtin_theme(other).unwrap_or_else(|| {
+                        if macos_is_dark_mode() {
+                            Self::macos_dark()
+                        } else {
+                            Self::macos_light()
+                        }
+                    }),
                 }
-            };
-            theme.font_size = font_size_override
-                .unwrap_or(DEFAULT_TEXT_SIZE)
-                .clamp(12.0, 22.0);
-            theme
-        }
+            } else if macos_is_dark_mode() {
+                Self::macos_dark()
+            } else {
+                Self::macos_light()
+            }
+        };
 
         #[cfg(not(target_os = "macos"))]
-        {
-            let mut theme = Self::default();
-            let source = theme_override
-                .and_then(find_theme_colors_path)
-                .unwrap_or_else(theme_source_path);
-            if let Ok(text) = fs::read_to_string(source) {
-                let values = parse_colors_toml(&text);
-                let get = |key: &str, fallback: u32| values.get(key).copied().unwrap_or(fallback);
-                theme.background = get("background", theme.background);
-                theme.panel = theme.background;
-                theme.sidebar = get("dark_background", theme.sidebar);
-                theme.raised = get("lighter_background", theme.raised);
-                theme.foreground = get("foreground", theme.foreground);
-                theme.muted = get("dark_foreground", get("muted", theme.muted));
-                theme.accent = get("accent", theme.accent);
-                theme.selection = get("selection", theme.selection);
-                theme.border = theme.raised;
-                theme.red = get("bright_red", get("red", theme.red));
-                theme.green = get("bright_green", get("green", theme.green));
-                theme.yellow = get("bright_yellow", get("yellow", theme.yellow));
-                theme.blue = get("bright_blue", get("blue", get("cyan", theme.blue)));
-                theme.purple = get("bright_magenta", get("magenta", theme.purple));
-            }
-            theme.font = query_font("monospace", "monospace");
-            theme.prose_font = query_font("sans-serif", "sans-serif");
-            theme.font_size = font_size_override
-                .unwrap_or_else(detect_omarchy_font_size)
-                .clamp(12.0, 22.0);
+        let mut theme = {
+            let mut t = if let Some(name) = theme_override
+                && let Some(built) = builtin_theme(name)
+            {
+                built
+            } else {
+                let mut t = Self::default();
+                let source = theme_override
+                    .and_then(find_theme_colors_path)
+                    .unwrap_or_else(theme_source_path);
+                if let Ok(text) = fs::read_to_string(source) {
+                    let values = parse_colors_toml(&text);
+                    let get =
+                        |key: &str, fallback: u32| values.get(key).copied().unwrap_or(fallback);
+                    t.background = get("background", t.background);
+                    t.panel = t.background;
+                    t.sidebar = get("dark_background", t.sidebar);
+                    t.raised = get("lighter_background", t.raised);
+                    t.foreground = get("foreground", t.foreground);
+                    t.muted = get("dark_foreground", get("muted", t.muted));
+                    t.accent = get("accent", t.accent);
+                    t.selection = get("selection", t.selection);
+                    t.border = t.raised;
+                    t.red = get("bright_red", get("red", t.red));
+                    t.green = get("bright_green", get("green", t.green));
+                    t.yellow = get("bright_yellow", get("yellow", t.yellow));
+                    t.blue = get("bright_blue", get("blue", get("cyan", t.blue)));
+                    t.purple = get("bright_magenta", get("magenta", t.purple));
+                }
+                t
+            };
+            t.font = query_font("monospace", "monospace");
+            t.prose_font = query_font("sans-serif", "sans-serif");
             if let Ok(output) = std::process::Command::new("hyprctl")
                 .args(["getoption", "decoration:rounding", "-j"])
                 .output()
                 && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
             {
-                theme.radius = json["int"].as_f64().unwrap_or(0.) as f32;
+                t.radius = json["int"].as_f64().unwrap_or(0.) as f32;
             }
-            theme
+            t
+        };
+
+        if let Some(f) = font_override.map(str::trim).filter(|s| !s.is_empty()) {
+            theme.font = f.to_owned();
         }
+
+        #[cfg(target_os = "macos")]
+        {
+            theme.font_size = font_size_override
+                .unwrap_or(DEFAULT_TEXT_SIZE)
+                .clamp(12.0, 22.0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            theme.font_size = font_size_override
+                .unwrap_or_else(detect_omarchy_font_size)
+                .clamp(12.0, 22.0);
+        }
+
+        theme
     }
 }
 

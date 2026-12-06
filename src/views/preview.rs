@@ -11,7 +11,7 @@ use rune::{Cursor, El, ScrollPos, SurfaceFit, Tx, WheelEvent, col, el, row, text
 use std::sync::Arc;
 
 impl RustZone {
-    pub fn doc_preview_view(&self) -> El {
+    pub fn doc_preview_view(&self, viewport_w: f32) -> El {
         let p = palette();
         let Some(prev) = &self.doc_preview else {
             return el();
@@ -59,18 +59,41 @@ impl RustZone {
                 );
         }
 
-        right_tools = right_tools.child(
-            icon_button("preview/note", "file_text", "Topic notes").on_press(
-                move |s: &mut RustZone| {
-                    s.open_note_editor(course_id, tid, title_note.clone());
-                },
-            ),
-        );
+        let is_pinned = self.state.is_topic_pinned(course_id, tid);
+        right_tools = right_tools
+            .child(
+                icon_button(
+                    "preview/pin",
+                    if is_pinned { "star_filled" } else { "star" },
+                    if is_pinned {
+                        "Unpin from dashboard"
+                    } else {
+                        "Pin to dashboard"
+                    },
+                )
+                .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
+            )
+            .child(
+                icon_button("preview/note", "file_text", "Topic notes").on_press(
+                    move |s: &mut RustZone| {
+                        s.open_note_editor(course_id, tid, title_note.clone());
+                    },
+                ),
+            );
 
         if let Some(path) = local_path {
             let p_open = path.clone();
             let p_reveal = path.clone();
+            let p_copy = path.clone();
+            let copy_label = topic.title.clone();
             right_tools = right_tools
+                .child(
+                    icon_button("preview/copy", "copy", "Yank file to clipboard (y)").on_press(
+                        move |s: &mut RustZone| {
+                            s.yank_file_to_clipboard(&p_copy, &copy_label);
+                        },
+                    ),
+                )
                 .child(
                     icon_button("preview/folder", "folder_open", "Show in folder").on_press(
                         move |_: &mut RustZone| {
@@ -103,10 +126,6 @@ impl RustZone {
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
-                        icon_button("preview/back", "back", "Close preview (Esc)")
-                            .on_press(|s: &mut RustZone| s.close_doc_preview()),
-                    )
-                    .child(
                         text(topic.title.as_str())
                             .font(font_ui(14.5, 600.0))
                             .color(rgb(p.foreground))
@@ -114,7 +133,8 @@ impl RustZone {
                     )
                     .child(pill(prev.kind.clone(), p.accent))
                     .child(if prev.total_pages > 0 {
-                        text(format!("Page 1 / {}", prev.total_pages))
+                        text(format!("Page {} / {}", prev.total_pages, prev.total_pages))
+                            .min_w(96.0)
                             .font(font_ui(12.0, 500.0))
                             .color(rgb(p.muted))
                             .live_text(&prev.page_label)
@@ -191,8 +211,9 @@ impl RustZone {
                 .child(col().w_full().items_center().px(24.0).py(24.0).child(text_col))
         } else {
             let page_w = (820.0 * prev.zoom).clamp(420.0, 1800.0);
+            let content_w = (page_w + 48.0).max(viewport_w);
             let mut pages_col = col()
-                .w_full()
+                .w(content_w)
                 .items_center()
                 .px(24.0)
                 .py(24.0)
