@@ -7,7 +7,8 @@ use crate::{
     theme::palette,
     ui::{
         button, button_icon, caption, divider_color, divider_subtle, font_mono, font_prose,
-        font_ui, h_divider, icon, icon_button, pill, r_md, r_sm, rgb, scroll_spec, tint,
+        font_ui, glass_capsule, glass_circle_button, h_divider, icon, icon_button, pill, r_md,
+        r_sm, rgb, scroll_spec, tint,
     },
 };
 use rune::{Cursor, El, SurfaceFit, Tx, col, el, row, text};
@@ -498,7 +499,8 @@ impl RustZone {
         stack
     }
 
-    pub fn reader_view(&self) -> El {
+    pub fn reader_view(&self, is_mobile: bool, safe_area: [f32; 4]) -> El {
+        let [safe_top, safe_right, _safe_bottom, safe_left] = safe_area;
         let p = palette();
         let Some(reader) = &self.reader else {
             return el();
@@ -509,63 +511,86 @@ impl RustZone {
         let tid = topic.topic_id;
         let title_note = topic.title.clone();
 
-        let toolbar = row()
-            .key("reader/toolbar")
-            .w_full()
-            .px(20.0)
-            .py(10.0)
+        let actions = row()
             .items_center()
-            .justify_between()
-            .fill(rgb(p.panel))
-            .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+            .gap(if is_mobile { 2.0 } else { 6.0 })
             .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(topic.title.as_str())
-                            .font(font_ui(14.5, 600.0))
-                            .color(rgb(p.foreground))
-                            .truncate(),
-                    ),
+                icon_button("reader/outline", "list", "Toggle outline").on_press(
+                    |s: &mut RustZone| {
+                        if let Some(r) = &mut s.reader {
+                            r.outline = !r.outline;
+                        }
+                    },
+                ),
             )
             .child(
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        icon_button("reader/outline", "list", "Toggle outline").on_press(
-                            |s: &mut RustZone| {
-                                if let Some(r) = &mut s.reader {
-                                    r.outline = !r.outline;
-                                }
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button("reader/note", "file_text", "Notes").on_press(
-                            move |s: &mut RustZone| {
-                                s.open_note_editor(course_id, tid, title_note.clone());
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button("reader/open-web", "external", "Open in browser").on_press(
-                            move |s: &mut RustZone| {
-                                s.open_url(&url_open);
-                            },
-                        ),
-                    ),
+                icon_button("reader/note", "file_text", "Notes").on_press(
+                    move |s: &mut RustZone| {
+                        s.open_note_editor(course_id, tid, title_note.clone());
+                    },
+                ),
+            )
+            .child(
+                icon_button("reader/open-web", "external", "Open in browser").on_press(
+                    move |s: &mut RustZone| {
+                        s.open_url(&url_open);
+                    },
+                ),
             );
 
-        let body = if reader.loading {
-            col()
+        let toolbar = if is_mobile {
+            row()
+                .key("reader/toolbar")
                 .w_full()
-                .grow(1.0)
-                .center()
-                .child(caption("Loading page…"))
+                .pt(safe_top + 8.0)
+                .pb(8.0)
+                .pl(safe_left + 12.0)
+                .pr(safe_right + 12.0)
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .fill(rgb(p.background))
+                .child(
+                    glass_circle_button("reader/back", "back", "Back")
+                        .on_press(|s: &mut RustZone| s.navigate_back()),
+                )
+                .child(
+                    text(topic.title.as_str())
+                        .font(font_ui(14.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(glass_capsule(actions))
+        } else {
+            row()
+                .key("reader/toolbar")
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .items_center()
+                .justify_between()
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(topic.title.as_str())
+                                .font(font_ui(14.5, 600.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
+                        ),
+                )
+                .child(actions)
+        };
+
+        let body = if reader.loading {
+            crate::ui::loading_state("spinner/reader", "Loading page…")
         } else if let Some(err) = &reader.error {
             col()
                 .w_full()

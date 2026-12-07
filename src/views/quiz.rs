@@ -1,15 +1,14 @@
 //! High-craft, keyboard-first native Quiz / Test taking view powered by Rune springs.
 use crate::{
-    RustZone,
-    api::format_iso_short,
-    motion,
+    RustZone, motion,
     quiz::{QuestionKind, QuizAttemptResult, QuizAvailability, QuizPageData, QuizSummary},
     theme::palette,
     ui::{
         button, button_accent, button_icon, caption, card_shadow, contrast_text, divider_color,
-        divider_subtle, font_ui, h_divider, icon, icon_button, modal_shadow, pill, r_lg, r_md,
-        r_sm, rgb, scroll_spec, tint,
+        divider_subtle, font_ui, glass_circle_button, h_divider, icon, icon_button, loading_state,
+        modal_shadow, pill, r_lg, r_md, r_sm, rgb, scroll_spec, tint,
     },
+    views::feeds::format_compact_due,
 };
 use rune::{Color, Cursor, El, Tx, col, el, row, text, text_input};
 use std::time::Instant;
@@ -31,7 +30,8 @@ pub struct QuizSession {
 }
 
 impl RustZone {
-    pub fn quiz_view(&self, is_mobile: bool) -> El {
+    pub fn quiz_view(&self, is_mobile: bool, safe_area: [f32; 4]) -> El {
+        let [safe_top, safe_right, _safe_bottom, safe_left] = safe_area;
         let p = palette();
         let Some(qs) = &self.quiz else {
             return el();
@@ -111,35 +111,32 @@ impl RustZone {
             let mut bar = col()
                 .key("quiz/toolbar")
                 .w_full()
-                .px(12.0)
-                .py(8.0)
+                .pt(safe_top + 8.0)
+                .pb(8.0)
+                .pl(safe_left + 12.0)
+                .pr(safe_right + 12.0)
                 .gap(8.0)
-                .fill(rgb(p.panel))
-                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .fill(rgb(p.background))
                 .child(
                     row()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(8.0)
+                        .gap(10.0)
                         .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    text(title.as_str())
-                                        .font(font_ui(14.0, 700.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                .child(pill("QUIZ", p.accent)),
+                            glass_circle_button("quiz/back", "back", "Back")
+                                .on_press(|s: &mut RustZone| s.navigate_back()),
                         )
                         .child(
-                            icon_button("quiz/open-web", "external", "Open in Browser")
+                            text(title.as_str())
+                                .font(font_ui(15.0, 600.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            glass_circle_button("quiz/open-web", "external", "Open in Browser")
                                 .on_press({
                                     let url = web_url.clone();
                                     move |s: &mut RustZone| s.open_url(&url)
@@ -223,21 +220,15 @@ impl RustZone {
         };
 
         let body = if qs.loading {
-            col()
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(10.0)
-                .child(icon("clock", 26.0, rgb(p.accent)))
-                .child(caption("Loading quiz…"))
+            loading_state("spinner/quiz", "Loading quiz…")
         } else if qs.submitted {
             self.quiz_submitted_screen(&title, &web_url)
         } else if let Some(res) = &qs.attempt_result {
-            self.quiz_attempt_result_screen(&title, res, &web_url)
+            self.quiz_attempt_result_screen(&title, res, &web_url, is_mobile)
         } else if let Some(data) = &qs.page_data {
             self.quiz_taking_screen(qs, data, is_mobile)
         } else if let Some(summary) = &qs.summary {
-            self.quiz_summary_screen(summary, qs.error.as_deref(), &web_url)
+            self.quiz_summary_screen(summary, qs.error.as_deref(), &web_url, is_mobile)
         } else {
             let err = qs
                 .error
@@ -347,7 +338,13 @@ impl RustZone {
         root
     }
 
-    fn quiz_summary_screen(&self, s: &QuizSummary, error: Option<&str>, web_url: &str) -> El {
+    fn quiz_summary_screen(
+        &self,
+        s: &QuizSummary,
+        error: Option<&str>,
+        web_url: &str,
+        is_mobile: bool,
+    ) -> El {
         let p = palette();
         let time_str = s
             .time_limit_minutes
@@ -362,221 +359,131 @@ impl RustZone {
                 s.attempts_allowed.unwrap_or(1)
             )
         };
-        let availability_str = match (s.start_date.as_deref(), s.end_date.as_deref()) {
-            (Some(start), Some(end)) => {
-                format!("{}\nto {}", format_iso_short(start), format_iso_short(end))
+        let due_str = s.due_date.as_deref().map(format_compact_due);
+
+        let status_pill = if s.in_progress_attempt_id.is_some() {
+            pill("In progress", p.yellow)
+        } else {
+            match s.availability {
+                QuizAvailability::Open => pill("Ready", p.green),
+                QuizAvailability::NotYetOpen => pill("Opens later", p.yellow),
+                QuizAvailability::Closed => pill("Closed", p.red),
+                QuizAvailability::Inactive => pill("Unavailable", p.muted),
+                QuizAvailability::NoAttemptsLeft => pill("Completed", p.muted),
             }
-            (Some(start), None) => format!("From {}", format_iso_short(start)),
-            (None, Some(end)) => format!("Until {}", format_iso_short(end)),
-            (None, None) => String::new(),
-        };
-        let due_str = s
-            .due_date
-            .as_deref()
-            .map(format_iso_short)
-            .unwrap_or_else(|| "None".into());
-
-        let stat_box = |label: &str, value: String, ic: &str, color: u32| {
-            col()
-                .grow(1.0)
-                .min_w(150.0)
-                .padding(14.0)
-                .gap(6.0)
-                .radius(r_md())
-                .continuous_corners()
-                .fill(rgb(p.raised))
-                .border(1.0, divider_subtle())
-                .child(
-                    row()
-                        .items_center()
-                        .gap(6.0)
-                        .child(icon(ic, 13.5, rgb(color)))
-                        .child(caption(label)),
-                )
-                .child(
-                    text(value)
-                        .w_full()
-                        .font(font_ui(13.0, 600.0).lh(19.0))
-                        .color(rgb(p.foreground))
-                        .wrap(),
-                )
         };
 
-        let mut card = col()
-            .w_full()
-            .max_w(680.0)
-            .padding(26.0)
-            .gap(18.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_color())
-            .box_shadow(card_shadow())
-            .child(
+        let mut badges = row().items_center().gap(8.0).flex_wrap().child(status_pill);
+        if s.requires_password {
+            badges = badges.child(pill("Password required", p.red));
+        }
+
+        let mut inner = col().w_full().max_w(520.0).gap(16.0);
+        if is_mobile {
+            inner = inner.child(badges);
+        } else {
+            inner = inner.child(
                 col()
                     .w_full()
                     .gap(8.0)
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(8.0)
-                            .child(if s.in_progress_attempt_id.is_some() {
-                                pill("Attempt in progress", p.yellow)
-                            } else {
-                                match s.availability {
-                                    QuizAvailability::Open => pill("Ready to start", p.green),
-                                    QuizAvailability::NotYetOpen => pill("Opens later", p.yellow),
-                                    QuizAvailability::Closed => pill("Closed", p.red),
-                                    QuizAvailability::Inactive => pill("Unavailable", p.muted),
-                                    QuizAvailability::NoAttemptsLeft => pill("Completed", p.muted),
-                                }
-                            })
-                            .child(if s.requires_password {
-                                pill("Password required", p.red)
-                            } else {
-                                el()
-                            }),
-                    )
                     .child(
                         text(s.name.as_str())
                             .w_full()
                             .font(font_ui(22.0, 700.0))
                             .color(rgb(p.foreground))
                             .wrap(),
-                    ),
-            )
-            .child({
-                let mut stats = row()
-                    .w_full()
-                    .gap(10.0)
-                    .flex_wrap()
-                    .child(stat_box("Time Limit", time_str, "clock", p.accent))
-                    .child(stat_box("Attempts", attempts_str, "layers", p.blue));
-                if !availability_str.is_empty() {
-                    let avail_color = match s.availability {
-                        QuizAvailability::Closed | QuizAvailability::Inactive => p.red,
-                        QuizAvailability::NotYetOpen => p.yellow,
-                        _ => p.green,
-                    };
-                    stats = stats.child(stat_box(
-                        "Availability",
-                        availability_str,
-                        "calendar",
-                        avail_color,
-                    ));
-                }
-                if s.due_date.is_some() || s.start_date.is_none() && s.end_date.is_none() {
-                    stats = stats.child(stat_box("Due Date", due_str, "calendar", p.yellow));
-                }
-                stats
-            });
-
-        let body_note = if !s.instructions.is_empty() {
-            s.instructions.as_str()
-        } else if !s.description.is_empty() {
-            s.description.as_str()
-        } else {
-            "Your answers auto-save to LearningZone as you go. You can flag questions to review before submitting."
-        };
-        card = card.child(h_divider()).child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(caption("Instructions"))
-                .child(
-                    text(body_note)
-                        .w_full()
-                        .font(font_ui(13.0, 400.0).lh(21.0))
-                        .color(rgb(p.foreground))
-                        .wrap(),
-                ),
-        );
-
-        if !s.attempts.is_empty() {
-            let mut att_col = col().w_full().gap(8.0).child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(caption("Attempts"))
-                    .child(if let Some(overall) = &s.overall_grade {
-                        row()
-                            .items_center()
-                            .gap(6.0)
-                            .child(icon("award", 13.0, rgb(p.accent)))
-                            .child(
-                                text(overall.as_str())
-                                    .font(font_ui(12.5, 700.0))
-                                    .color(rgb(p.accent)),
-                            )
-                    } else {
-                        el()
-                    }),
+                    )
+                    .child(badges),
             );
-            for att in &s.attempts {
-                let ai = att.attempt_id;
-                let in_prog = att.in_progress;
-                att_col = att_col.child(motion::interactive(
-                    row()
-                        .key(format!("quiz/attempt/{ai}"))
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(10.0)
-                        .radius(r_sm())
-                        .continuous_corners()
-                        .fill(rgb(p.raised))
-                        .border(1.0, divider_subtle())
-                        .hover_fill(tint(p.accent, 0x16))
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| {
-                            if in_prog {
-                                s.start_or_continue_quiz(1);
-                            } else {
-                                s.open_quiz_attempt_result(ai);
-                            }
-                        })
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .child(icon(
-                                    if in_prog { "clock" } else { "clipboard-check" },
-                                    14.0,
-                                    if in_prog { rgb(p.yellow) } else { rgb(p.accent) },
-                                ))
-                                .child(
-                                    text(att.label.as_str())
-                                        .font(font_ui(13.0, 600.0))
-                                        .color(rgb(p.foreground)),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .child(if in_prog {
-                                    pill("In progress", p.yellow)
-                                } else if !att.score.is_empty() {
-                                    pill(att.score.as_str(), p.green)
-                                } else {
-                                    caption("View")
-                                })
-                                .child(icon("chevron", 12.0, rgb(p.muted))),
-                        ),
-                ));
+        }
+
+        let info_row = |label: &str, value: String, top_border: bool| {
+            let mut r = row()
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text(label)
+                        .font(font_ui(13.0, 400.0))
+                        .color(rgb(p.muted)),
+                )
+                .child(
+                    text(value)
+                        .font(font_ui(13.0, 600.0))
+                        .color(rgb(p.foreground)),
+                );
+            if top_border {
+                r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
             }
-            card = card.child(h_divider()).child(att_col);
+            r
+        };
+
+        let mut meta_card = col()
+            .w_full()
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, divider_subtle())
+            .clip_rounded(r_lg())
+            .child(info_row("Time limit", time_str, false))
+            .child(info_row("Attempts", attempts_str, true));
+        if let Some(due) = due_str {
+            meta_card = meta_card.child(info_row("Due", due, true));
+        }
+        if matches!(
+            s.availability,
+            QuizAvailability::NotYetOpen | QuizAvailability::Closed
+        ) {
+            let avail = match (s.start_date.as_deref(), s.end_date.as_deref()) {
+                (Some(start), _) if s.availability == QuizAvailability::NotYetOpen => {
+                    format!("Opens {}", format_compact_due(start))
+                }
+                (_, Some(end)) => format!("Closed {}", format_compact_due(end)),
+                _ => String::new(),
+            };
+            if !avail.is_empty() {
+                meta_card = meta_card.child(info_row("Availability", avail, true));
+            }
+        }
+        inner = inner.child(meta_card);
+
+        let body_note = if !s.instructions.trim().is_empty() {
+            Some(s.instructions.trim())
+        } else if !s.description.trim().is_empty() {
+            Some(s.description.trim())
+        } else {
+            None
+        };
+        if let Some(note) = body_note {
+            inner = inner.child(
+                col()
+                    .w_full()
+                    .padding(16.0)
+                    .gap(6.0)
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(caption("Instructions"))
+                    .child(
+                        text(note)
+                            .w_full()
+                            .font(font_ui(13.0, 400.0).lh(20.0))
+                            .color(rgb(p.foreground))
+                            .wrap(),
+                    ),
+            );
         }
 
         if let Some(err) = error {
-            card = card.child(
+            inner = inner.child(
                 col()
                     .w_full()
                     .padding(12.0)
-                    .radius(r_sm())
+                    .radius(r_md())
                     .fill(tint(p.red, 0x20))
                     .border(1.0, tint(p.red, 0x55))
                     .child(
@@ -589,24 +496,93 @@ impl RustZone {
             );
         }
 
-        let web_clone = web_url.to_owned();
         let primary_label = if s.in_progress_attempt_id.is_some() {
             "Continue Quiz"
         } else {
             "Start Quiz"
         };
-        let mut actions = row().items_center().gap(10.0);
         if s.can_take && !s.requires_password {
-            actions = actions.child(
+            inner = inner.child(
                 button_accent("quiz/start", primary_label)
+                    .w_full()
+                    .justify_center()
+                    .py(11.0)
                     .on_press(|s: &mut RustZone| s.start_or_continue_quiz(1)),
             );
+        } else if !is_mobile {
+            let web_clone = web_url.to_owned();
+            inner = inner.child(
+                button_icon("quiz/summary-web", "external", "Open in Browser")
+                    .w_full()
+                    .justify_center()
+                    .on_press(move |s: &mut RustZone| s.open_url(&web_clone)),
+            );
         }
-        actions = actions.child(
-            button_icon("quiz/summary-web", "external", "Open in Browser")
-                .on_press(move |s: &mut RustZone| s.open_url(&web_clone)),
-        );
-        card = card.child(actions);
+
+        if !s.attempts.is_empty() {
+            let mut att_hdr = row()
+                .w_full()
+                .px(4.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("ATTEMPTS")
+                        .font(font_ui(11.0, 700.0))
+                        .color(rgb(p.muted)),
+                );
+            if let Some(overall) = &s.overall_grade {
+                att_hdr = att_hdr.child(
+                    text(overall.as_str())
+                        .font(font_ui(12.0, 700.0))
+                        .color(rgb(p.accent)),
+                );
+            }
+            let mut att_card = col()
+                .w_full()
+                .radius(r_lg())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle())
+                .clip_rounded(r_lg());
+            for (ix, att) in s.attempts.iter().enumerate() {
+                let ai = att.attempt_id;
+                let in_prog = att.in_progress;
+                let mut att_row = row()
+                    .key(format!("quiz/attempt/{ai}"))
+                    .w_full()
+                    .px(16.0)
+                    .py(12.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| {
+                        if in_prog {
+                            s.start_or_continue_quiz(1);
+                        } else {
+                            s.open_quiz_attempt_result(ai);
+                        }
+                    })
+                    .child(
+                        text(att.label.as_str())
+                            .font(font_ui(13.5, 500.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(if in_prog {
+                        pill("In progress", p.yellow)
+                    } else if !att.score.is_empty() {
+                        pill(att.score.as_str(), p.green)
+                    } else {
+                        caption("View")
+                    });
+                if ix > 0 {
+                    att_row = att_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                }
+                att_card = att_card.child(motion::interactive(att_row));
+            }
+            inner = inner.child(col().w_full().gap(6.0).child(att_hdr).child(att_card));
+        }
 
         col()
             .key("scroll/quiz-summary")
@@ -618,9 +594,9 @@ impl RustZone {
                 col()
                     .w_full()
                     .items_center()
-                    .px(28.0)
-                    .py(36.0)
-                    .child(card),
+                    .px(if is_mobile { 14.0 } else { 28.0 })
+                    .py(if is_mobile { 14.0 } else { 32.0 })
+                    .child(inner),
             )
     }
 
@@ -1130,118 +1106,209 @@ impl RustZone {
         title: &str,
         res: &QuizAttemptResult,
         web_url: &str,
+        is_mobile: bool,
     ) -> El {
         let p = palette();
-        let mut header_stats = row().w_full().gap(10.0).flex_wrap();
-        if !res.attempt_score.is_empty() {
-            header_stats = header_stats.child(
-                col()
-                    .grow(1.0)
-                    .min_w(160.0)
-                    .padding(14.0)
-                    .gap(5.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(rgb(p.raised))
-                    .border(1.0, divider_subtle())
+
+        // Parse percentage and raw score cleanly from e.g. "57/59   96.61%"
+        let score_src = if !res.attempt_score.trim().is_empty() {
+            res.attempt_score.trim()
+        } else {
+            res.overall_grade.trim()
+        };
+        let mut pct_val: Option<f32> = None;
+        let mut pct_label: Option<String> = None;
+        let mut raw_parts: Vec<&str> = Vec::new();
+        for tok in score_src.split_whitespace() {
+            if let Some(num) = tok.strip_suffix('%')
+                && let Ok(v) = num.parse::<f32>()
+            {
+                pct_val = Some(v);
+                pct_label = Some(tok.to_owned());
+            } else {
+                raw_parts.push(tok);
+            }
+        }
+        let hero_score = pct_label
+            .clone()
+            .unwrap_or_else(|| score_src.to_owned());
+        let raw_score = raw_parts.join(" ");
+        let score_color = match pct_val {
+            Some(v) if v >= 70.0 => p.green,
+            Some(v) if v >= 60.0 => p.blue,
+            Some(v) if v >= 50.0 => p.yellow,
+            Some(_) => p.red,
+            None => p.accent,
+        };
+
+        // Parse "Written 07 December 2026 8:35 AM - 07 December 2026 8:40 AM" into compact (date, time)
+        let (written_date, written_time) = {
+            let trimmed = res
+                .written
+                .trim()
+                .strip_prefix("Written")
+                .unwrap_or(res.written.trim())
+                .trim();
+            if let Some((lhs, rhs)) = trimmed.split_once(" - ") {
+                let ltoks: Vec<&str> = lhs.split_whitespace().collect();
+                let rtoks: Vec<&str> = rhs.split_whitespace().collect();
+                if ltoks.len() >= 4 && rtoks.len() >= 4 {
+                    let day = ltoks[0].trim_start_matches('0');
+                    let mon: String = ltoks[1].chars().take(3).collect();
+                    let date_s = format!("{day} {mon}");
+                    let t_start = ltoks[3..].join(" ");
+                    let t_end = rtoks[3..].join(" ");
+                    (Some(date_s), Some(format!("{t_start} – {t_end}")))
+                } else {
+                    (Some(trimmed.to_owned()), None)
+                }
+            } else if !trimmed.is_empty() {
+                (Some(trimmed.to_owned()), None)
+            } else {
+                (None, None)
+            }
+        };
+
+        let mut content = col().w_full().max_w(520.0).gap(16.0);
+
+        if !is_mobile {
+            content = content.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
                     .child(
-                        row()
-                            .items_center()
-                            .gap(6.0)
-                            .child(icon("award", 13.5, rgb(p.green)))
-                            .child(caption("Attempt Score")),
+                        text(title)
+                            .font(font_ui(22.0, 700.0))
+                            .color(rgb(p.foreground))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
                     )
                     .child(
-                        text(res.attempt_score.as_str())
-                            .font(font_ui(15.0, 700.0))
-                            .color(rgb(p.foreground)),
+                        button("quiz/res-back", "Attempts")
+                            .on_press(|s: &mut RustZone| s.close_quiz_attempt_result()),
                     ),
             );
         }
-        if !res.overall_grade.is_empty() {
-            header_stats = header_stats.child(
-                col()
-                    .grow(1.0)
-                    .min_w(160.0)
-                    .padding(14.0)
-                    .gap(5.0)
-                    .radius(r_md())
+
+        // Iconic centered hero score card
+        let mut hero = col()
+            .w_full()
+            .padding(20.0)
+            .items_center()
+            .gap(12.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, divider_subtle())
+            .child(
+                el().size(48.0, 48.0)
+                    .radius(24.0)
                     .continuous_corners()
-                    .fill(rgb(p.raised))
-                    .border(1.0, divider_subtle())
+                    .fill(tint(score_color, 0x20))
+                    .border(1.0, tint(score_color, 0x44))
+                    .center()
+                    .child(icon("award", 22.0, rgb(score_color))),
+            );
+
+        if !hero_score.is_empty() {
+            hero = hero.child(
+                text(hero_score)
+                    .font(font_ui(34.0, 700.0))
+                    .color(rgb(score_color)),
+            );
+        }
+        if !raw_score.is_empty() && pct_label.is_some() {
+            hero = hero.child(
+                text(raw_score)
+                    .font(font_ui(13.5, 600.0))
+                    .color(rgb(p.muted)),
+            );
+        }
+
+        if let Some(v) = pct_val {
+            hero = hero.child(
+                el().w_full()
+                    .h(5.0)
+                    .radius(2.5)
+                    .fill(tint(p.foreground, 0x12))
+                    .child(
+                        el().h(5.0)
+                            .w_frac((v / 100.0).clamp(0.0, 1.0))
+                            .radius(2.5)
+                            .fill(rgb(score_color)),
+                    ),
+            );
+        }
+
+        if written_date.is_some() || written_time.is_some() {
+            let mut meta_row = row().items_center().gap(16.0).flex_wrap().justify_center();
+            if let Some(d) = written_date {
+                meta_row = meta_row.child(
+                    row()
+                        .items_center()
+                        .gap(5.0)
+                        .child(icon("calendar", 13.0, rgb(p.muted)))
+                        .child(caption(d)),
+                );
+            }
+            if let Some(t) = written_time {
+                meta_row = meta_row.child(
+                    row()
+                        .items_center()
+                        .gap(5.0)
+                        .child(icon("clock", 13.0, rgb(p.muted)))
+                        .child(caption(t)),
+                );
+            }
+            hero = hero.child(meta_row);
+        }
+
+        if !res.overall_grade.trim().is_empty()
+            && res.overall_grade.trim() != res.attempt_score.trim()
+        {
+            hero = hero.child(
+                row()
+                    .w_full()
+                    .pt(10.0)
+                    .items_center()
+                    .justify_between()
+                    .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
                     .child(
                         row()
                             .items_center()
                             .gap(6.0)
-                            .child(icon("layers", 13.5, rgb(p.accent)))
-                            .child(caption("Overall Grade")),
+                            .child(icon("layers", 13.0, rgb(p.muted)))
+                            .child(caption("Overall")),
                     )
                     .child(
-                        text(res.overall_grade.as_str())
-                            .font(font_ui(15.0, 700.0))
+                        text(res.overall_grade.trim())
+                            .font(font_ui(13.0, 600.0))
                             .color(rgb(p.foreground)),
                     ),
             );
         }
 
-        let mut content = col()
-            .w_full()
-            .max_w(760.0)
-            .gap(16.0)
-            .child(
-                col()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap(10.0)
-                            .child(
-                                text(format!("{title} — Results"))
-                                    .font(font_ui(18.0, 700.0))
-                                    .color(rgb(p.foreground))
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .wrap(),
-                            )
-                            .child(
-                                button("quiz/res-back", "All Attempts")
-                                    .on_press(|s: &mut RustZone| s.close_quiz_attempt_result()),
-                            ),
-                    )
-                    .child(if !res.attempt_label.is_empty() {
-                        text(res.attempt_label.as_str())
-                            .font(font_ui(13.0, 600.0))
-                            .color(rgb(p.accent))
-                    } else {
-                        el()
-                    })
-                    .child(if !res.written.is_empty() {
-                        caption(res.written.as_str())
-                    } else {
-                        el()
-                    }),
-            )
-            .child(header_stats);
+        content = content.child(hero);
 
         if res.questions.is_empty() {
             let web_clone = web_url.to_owned();
-            content = content.child(h_divider()).child(
-                col()
-                    .w_full()
-                    .py(32.0)
-                    .center()
-                    .gap(10.0)
-                    .child(caption(
-                        "Question breakdown is not published for this attempt.",
-                    ))
-                    .child(
-                        button_icon("quiz/res-web", "external", "Open in Browser")
-                            .on_press(move |s: &mut RustZone| s.open_url(&web_clone)),
-                    ),
-            );
+            let mut empty = col()
+                .w_full()
+                .py(20.0)
+                .center()
+                .gap(8.0)
+                .child(icon("lock", 20.0, rgb(p.muted)))
+                .child(caption("Breakdown hidden"));
+            if !is_mobile {
+                empty = empty.child(
+                    button_icon("quiz/res-web", "external", "Browser")
+                        .on_press(move |s: &mut RustZone| s.open_url(&web_clone)),
+                );
+            }
+            content = content.child(empty);
         } else {
             let mut q_list = col().w_full().gap(4.0);
             for (ix, q) in res.questions.iter().enumerate() {
@@ -1500,8 +1567,8 @@ impl RustZone {
                 col()
                     .w_full()
                     .items_center()
-                    .px(28.0)
-                    .py(28.0)
+                    .px(if is_mobile { 14.0 } else { 28.0 })
+                    .py(if is_mobile { 14.0 } else { 28.0 })
                     .child(content),
             )
     }

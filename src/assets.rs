@@ -2,6 +2,7 @@
 use rune::Icon;
 
 pub static ICON_ARCHIVE: Icon = Icon::svg("archive", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1" /> <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" /> <path d="M10 12h4" /></svg>"#);
+pub static ICON_LOADER: Icon = Icon::svg("loader", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>"#);
 pub static ICON_ARROW: Icon = Icon::svg("arrow", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /></svg>"#);
 pub static ICON_AWARD: Icon = Icon::svg("award", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15.477 12.89 1.515 8.526a.5.5 0 0 1-.81.47l-3.58-2.687a1 1 0 0 0-1.197 0l-3.586 2.686a.5.5 0 0 1-.81-.469l1.514-8.526" /> <circle cx="12" cy="8" r="6" /></svg>"#);
 pub static ICON_BACK: Icon = Icon::svg("back", r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /></svg>"#);
@@ -94,6 +95,7 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "layers" => &ICON_LAYERS,
         "link" => &ICON_LINK,
         "list" => &ICON_LIST,
+        "loader" => &ICON_LOADER,
         "lock" => &ICON_LOCK,
         "minus" => &ICON_MINUS,
         "open" => &ICON_OPEN,

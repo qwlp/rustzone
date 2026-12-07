@@ -154,8 +154,11 @@ pub struct DocPreview {
     pub active_sheet: usize,
     pub text_mode: bool,
     pub page_images: HashMap<usize, Pixels>,
+    pub fresh_pages: HashSet<usize>,
     pub loaded_pages: usize,
     pub total_pages: usize,
+    pub desired_range: (usize, usize),
+    pub last_scroll_window: Arc<Mutex<(usize, usize)>>,
     pub page_label: LiveText,
     pub scroll_pos: Arc<Mutex<([f32; 2], [f32; 2])>>,
     pub page_texts: Vec<String>,
@@ -211,6 +214,11 @@ pub enum AppMsg {
         nav: u64,
         render_gen: u64,
         rendered_zoom: f32,
+    },
+    DocPreviewEnsurePages {
+        nav: u64,
+        start: usize,
+        end: usize,
     },
     ContentPreviewReady {
         topic_id: u64,
@@ -365,6 +373,8 @@ pub struct RustZone {
     pub help_open: bool,
     pub cache_stats: cache::CacheStats,
     pub deadline_filter: DeadlineFilter,
+    pub news_unread_only: bool,
+    pub grades_year: Option<u32>,
     pub dashboard_files_tab: usize,
     pub show_past_deadlines: bool,
     pub show_other_deadlines: bool,
@@ -488,6 +498,8 @@ impl RustZone {
             help_open: false,
             cache_stats: cache::CacheStats::default(),
             deadline_filter: DeadlineFilter::All,
+            news_unread_only: false,
+            grades_year: None,
             dashboard_files_tab: 0,
             show_past_deadlines: false,
             show_other_deadlines: false,
@@ -954,6 +966,8 @@ impl RustZone {
             self.close_doc_preview();
         } else if self.reader.is_some() {
             self.close_reader();
+        } else if self.quiz.as_ref().is_some_and(|q| q.attempt_result.is_some()) {
+            self.close_quiz_attempt_result();
         } else if self.quiz.is_some() {
             self.close_quiz();
         } else if self.assignment.is_some() {
@@ -1429,8 +1443,11 @@ impl RustZone {
             active_sheet: 0,
             text_mode: false,
             page_images: HashMap::new(),
+            fresh_pages: HashSet::new(),
             loaded_pages: 0,
             total_pages: 0,
+            desired_range: (0, preview::INITIAL_RENDER_PAGES),
+            last_scroll_window: Arc::new(Mutex::new((0, preview::INITIAL_RENDER_PAGES))),
             page_label: LiveText::new(""),
             scroll_pos: Arc::new(Mutex::new(([0.0, 0.0], [1000.0, 700.0]))),
             page_texts: Vec::new(),
@@ -1441,7 +1458,7 @@ impl RustZone {
             active_render_gen: Arc::clone(&active_render_gen),
             match_index: 0,
             loading: true,
-            loading_more: false,
+            loading_more: true,
             error: None,
         });
 
@@ -1558,7 +1575,7 @@ impl RustZone {
                 error: None,
             });
 
-            let initial_end = total_pages.min(preview::PAGE_CHUNK_SIZE);
+            let initial_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
             let _ = preview::stream_pdf_pages(&pdf_path, 0, initial_end, 1280.0, |ix, px| {
                 if active_render_gen.load(Ordering::Relaxed) != 1 {
                     return false;
@@ -1581,25 +1598,29 @@ impl RustZone {
         });
     }
 
-    pub fn load_more_preview_pages(&mut self, load_all: bool) {
+    /// Renders any missing or stale-zoom pages within the current visible + lookahead range.
+    pub fn ensure_preview_pages(&mut self) {
         let Some(prev) = &mut self.doc_preview else {
             return;
         };
-        if prev.loading_more || prev.loaded_pages >= prev.total_pages {
+        if prev.loading_more || prev.total_pages == 0 {
             return;
         }
         let Some(pdf_path) = prev.pdf_path.clone() else {
             return;
         };
+        let start = prev.desired_range.0.min(prev.total_pages);
+        let end = prev.desired_range.1.min(prev.total_pages);
+        let missing: Vec<usize> = (start..end)
+            .filter(|ix| !prev.fresh_pages.contains(ix))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
         prev.loading_more = true;
         let nav = self.navigation;
         let render_gen = prev.render_gen;
-        let from = prev.loaded_pages;
-        let to = if load_all {
-            prev.total_pages
-        } else {
-            (from + preview::PAGE_CHUNK_SIZE).min(prev.total_pages)
-        };
+        let active_gen = Arc::clone(&prev.active_render_gen);
         let zoom = prev.zoom;
         let target_w = (1280.0 * zoom).clamp(720.0, 2800.0);
         self.spawn_bg(move |tx, waker| {
@@ -1609,7 +1630,10 @@ impl RustZone {
                     w();
                 }
             };
-            let _ = preview::stream_pdf_pages(&pdf_path, from, to, target_w, |ix, px| {
+            let _ = preview::stream_pdf_page_indices(&pdf_path, &missing, target_w, |ix, px| {
+                if active_gen.load(Ordering::Relaxed) != render_gen {
+                    return false;
+                }
                 send(AppMsg::DocPreviewPage {
                     nav,
                     render_gen,
@@ -1618,11 +1642,13 @@ impl RustZone {
                 });
                 true
             });
-            send(AppMsg::DocPreviewBatchDone {
-                nav,
-                render_gen,
-                rendered_zoom: zoom,
-            });
+            if active_gen.load(Ordering::Relaxed) == render_gen {
+                send(AppMsg::DocPreviewBatchDone {
+                    nav,
+                    render_gen,
+                    rendered_zoom: zoom,
+                });
+            }
         });
     }
 
@@ -1688,49 +1714,15 @@ impl RustZone {
         prev.zoom = next;
         // Only re-rasterize with MuPDF when zoom diverges meaningfully from rendered resolution;
         // intermediate wheel ticks scale smoothly on the GPU at 120Hz with zero stutter.
-        if (next - prev.rendered_zoom).abs() < 0.22 && prev.loaded_pages > 0 {
+        if (next - prev.rendered_zoom).abs() < 0.22 && !prev.page_images.is_empty() {
             return;
         }
         prev.render_gen += 1;
-        let render_gen = prev.render_gen;
-        prev.active_render_gen.store(render_gen, Ordering::Relaxed);
-        let Some(pdf_path) = prev.pdf_path.clone() else {
-            return;
-        };
-        let nav = self.navigation;
-        let total = prev
-            .loaded_pages
-            .max(preview::PAGE_CHUNK_SIZE)
-            .min(prev.total_pages);
-        let active_gen = Arc::clone(&prev.active_render_gen);
-        let target_w = (1280.0 * next).clamp(720.0, 2800.0);
-        self.spawn_bg(move |tx, waker| {
-            let send = |m: AppMsg| {
-                let _ = tx.send_blocking(m);
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
-            let _ = preview::stream_pdf_pages(&pdf_path, 0, total, target_w, |ix, px| {
-                if active_gen.load(Ordering::Relaxed) != render_gen {
-                    return false;
-                }
-                send(AppMsg::DocPreviewPage {
-                    nav,
-                    render_gen,
-                    page_ix: ix,
-                    pixels: px,
-                });
-                true
-            });
-            if active_gen.load(Ordering::Relaxed) == render_gen {
-                send(AppMsg::DocPreviewBatchDone {
-                    nav,
-                    render_gen,
-                    rendered_zoom: next,
-                });
-            }
-        });
+        prev.active_render_gen
+            .store(prev.render_gen, Ordering::Relaxed);
+        prev.fresh_pages.clear();
+        prev.loading_more = false;
+        self.ensure_preview_pages();
     }
 
     pub fn close_doc_preview(&mut self) {
@@ -2658,6 +2650,11 @@ impl RustZone {
                         prev.pdf_path = pdf_path;
                         prev.office = office;
                         prev.total_pages = total_pages;
+                        let init_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
+                        prev.desired_range = (0, init_end);
+                        if let Ok(mut g) = prev.last_scroll_window.lock() {
+                            *g = (0, init_end);
+                        }
                         if total_pages > 0 {
                             prev.page_label.set(if cfg!(target_os = "android") {
                                 format!("1 / {total_pages}")
@@ -2668,6 +2665,9 @@ impl RustZone {
                         prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
                         prev.page_layouts = layouts;
                         prev.loading = false;
+                        if prev.pdf_path.is_none() || total_pages == 0 || error.is_some() {
+                            prev.loading_more = false;
+                        }
                         prev.error = error;
                     }
                 }
@@ -2682,6 +2682,24 @@ impl RustZone {
                         && prev.render_gen == render_gen
                     {
                         prev.page_images.insert(page_ix, pixels);
+                        prev.fresh_pages.insert(page_ix);
+                        if prev.page_images.len() > preview::MAX_CACHED_PREVIEW_PAGES {
+                            let center = (prev.desired_range.0 + prev.desired_range.1) / 2;
+                            if let Some(evict_ix) = prev
+                                .page_images
+                                .keys()
+                                .copied()
+                                .filter(|&k| {
+                                    k != page_ix
+                                        && !(prev.desired_range.0..prev.desired_range.1)
+                                            .contains(&k)
+                                })
+                                .max_by_key(|&k| k.abs_diff(center))
+                            {
+                                prev.page_images.remove(&evict_ix);
+                                prev.fresh_pages.remove(&evict_ix);
+                            }
+                        }
                         prev.loaded_pages = prev.page_images.len();
                     }
                 }
@@ -2696,6 +2714,18 @@ impl RustZone {
                     {
                         prev.loading_more = false;
                         prev.rendered_zoom = rendered_zoom;
+                        self.ensure_preview_pages();
+                    }
+                }
+                AppMsg::DocPreviewEnsurePages { nav, start, end } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.desired_range = (
+                            start.min(prev.total_pages),
+                            end.min(prev.total_pages),
+                        );
+                        self.ensure_preview_pages();
                     }
                 }
                 AppMsg::ContentPreviewReady { topic_id, preview } => {
@@ -3479,10 +3509,13 @@ impl RustZone {
                 .gap(8.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(
+                .child(if is_mobile {
+                    ui::glass_circle_button("header/back", "back", back_hint)
+                        .on_press(|s: &mut RustZone| s.navigate_back())
+                } else {
                     icon_button("header/back", "back", back_hint)
-                        .on_press(|s: &mut RustZone| s.navigate_back()),
-                )
+                        .on_press(|s: &mut RustZone| s.navigate_back())
+                })
                 .child(
                     col()
                         .grow(1.0)
@@ -3505,10 +3538,13 @@ impl RustZone {
             row()
                 .items_center()
                 .gap(8.0)
-                .child(
+                .child(if is_mobile {
+                    ui::glass_circle_button("header/back", "back", "Back (Esc)")
+                        .on_press(|s: &mut RustZone| s.navigate_back())
+                } else {
                     icon_button("header/back", "back", "Back (Esc)")
-                        .on_press(|s: &mut RustZone| s.navigate_back()),
-                )
+                        .on_press(|s: &mut RustZone| s.navigate_back())
+                })
         } else if is_mobile {
             let title = match self.view {
                 View::Courses => "Courses",
@@ -3517,15 +3553,9 @@ impl RustZone {
                 View::Grades => "Grades",
                 View::Course => "Course",
             };
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(icon("cap", 18.0, rgb(p.accent)))
-                .child(
-                    text(title)
-                        .font(font_ui(16.0, 700.0))
-                        .color(rgb(p.foreground)),
-                )
+            text(title)
+                .font(font_ui(26.0, 700.0))
+                .color(rgb(p.foreground))
         } else {
             row()
                 .items_center()
@@ -3638,36 +3668,6 @@ impl RustZone {
             )
         };
 
-        let mut right = row()
-            .items_center()
-            .gap(6.0)
-            .child(search_box);
-
-        if self.offline {
-            right = right.child(
-                motion::interactive(
-                    row()
-                        .key("header/signin")
-                        .px(10.0)
-                        .py(6.0)
-                        .items_center()
-                        .gap(6.0)
-                        .radius(r_md())
-                        .continuous_corners()
-                        .fill(tint(p.yellow, 0x26))
-                        .border(1.0, tint(p.yellow, 0x55))
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut RustZone| s.cookie_modal = true)
-                        .child(icon("key", 13.5, rgb(p.yellow)))
-                        .child(
-                            text("Sign in")
-                                .font(font_ui(12.0, 600.0))
-                                .color(rgb(p.yellow)),
-                        ),
-                ),
-            );
-        }
-
         let is_refreshing = self.loading
             || self.auth_in_progress
             || self.reader.as_ref().is_some_and(|r| r.loading)
@@ -3688,69 +3688,200 @@ impl RustZone {
             refresh_icon = refresh_icon.looping(LoopSpec::rotation(0.9));
         }
 
-        right = right
-            .child(
+        let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
+            + (((p.background >> 8) & 0xff) as f32 * 0.587)
+            + ((p.background & 0xff) as f32 * 0.114);
+        let is_light = bg_luma > 128.0;
+        let glass_fill = if is_light {
+            tint(p.panel, 0xCC)
+        } else {
+            tint(p.panel, 0xB8)
+        };
+        let glass_rim = if is_light {
+            tint(0xffffff, 0x90)
+        } else {
+            tint(0xffffff, 0x24)
+        };
+        let glass_shadow = if is_light {
+            tint(0x000000, 0x1A)
+        } else {
+            tint(0x000000, 0x3C)
+        };
+
+        let right = if is_mobile {
+            let mut glass_group = row()
+                .h(36.0)
+                .px(4.0)
+                .items_center()
+                .gap(2.0)
+                .radius(18.0)
+                .continuous_corners()
+                .fill(glass_fill)
+                .border(1.0, glass_rim)
+                .shadow(4.0, 14.0, glass_shadow)
+                .child(search_box);
+            if self.offline {
+                glass_group = glass_group.child(
+                    motion::interactive(
+                        row()
+                            .key("header/signin")
+                            .px(9.0)
+                            .py(5.0)
+                            .items_center()
+                            .gap(5.0)
+                            .radius(14.0)
+                            .continuous_corners()
+                            .fill(tint(p.yellow, 0x26))
+                            .border(1.0, tint(p.yellow, 0x55))
+                            .cursor(Cursor::Pointer)
+                            .on_press(|s: &mut RustZone| s.cookie_modal = true)
+                            .child(icon("key", 13.0, rgb(p.yellow)))
+                            .child(
+                                text("Sign in")
+                                    .font(font_ui(11.5, 600.0))
+                                    .color(rgb(p.yellow)),
+                            ),
+                    ),
+                );
+            }
+            glass_group
+                .child(
+                    icon_control("header/refresh", "Refresh (R)", refresh_icon)
+                        .on_press(|s: &mut RustZone| s.refresh()),
+                )
+                .child(
+                    icon_button("header/settings", "settings", "Settings")
+                        .on_press(|s: &mut RustZone| s.open_settings()),
+                )
+        } else {
+            let mut r = row().items_center().gap(6.0).child(search_box);
+            if self.offline {
+                r = r.child(
+                    motion::interactive(
+                        row()
+                            .key("header/signin")
+                            .px(10.0)
+                            .py(6.0)
+                            .items_center()
+                            .gap(6.0)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(tint(p.yellow, 0x26))
+                            .border(1.0, tint(p.yellow, 0x55))
+                            .cursor(Cursor::Pointer)
+                            .on_press(|s: &mut RustZone| s.cookie_modal = true)
+                            .child(icon("key", 13.5, rgb(p.yellow)))
+                            .child(
+                                text("Sign in")
+                                    .font(font_ui(12.0, 600.0))
+                                    .color(rgb(p.yellow)),
+                            ),
+                    ),
+                );
+            }
+            r.child(
                 icon_control("header/refresh", "Refresh (R)", refresh_icon)
                     .on_press(|s: &mut RustZone| s.refresh()),
             )
             .child(
                 icon_button("header/settings", "settings", "Settings")
                     .on_press(|s: &mut RustZone| s.open_settings()),
-            );
-        if !is_mobile {
-            right = right.child(
+            )
+            .child(
                 icon_button("header/help", "help", "Keyboard shortcuts (?)")
                     .on_press(|s: &mut RustZone| s.help_open = !s.help_open),
-            );
-        }
+            )
+        };
 
-        col()
+        let mut hdr = col()
             .key("app/header")
             .w_full()
             .pt(safe_top)
             .pl(safe_left)
             .pr(safe_right)
-            .fill(rgb(p.sidebar))
-            .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-            .window_drag()
-            .child(
+            .window_drag();
+        if is_mobile {
+            hdr = hdr.fill(rgb(p.background)).child(
                 row()
                     .w_full()
-                    .h(if is_mobile { 54.0 } else { 52.0 })
-                    .px(if is_mobile { 12.0 } else { 16.0 })
+                    .pt(10.0)
+                    .pb(6.0)
+                    .px(16.0)
                     .items_center()
                     .justify_between()
+                    .gap(10.0)
                     .child(left)
                     .child(right),
-            )
+            );
+        } else {
+            hdr = hdr
+                .fill(rgb(p.sidebar))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .w_full()
+                        .h(52.0)
+                        .px(16.0)
+                        .items_center()
+                        .justify_between()
+                        .child(left)
+                        .child(right),
+                );
+        }
+        hdr
     }
 
-    fn mobile_bottom_nav(&self, safe_bottom: f32, safe_left: f32, safe_right: f32) -> El {
+    fn mobile_bottom_nav(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        safe_bottom: f32,
+        safe_left: f32,
+        safe_right: f32,
+    ) -> El {
         let p = palette();
+        let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
+            + (((p.background >> 8) & 0xff) as f32 * 0.587)
+            + ((p.background & 0xff) as f32 * 0.114);
+        let is_light = bg_luma > 128.0;
+
+        let bar_h = 62.0;
+        let horiz_margin = 16.0;
+        let inner_w_avail = (viewport_w - safe_left - safe_right).max(292.0);
+        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(260.0, 392.0);
+        let bar_left = safe_left + ((inner_w_avail - bar_w) * 0.5).max(horiz_margin);
+        let bar_bottom_gap = safe_bottom.max(10.0) + 10.0;
+        let bar_top = (viewport_h - bar_h - bar_bottom_gap).max(0.0);
+
+        let pad = 5.0;
+        let tab_w = (bar_w - pad * 2.0) / 4.0;
+        let pill_h = bar_h - pad * 2.0;
+        let active_ix = match self.view {
+            View::Courses => 0,
+            View::Deadlines => 1,
+            View::Announcements => 2,
+            View::Grades => 3,
+            View::Course => 0,
+        };
+        let pill_x = pad + active_ix as f32 * tab_w;
+        let liquid_spring = rune::Spring::new(0.34, 0.18);
+
         let tab = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
             let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
             motion::interactive(
                 col()
                     .key(key)
                     .role("tab")
-                    .grow(1.0)
-                    .h(56.0)
+                    .w(tab_w)
+                    .h(pill_h)
                     .center()
-                    .gap(3.0)
+                    .gap(2.5)
+                    .radius(pill_h * 0.5)
+                    .continuous_corners()
+                    .motion(motion::SNAPPY)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.set_view(target))
-                    .child(
-                        el().px(14.0)
-                            .py(3.5)
-                            .radius(12.0)
-                            .fill(if active {
-                                tint(p.accent, 0x22)
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .center()
-                            .child(icon(icon_name, 17.0, fg)),
-                    )
+                    .child(icon(icon_name, 17.5, fg))
                     .child(
                         text(label)
                             .font(font_ui(10.5, if active { 600.0 } else { 500.0 }))
@@ -3759,19 +3890,59 @@ impl RustZone {
             )
         };
 
-        col()
-            .key("app/mobile-bottom-nav")
-            .w_full()
-            .pb(safe_bottom)
-            .pl(safe_left)
-            .pr(safe_right)
-            .fill(rgb(p.sidebar))
-            .border_sides([1.0, 0.0, 0.0, 0.0], divider_color())
+        let glass_fill = if is_light {
+            tint(p.panel, 0xBC)
+        } else {
+            tint(p.panel, 0x9C)
+        };
+        let glass_rim = if is_light {
+            tint(0xffffff, 0x8C)
+        } else {
+            tint(0xffffff, 0x28)
+        };
+        let glass_shadow = if is_light {
+            tint(0x000000, 0x24)
+        } else {
+            tint(0x000000, 0x5C)
+        };
+        let pill_fill = if is_light {
+            tint(p.accent, 0x26)
+        } else {
+            tint(p.accent, 0x24)
+        };
+        let pill_rim = if is_light {
+            tint(p.accent, 0x4A)
+        } else {
+            tint(p.accent, 0x52)
+        };
+
+        el().key("app/mobile-bottom-nav")
+            .absolute(bar_left, bar_top)
+            .size(bar_w, bar_h)
+            .radius(bar_h * 0.5)
+            .continuous_corners()
+            .backdrop_blur(26.0)
+            .fill(glass_fill)
+            .border(1.0, glass_rim)
+            .shadow(10.0, 28.0, glass_shadow)
+            .clip_rounded(bar_h * 0.5)
+            .transition(motion::toast_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                el().key("mnav/active-pill")
+                    .absolute(pill_x, pad)
+                    .size(tab_w, pill_h)
+                    .radius(pill_h * 0.5)
+                    .continuous_corners()
+                    .fill(pill_fill)
+                    .border(1.0, pill_rim)
+                    .motion(liquid_spring),
+            )
             .child(
                 row()
                     .w_full()
-                    .h(58.0)
-                    .px(6.0)
+                    .h_full()
+                    .px(pad)
                     .items_center()
                     .child(tab(
                         "mnav/courses",
@@ -3804,10 +3975,137 @@ impl RustZone {
             )
     }
 
+    fn mobile_course_bottom_nav(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        safe_bottom: f32,
+        safe_left: f32,
+        safe_right: f32,
+    ) -> El {
+        let p = palette();
+        let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
+            + (((p.background >> 8) & 0xff) as f32 * 0.587)
+            + ((p.background & 0xff) as f32 * 0.114);
+        let is_light = bg_luma > 128.0;
+
+        let bar_h = 62.0;
+        let horiz_margin = 12.0;
+        let inner_w_avail = (viewport_w - safe_left - safe_right).max(300.0);
+        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(280.0, 408.0);
+        let bar_left = safe_left + ((inner_w_avail - bar_w) * 0.5).max(horiz_margin);
+        let bar_bottom_gap = safe_bottom.max(10.0) + 10.0;
+        let bar_top = (viewport_h - bar_h - bar_bottom_gap).max(0.0);
+
+        let pad = 5.0;
+        let tab_w = (bar_w - pad * 2.0) / 5.0;
+        let pill_h = bar_h - pad * 2.0;
+        let active_ix = match self.course_tab {
+            CourseTab::Activity => 0,
+            CourseTab::Content => 1,
+            CourseTab::Files => 2,
+            CourseTab::Quizzes => 3,
+            CourseTab::Grades => 4,
+        };
+        let pill_x = pad + active_ix as f32 * tab_w;
+        let liquid_spring = rune::Spring::new(0.34, 0.18);
+
+        let tab = |key: &str, label: &str, icon_name: &str, target: CourseTab| {
+            let active = self.course_tab == target;
+            let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
+            motion::interactive(
+                col()
+                    .key(key)
+                    .role("tab")
+                    .w(tab_w)
+                    .h(pill_h)
+                    .center()
+                    .gap(2.5)
+                    .radius(pill_h * 0.5)
+                    .continuous_corners()
+                    .motion(motion::SNAPPY)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.set_course_tab(target))
+                    .child(icon(icon_name, 16.5, fg))
+                    .child(
+                        text(label)
+                            .font(font_ui(10.0, if active { 600.0 } else { 500.0 }))
+                            .color(fg),
+                    ),
+            )
+        };
+
+        let glass_fill = if is_light {
+            tint(p.panel, 0xBC)
+        } else {
+            tint(p.panel, 0x9C)
+        };
+        let glass_rim = if is_light {
+            tint(0xffffff, 0x8C)
+        } else {
+            tint(0xffffff, 0x28)
+        };
+        let glass_shadow = if is_light {
+            tint(0x000000, 0x24)
+        } else {
+            tint(0x000000, 0x5C)
+        };
+        let pill_fill = if is_light {
+            tint(p.accent, 0x26)
+        } else {
+            tint(p.accent, 0x24)
+        };
+        let pill_rim = if is_light {
+            tint(p.accent, 0x4A)
+        } else {
+            tint(p.accent, 0x52)
+        };
+
+        el().key("app/mobile-course-nav")
+            .absolute(bar_left, bar_top)
+            .size(bar_w, bar_h)
+            .radius(bar_h * 0.5)
+            .continuous_corners()
+            .backdrop_blur(26.0)
+            .fill(glass_fill)
+            .border(1.0, glass_rim)
+            .shadow(10.0, 28.0, glass_shadow)
+            .clip_rounded(bar_h * 0.5)
+            .transition(motion::toast_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                el().key("cmnav/active-pill")
+                    .absolute(pill_x, pad)
+                    .size(tab_w, pill_h)
+                    .radius(pill_h * 0.5)
+                    .continuous_corners()
+                    .fill(pill_fill)
+                    .border(1.0, pill_rim)
+                    .motion(liquid_spring),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .px(pad)
+                    .items_center()
+                    .child(tab("cmnav/activity", "Activity", "bell", CourseTab::Activity))
+                    .child(tab("cmnav/content", "Content", "layers", CourseTab::Content))
+                    .child(tab("cmnav/files", "Files", "folder", CourseTab::Files))
+                    .child(tab(
+                        "cmnav/quizzes",
+                        "Quizzes",
+                        "clipboard-check",
+                        CourseTab::Quizzes,
+                    ))
+                    .child(tab("cmnav/grades", "Grades", "award", CourseTab::Grades)),
+            )
+    }
+
     fn render_view(&self, cx: &mut Cx<Self>) -> El {
         let p = palette();
 
-        let (viewport_w, _) = cx.window_size();
+        let (viewport_w, viewport_h) = cx.window_size();
         let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
         let kb_inset = cx.keyboard_inset();
         let bottom_inset = safe_bottom.max(kb_inset);
@@ -3817,16 +4115,25 @@ impl RustZone {
             || self.reader.is_some()
             || self.assignment.is_some();
         let show_mobile_nav = is_mobile && !has_subview && self.view != View::Course && kb_inset <= 0.0;
+        let show_mobile_course_nav =
+            is_mobile && !has_subview && self.view == View::Course && kb_inset <= 0.0;
 
         // Main workspace body
+        let safe_area = [safe_top, safe_right, safe_bottom, safe_left];
         let (body_key, body_content) = if self.quiz.is_some() {
-            ("body/quiz", self.quiz_view(is_mobile))
+            ("body/quiz", self.quiz_view(is_mobile, safe_area))
         } else if self.doc_preview.is_some() {
-            ("body/doc-preview", self.doc_preview_view(viewport_w, is_mobile))
+            (
+                "body/doc-preview",
+                self.doc_preview_view(viewport_w, viewport_h, is_mobile, safe_area),
+            )
         } else if self.reader.is_some() {
-            ("body/reader", self.reader_view())
+            ("body/reader", self.reader_view(is_mobile, safe_area))
         } else if self.assignment.is_some() {
-            ("body/assignment", self.assignment_view(is_mobile))
+            (
+                "body/assignment",
+                self.assignment_view(is_mobile, safe_area),
+            )
         } else {
             match self.view {
                 View::Courses => ("body/courses", self.dashboard(viewport_w)),
@@ -3851,8 +4158,10 @@ impl RustZone {
             .w_full()
             .h_full()
             .fill(rgb(p.background))
-            .motion(motion::SMOOTH)
-            .child(self.header(is_mobile, safe_top, safe_left, safe_right));
+            .motion(motion::SMOOTH);
+        if !(is_mobile && has_subview) {
+            root = root.child(self.header(is_mobile, safe_top, safe_left, safe_right));
+        }
 
         // Dismissible update banner when a newer GitHub Release is available
         if let Some(info) = &self.update_available
@@ -3979,11 +4288,12 @@ impl RustZone {
             root = root.child(banner);
         }
 
-        let body_bottom_pad = if show_mobile_nav || self.status_message.is_some() {
-            0.0
-        } else {
-            bottom_inset
-        };
+        let body_bottom_pad =
+            if show_mobile_nav || show_mobile_course_nav || self.status_message.is_some() {
+                0.0
+            } else {
+                bottom_inset
+            };
         root = root.child(
             col()
                 .w_full()
@@ -4021,12 +4331,25 @@ impl RustZone {
             );
         }
 
-        if show_mobile_nav {
-            root = root.child(self.mobile_bottom_nav(safe_bottom, safe_left, safe_right));
-        }
-
         // Modals & Overlays (with frosted backdrop + spring pop, respecting safe areas & keyboard)
         let mut shell = el().key("app/shell").w_full().h_full().child(root);
+        if show_mobile_nav && viewport_h > 0.0 {
+            shell = shell.child(self.mobile_bottom_nav(
+                viewport_w,
+                viewport_h,
+                safe_bottom,
+                safe_left,
+                safe_right,
+            ));
+        } else if show_mobile_course_nav && viewport_h > 0.0 {
+            shell = shell.child(self.mobile_course_bottom_nav(
+                viewport_w,
+                viewport_h,
+                safe_bottom,
+                safe_left,
+                safe_right,
+            ));
+        }
         let has_modal = self.palette_open
             || self.settings_modal
             || self.cookie_modal

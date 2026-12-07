@@ -229,6 +229,7 @@ fn install_windows(info: &UpdateInfo) -> Result<InstallOutcome> {
                 "/SILENT",
                 "/CLOSEAPPLICATIONS",
                 "/RESTARTAPPLICATIONS",
+                "/RELAUNCH",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

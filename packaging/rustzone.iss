@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.7.5"
+  #define AppVersion "0.7.6"
 #endif
 
 [Setup]
@@ -44,4 +44,14 @@ Name: "{group}\{cm:UninstallProgram,RustZone}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\RustZone"; Filename: "{app}\rustzone.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\rustzone.exe"; Description: "{cm:LaunchProgram,RustZone}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\rustzone.exe"; Description: "{cm:LaunchProgram,RustZone}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\rustzone.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: ShouldRelaunchAfterSilentInstall
+
+[Code]
+function ShouldRelaunchAfterSilentInstall: Boolean;
+var
+  Tail: String;
+begin
+  Tail := UpperCase(GetCmdTail);
+  Result := (Pos('/RESTARTAPPLICATIONS', Tail) > 0) or (Pos('/RELAUNCH', Tail) > 0);
+end;

@@ -295,6 +295,104 @@ pub fn button_icon_accent(key: impl Into<String>, icon_name: &str, label: impl I
     )
 }
 
+pub fn glass_tokens() -> (Color, Color, Color) {
+    let p = palette();
+    let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
+        + (((p.background >> 8) & 0xff) as f32 * 0.587)
+        + ((p.background & 0xff) as f32 * 0.114);
+    if bg_luma > 128.0 {
+        (
+            tint(p.panel, 0xCC),
+            tint(0xffffff, 0x90),
+            tint(0x000000, 0x1A),
+        )
+    } else {
+        (
+            tint(p.panel, 0xB8),
+            tint(0xffffff, 0x24),
+            tint(0x000000, 0x3C),
+        )
+    }
+}
+
+pub fn glass_circle_button(key: impl Into<String>, icon_name: &str, hint: &str) -> El {
+    let p = palette();
+    let (fill, rim, shadow) = glass_tokens();
+    motion::interactive(
+        el().key(key.into())
+            .role("button")
+            .label(hint)
+            .help(hint)
+            .size(36.0, 36.0)
+            .center()
+            .radius(18.0)
+            .continuous_corners()
+            .fill(fill)
+            .border(1.0, rim)
+            .shadow(4.0, 14.0, shadow)
+            .cursor(Cursor::Pointer)
+            .shrink_by(0.0)
+            .child(icon(icon_name, 16.0, rgb(p.foreground))),
+    )
+}
+
+pub fn glass_pill_button(key: impl Into<String>, icon_name: &str, label: impl Into<String>) -> El {
+    let p = palette();
+    let (fill, rim, shadow) = glass_tokens();
+    motion::interactive(
+        row()
+            .key(key.into())
+            .role("button")
+            .h(36.0)
+            .px(12.0)
+            .items_center()
+            .gap(6.0)
+            .radius(18.0)
+            .continuous_corners()
+            .fill(fill)
+            .border(1.0, rim)
+            .shadow(4.0, 14.0, shadow)
+            .cursor(Cursor::Pointer)
+            .shrink_by(0.0)
+            .child(icon(icon_name, 14.0, rgb(p.foreground)))
+            .child(
+                text(label.into())
+                    .font(font_ui(12.0, 600.0))
+                    .color(rgb(p.foreground)),
+            ),
+    )
+}
+
+pub fn glass_capsule(inner: El) -> El {
+    let (fill, rim, shadow) = glass_tokens();
+    inner
+        .h(36.0)
+        .px(4.0)
+        .items_center()
+        .gap(2.0)
+        .radius(18.0)
+        .continuous_corners()
+        .fill(fill)
+        .border(1.0, rim)
+        .shadow(4.0, 14.0, shadow)
+        .shrink_by(0.0)
+}
+
+pub fn loading_state(key: impl Into<String>, label: impl Into<String>) -> El {
+    let p = palette();
+    let k = key.into();
+    let label = label.into();
+    let mut c = rune::col().w_full().grow(1.0).center().gap(12.0).child(
+        icon("loader", 26.0, rgb(p.accent))
+            .key(k)
+            .looping(rune::LoopSpec::rotation(0.85)),
+    );
+    if !label.is_empty() {
+        c = c.child(caption(label));
+    }
+    c
+}
+
 pub fn label_icon(icon_name: &str, label: impl Into<String>) -> El {
     let p = palette();
     row()

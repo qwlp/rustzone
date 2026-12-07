@@ -166,7 +166,7 @@ kotlinc \
   "$RUNE_KT_DIR"/*.kt \
   "$ROOT"/android/src/main/java/io/github/qwlp/rustzone/*.kt
 
-if ! unzip -l "$OUT/classes.jar" | grep -q 'kotlin/jvm/internal/Intrinsics\.class'; then
+if ! (unzip -l "$OUT/classes.jar" || true) | grep -q 'kotlin/jvm/internal/Intrinsics\.class'; then
   echo "error: kotlin-stdlib was not bundled into $OUT/classes.jar" >&2
   exit 1
 fi

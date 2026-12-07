@@ -13,8 +13,9 @@ use crate::{
     motion,
     theme::palette,
     ui::{
-        button, button_accent, caption, card_shadow, contrast_text, divider_subtle, font_ui,
-        h_divider, icon, icon_button, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
+        button, button_accent, caption, card_shadow, contrast_text, divider_subtle, font_mono,
+        font_ui, h_divider, icon, icon_button, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec,
+        tint,
     },
     views::{
         feeds::{format_compact_due, format_relative_countdown},
@@ -122,7 +123,7 @@ impl RustZone {
         let course_open = course.clone();
 
         let (thumb_w, thumb_h) = if is_narrow {
-            (72.0, 72.0)
+            (60.0, 60.0)
         } else {
             (144.0, 104.0)
         };
@@ -293,20 +294,77 @@ impl RustZone {
             .child(quick_tabs);
 
         let card_body = if is_narrow {
+            let mut mobile_meta = row().items_center().gap(8.0).flex_wrap();
+            if total > 0 {
+                mobile_meta = mobile_meta.child(
+                    text(format!("{pct}%"))
+                        .font(font_mono(11.5, 600.0))
+                        .color(rgb(p.muted)),
+                );
+            }
+            if let Some(a) = avg {
+                let c = if a >= 70.0 {
+                    p.green
+                } else if a >= 60.0 {
+                    p.blue
+                } else if a >= 50.0 {
+                    p.yellow
+                } else {
+                    p.red
+                };
+                mobile_meta = mobile_meta.child(
+                    el().px(7.0)
+                        .py(2.0)
+                        .radius(r_pill())
+                        .fill(tint(c, 0x22))
+                        .border(1.0, tint(c, 0x44))
+                        .child(
+                            text(format!("{a:.0}%"))
+                                .font(font_mono(11.0, 700.0))
+                                .color(rgb(c)),
+                        ),
+                );
+            }
+            if unread_news > 0 {
+                mobile_meta = mobile_meta.child(
+                    el().px(7.0)
+                        .py(2.0)
+                        .radius(r_pill())
+                        .fill(tint(p.accent, 0x20))
+                        .border(1.0, tint(p.accent, 0x40))
+                        .child(
+                            text(format!("{unread_news} new"))
+                                .font(font_ui(10.5, 600.0))
+                                .color(rgb(p.accent)),
+                        ),
+                );
+            }
+            let mobile_progress = el()
+                .w_full()
+                .h(4.0)
+                .radius(2.0)
+                .fill(tint(p.foreground, 0x12))
+                .child(
+                    el().h(4.0)
+                        .w_frac(frac)
+                        .radius(2.0)
+                        .fill(rgb(p.accent))
+                        .motion(motion::SMOOTH),
+                );
+
             col()
                 .key(format!("course-card/{id}"))
                 .grow(1.0)
                 .w_full()
                 .min_w(0.0)
-                .padding(12.0)
-                .gap(10.0)
+                .padding(14.0)
+                .gap(12.0)
                 .radius(r_lg())
                 .continuous_corners()
                 .fill(rgb(p.panel))
-                .border(1.0, tint(p.foreground, 0x16))
+                .border(1.0, divider_subtle())
                 .hover_fill(rgb(p.raised))
                 .hover_border(tint(p.accent, 0x66))
-                .box_shadow(card_shadow())
                 .motion(motion::SNAPPY)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
@@ -315,7 +373,7 @@ impl RustZone {
                         .w_full()
                         .items_center()
                         .gap(12.0)
-                        .child(thumb)
+                        .child(thumb.shrink_by(0.0))
                         .child(
                             col()
                                 .grow(1.0)
@@ -328,31 +386,21 @@ impl RustZone {
                                         .justify_between()
                                         .gap(6.0)
                                         .child(
-                                            col()
+                                            text(course.title())
+                                                .w_full()
                                                 .grow(1.0)
                                                 .min_w(0.0)
-                                                .gap(2.0)
-                                                .child(
-                                                    text(course.title())
-                                                        .w_full()
-                                                        .font(font_ui(14.0, 600.0))
-                                                        .color(rgb(p.foreground))
-                                                        .wrap()
-                                                        .max_lines(2),
-                                                )
-                                                .child(
-                                                    text(course.label())
-                                                        .font(font_ui(11.0, 400.0))
-                                                        .color(rgb(p.muted))
-                                                        .truncate(),
-                                                ),
+                                                .font(font_ui(14.5, 600.0))
+                                                .color(rgb(p.foreground))
+                                                .wrap()
+                                                .max_lines(2),
                                         )
-                                        .child(pin_btn),
+                                        .child(pin_btn.shrink_by(0.0)),
                                 )
-                                .child(progress_bar),
+                                .child(mobile_meta),
                         ),
                 )
-                .child(footer)
+                .child(mobile_progress)
         } else {
             row()
                 .key(format!("course-card/{id}"))
@@ -904,55 +952,118 @@ impl RustZone {
         years.dedup();
         years.reverse();
 
-        let mut year_bar = row().items_center().gap(6.0);
-        let all_active = self.year.is_none();
-        year_bar = year_bar.child(motion::interactive(
-            el().key("year/all")
-                .px(9.0)
-                .py(4.0)
-                .radius(r_pill())
+        let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
+            + (((p.background >> 8) & 0xff) as f32 * 0.587)
+            + ((p.background & 0xff) as f32 * 0.114);
+        let is_light = bg_luma > 128.0;
+        let glass_fill = if is_light {
+            tint(p.panel, 0xCC)
+        } else {
+            tint(p.panel, 0xB8)
+        };
+        let glass_rim = if is_light {
+            tint(0xffffff, 0x90)
+        } else {
+            tint(0xffffff, 0x24)
+        };
+        let glass_shadow = if is_light {
+            tint(0x000000, 0x1A)
+        } else {
+            tint(0x000000, 0x3C)
+        };
+
+        let year_bar = if is_narrow {
+            let shown_years: Vec<u32> = years.iter().copied().take(3).collect();
+            let count = 1 + shown_years.len();
+            let seg_pad = 3.5;
+            let seg_h = 36.0;
+            let seg_item_w = 56.0;
+            let seg_w = seg_item_w * count as f32 + seg_pad * 2.0;
+            let seg_pill_h = seg_h - seg_pad * 2.0;
+            let active_ix = match self.year {
+                None => 0,
+                Some(y) => shown_years
+                    .iter()
+                    .position(|&sy| sy == y)
+                    .map_or(0, |i| i + 1),
+            };
+            let pill_x = seg_pad + active_ix as f32 * seg_item_w;
+            let all_active = self.year.is_none();
+            let mut seg_row = row().w_full().h_full().px(seg_pad).items_center().child(
+                el().key("year/all")
+                    .w(seg_item_w)
+                    .h(seg_pill_h)
+                    .center()
+                    .radius(seg_pill_h * 0.5)
+                    .continuous_corners()
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut RustZone| {
+                        s.year = None;
+                        s.rebuild_visible_courses();
+                    })
+                    .child(
+                        text("All")
+                            .font(font_ui(12.0, if all_active { 600.0 } else { 500.0 }))
+                            .color(if all_active { rgb(p.accent) } else { rgb(p.muted) }),
+                    ),
+            );
+            for y in shown_years {
+                let active = self.year == Some(y);
+                seg_row = seg_row.child(
+                    el().key(format!("year/{y}"))
+                        .w(seg_item_w)
+                        .h(seg_pill_h)
+                        .center()
+                        .radius(seg_pill_h * 0.5)
+                        .continuous_corners()
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| {
+                            s.year = Some(y);
+                            s.rebuild_visible_courses();
+                        })
+                        .child(
+                            text(format!("{y}"))
+                                .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                                .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
+                        ),
+                );
+            }
+            el().key("courses/year-glass")
+                .size(seg_w, seg_h)
+                .radius(seg_h * 0.5)
                 .continuous_corners()
-                .fill(if all_active {
-                    rgb(p.accent)
-                } else {
-                    rgb(p.panel)
-                })
-                .border(
-                    1.0,
-                    if all_active {
-                        rgb(p.accent)
-                    } else {
-                        tint(p.foreground, 0x16)
-                    },
-                )
-                .motion(motion::SNAPPY)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut RustZone| {
-                    s.year = None;
-                    s.rebuild_visible_courses();
-                })
+                .fill(glass_fill)
+                .border(1.0, glass_rim)
+                .shadow(4.0, 14.0, glass_shadow)
+                .clip_rounded(seg_h * 0.5)
                 .child(
-                    text("All")
-                        .font(font_ui(11.5, if all_active { 600.0 } else { 500.0 }))
-                        .color(if all_active {
-                            contrast_text(p.accent)
-                        } else {
-                            rgb(p.muted)
-                        }),
-                ),
-        ));
-        for y in years {
-            let active = self.year == Some(y);
-            year_bar = year_bar.child(motion::interactive(
-                el().key(format!("year/{y}"))
+                    el().key("courses/year-pill")
+                        .absolute(pill_x, seg_pad)
+                        .size(seg_item_w, seg_pill_h)
+                        .radius(seg_pill_h * 0.5)
+                        .continuous_corners()
+                        .fill(tint(p.accent, 0x24))
+                        .border(1.0, tint(p.accent, 0x52))
+                        .motion(rune::Spring::new(0.32, 0.16)),
+                )
+                .child(seg_row)
+        } else {
+            let mut bar = row().items_center().gap(6.0);
+            let all_active = self.year.is_none();
+            bar = bar.child(motion::interactive(
+                el().key("year/all")
                     .px(9.0)
                     .py(4.0)
                     .radius(r_pill())
                     .continuous_corners()
-                    .fill(if active { rgb(p.accent) } else { rgb(p.panel) })
+                    .fill(if all_active {
+                        rgb(p.accent)
+                    } else {
+                        rgb(p.panel)
+                    })
                     .border(
                         1.0,
-                        if active {
+                        if all_active {
                             rgb(p.accent)
                         } else {
                             tint(p.foreground, 0x16)
@@ -960,21 +1071,56 @@ impl RustZone {
                     )
                     .motion(motion::SNAPPY)
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| {
-                        s.year = Some(y);
+                    .on_press(|s: &mut RustZone| {
+                        s.year = None;
                         s.rebuild_visible_courses();
                     })
                     .child(
-                        text(format!("{y}"))
-                            .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
-                            .color(if active {
+                        text("All")
+                            .font(font_ui(11.5, if all_active { 600.0 } else { 500.0 }))
+                            .color(if all_active {
                                 contrast_text(p.accent)
                             } else {
                                 rgb(p.muted)
                             }),
                     ),
             ));
-        }
+            for y in years {
+                let active = self.year == Some(y);
+                bar = bar.child(motion::interactive(
+                    el().key(format!("year/{y}"))
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(r_pill())
+                        .continuous_corners()
+                        .fill(if active { rgb(p.accent) } else { rgb(p.panel) })
+                        .border(
+                            1.0,
+                            if active {
+                                rgb(p.accent)
+                            } else {
+                                tint(p.foreground, 0x16)
+                            },
+                        )
+                        .motion(motion::SNAPPY)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| {
+                            s.year = Some(y);
+                            s.rebuild_visible_courses();
+                        })
+                        .child(
+                            text(format!("{y}"))
+                                .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
+                                .color(if active {
+                                    contrast_text(p.accent)
+                                } else {
+                                    rgb(p.muted)
+                                }),
+                        ),
+                ));
+            }
+            bar
+        };
 
         let sort_btn = icon_button(
             "courses/sort",
@@ -1012,11 +1158,18 @@ impl RustZone {
                 .items_center()
                 .justify_between()
                 .gap(8.0)
-                .child(year_bar.grow(1.0).min_w(0.0).flex_wrap())
+                .child(year_bar)
                 .child(
                     row()
+                        .h(36.0)
+                        .px(4.0)
                         .items_center()
-                        .gap(4.0)
+                        .gap(2.0)
+                        .radius(18.0)
+                        .continuous_corners()
+                        .fill(glass_fill)
+                        .border(1.0, glass_rim)
+                        .shadow(4.0, 14.0, glass_shadow)
                         .child(sort_btn)
                         .child(view_toggle),
                 )
@@ -1053,7 +1206,7 @@ impl RustZone {
                     .w_full()
                     .py(60.0)
                     .center()
-                    .child(caption("Loading courses…"))
+                    .child(crate::ui::loading_state("spinner/courses", "Loading courses…"))
             } else {
                 let err_text = self
                     .error
@@ -1115,7 +1268,7 @@ impl RustZone {
         } else {
             let list_el = match self.state.course_view_mode {
                 CourseViewMode::Grid => {
-                    let mut rows_col = col().w_full().gap(16.0);
+                    let mut rows_col = col().w_full().gap(if is_narrow { 10.0 } else { 16.0 });
                     for chunk in self.visible_courses_cache.chunks(card_cols) {
                         let mut r = row().w_full().gap(16.0);
                         for c in chunk {
@@ -1638,7 +1791,8 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(pad_x)
-                        .py(pad_y)
+                        .pt(pad_y)
+                        .pb(if is_narrow { 96.0 } else { pad_y })
                         .child(content)
                         .child(spacer().h(20.0)),
                 ),

@@ -12,8 +12,9 @@ use std::{
 
 static DECKCRAFT_FONTS_INIT: OnceLock<()> = OnceLock::new();
 
-pub const INITIAL_RENDER_PAGES: usize = 3;
-pub const PAGE_CHUNK_SIZE: usize = 3;
+pub const INITIAL_RENDER_PAGES: usize = 4;
+pub const PAGE_CHUNK_SIZE: usize = 4;
+pub const MAX_CACHED_PREVIEW_PAGES: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PdfWord {
@@ -343,8 +344,23 @@ pub fn stream_pdf_pages(
     from_page: usize,
     to_page: usize,
     target_width_px: f32,
+    on_page: impl FnMut(usize, Pixels) -> bool,
+) -> Result<()> {
+    let indices: Vec<usize> = (from_page..to_page).collect();
+    stream_pdf_page_indices(pdf_path, &indices, target_width_px, on_page)
+}
+
+/// Opens a PDF with MuPDF and streams rendered GPU `Pixels` for the requested page indices.
+#[cfg(not(target_os = "android"))]
+pub fn stream_pdf_page_indices(
+    pdf_path: &Path,
+    page_indices: &[usize],
+    target_width_px: f32,
     mut on_page: impl FnMut(usize, Pixels) -> bool,
 ) -> Result<()> {
+    if page_indices.is_empty() {
+        return Ok(());
+    }
     let path_str = pdf_path.to_string_lossy();
     let doc = MuDocument::open(&*path_str)
         .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
@@ -352,8 +368,10 @@ pub fn stream_pdf_pages(
         .page_count()
         .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
         .max(0) as usize;
-    let end = to_page.min(total);
-    for ix in from_page..end {
+    for &ix in page_indices {
+        if ix >= total {
+            continue;
+        }
         if let Ok(img) = render_page_to_gpu_image(&doc, ix, target_width_px)
             && !on_page(ix, img)
         {
@@ -386,12 +404,30 @@ pub fn stream_pdf_pages(
     from_page: usize,
     to_page: usize,
     target_width_px: f32,
+    on_page: impl FnMut(usize, Pixels) -> bool,
+) -> Result<()> {
+    let indices: Vec<usize> = (from_page..to_page).collect();
+    stream_pdf_page_indices(pdf_path, &indices, target_width_px, on_page)
+}
+
+/// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.
+#[cfg(target_os = "android")]
+pub fn stream_pdf_page_indices(
+    pdf_path: &Path,
+    page_indices: &[usize],
+    target_width_px: f32,
     mut on_page: impl FnMut(usize, Pixels) -> bool,
 ) -> Result<()> {
+    if page_indices.is_empty() {
+        return Ok(());
+    }
     let width_px = target_width_px.round().clamp(320.0, 2048.0) as u32;
     let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
-    let end = to_page.min(aspects.len());
-    for ix in from_page..end {
+    let total = aspects.len();
+    for &ix in page_indices {
+        if ix >= total {
+            continue;
+        }
         if let Ok((w, h, rgba)) = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px) {
             let img = Pixels::from_rgba(w, h, rgba);
             if !on_page(ix, img) {
