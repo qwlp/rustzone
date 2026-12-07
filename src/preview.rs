@@ -422,12 +422,7 @@ pub fn stream_pdf_page_indices(
         return Ok(());
     }
     let width_px = target_width_px.round().clamp(320.0, 2048.0) as u32;
-    let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
-    let total = aspects.len();
     for &ix in page_indices {
-        if ix >= total {
-            continue;
-        }
         if let Ok((w, h, rgba)) = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px) {
             let img = Pixels::from_rgba(w, h, rgba);
             if !on_page(ix, img) {

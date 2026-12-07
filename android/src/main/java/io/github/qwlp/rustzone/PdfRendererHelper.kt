@@ -16,75 +16,116 @@ import java.nio.ByteOrder
  */
 object PdfRendererHelper {
 
-    fun inspectAspects(path: String): FloatArray? {
+    private var cachedPath: String? = null
+    private var cachedLastModified: Long = -1L
+    private var cachedPfd: ParcelFileDescriptor? = null
+    private var cachedRenderer: PdfRenderer? = null
+
+    private fun closeCachedLocked() {
+        try {
+            cachedRenderer?.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            cachedPfd?.close()
+        } catch (_: Throwable) {
+        }
+        cachedRenderer = null
+        cachedPfd = null
+        cachedPath = null
+        cachedLastModified = -1L
+    }
+
+    private fun openOrReuseRendererLocked(path: String): PdfRenderer? {
         val file = File(path)
         if (!file.isFile) return null
+        val mtime = file.lastModified()
+        val existing = cachedRenderer
+        if (existing != null && cachedPath == path && cachedLastModified == mtime) {
+            return existing
+        }
+        closeCachedLocked()
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         return try {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    val count = renderer.pageCount
-                    val aspects = FloatArray(count)
-                    for (i in 0 until count) {
-                        renderer.openPage(i).use { page ->
-                            val w = page.width.coerceAtLeast(1).toFloat()
-                            val h = page.height.coerceAtLeast(1).toFloat()
-                            aspects[i] = (h / w).coerceIn(0.35f, 2.5f)
-                        }
-                    }
-                    aspects
+            val renderer = PdfRenderer(pfd)
+            cachedPath = path
+            cachedLastModified = mtime
+            cachedPfd = pfd
+            cachedRenderer = renderer
+            renderer
+        } catch (t: Throwable) {
+            try {
+                pfd.close()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
+    }
+
+    @Synchronized
+    fun inspectAspects(path: String): FloatArray? {
+        return try {
+            val renderer = openOrReuseRendererLocked(path) ?: return null
+            val count = renderer.pageCount
+            val aspects = FloatArray(count)
+            for (i in 0 until count) {
+                renderer.openPage(i).use { page ->
+                    val w = page.width.coerceAtLeast(1).toFloat()
+                    val h = page.height.coerceAtLeast(1).toFloat()
+                    aspects[i] = (h / w).coerceIn(0.35f, 2.5f)
                 }
             }
+            aspects
         } catch (_: Throwable) {
+            closeCachedLocked()
             null
         }
     }
 
     /**
-     * Renders [pageIndex] at [targetWidthPx] into a byte array prefixed by two 32-bit little-endian
-     * integers `(width, height)` followed by tight RGBA8888 pixel bytes.
+     * Renders [pageIndex] at [targetWidthPx] into a direct [ByteBuffer] prefixed by two 32-bit
+     * little-endian integers `(width, height)` followed by tight RGBA8888 pixel bytes.
+     *
+     * Using a direct [ByteBuffer] avoids allocating a multi-megabyte Java `ByteArray` and lets
+     * Rust read directly via `GetDirectBufferAddress` with a single copy into `Pixels`.
      */
-    fun renderPage(path: String, pageIndex: Int, targetWidthPx: Int): ByteArray? {
-        val file = File(path)
-        if (!file.isFile) return null
+    @Synchronized
+    fun renderPage(path: String, pageIndex: Int, targetWidthPx: Int): ByteBuffer? {
         return try {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    if (pageIndex < 0 || pageIndex >= renderer.pageCount) return null
-                    renderer.openPage(pageIndex).use { page ->
-                        val srcW = page.width.coerceAtLeast(1)
-                        val srcH = page.height.coerceAtLeast(1)
-                        val dstW = targetWidthPx.coerceIn(128, 2400)
-                        val dstH = ((dstW.toLong() * srcH.toLong()) / srcW.toLong())
-                            .toInt()
-                            .coerceIn(128, 4096)
+            val renderer = openOrReuseRendererLocked(path) ?: return null
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) return null
+            renderer.openPage(pageIndex).use { page ->
+                val srcW = page.width.coerceAtLeast(1)
+                val srcH = page.height.coerceAtLeast(1)
+                val dstW = targetWidthPx.coerceIn(128, 2400)
+                val dstH = ((dstW.toLong() * srcH.toLong()) / srcW.toLong())
+                    .toInt()
+                    .coerceIn(128, 4096)
 
-                        val bitmap = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
-                        try {
-                            bitmap.eraseColor(Color.WHITE)
-                            page.render(
-                                bitmap,
-                                null,
-                                null,
-                                PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
-                            )
+                val bitmap = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(
+                        bitmap,
+                        null,
+                        null,
+                        PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
+                    )
 
-                            val pixelBytes = dstW * dstH * 4
-                            val out = ByteArray(8 + pixelBytes)
-                            ByteBuffer.wrap(out, 0, 8)
-                                .order(ByteOrder.LITTLE_ENDIAN)
-                                .putInt(dstW)
-                                .putInt(dstH)
-
-                            val pixelBuf = ByteBuffer.wrap(out, 8, pixelBytes)
-                            bitmap.copyPixelsToBuffer(pixelBuf)
-                            out
-                        } finally {
-                            bitmap.recycle()
-                        }
-                    }
+                    val pixelBytes = dstW * dstH * 4
+                    val out = ByteBuffer.allocateDirect(8 + pixelBytes)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                    out.putInt(dstW)
+                    out.putInt(dstH)
+                    bitmap.copyPixelsToBuffer(out)
+                    out.rewind()
+                    out
+                } finally {
+                    bitmap.recycle()
                 }
             }
         } catch (_: Throwable) {
+            closeCachedLocked()
             null
         }
     }

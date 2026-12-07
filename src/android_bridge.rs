@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JByteArray, JClass, JFloatArray, JObject, JString, JValue},
+    objects::{GlobalRef, JByteBuffer, JClass, JFloatArray, JObject, JString, JValue},
 };
 use std::{
     path::{Path, PathBuf},
@@ -427,7 +427,7 @@ pub fn pdf_render_page(
             .call_method(
                 bridge,
                 "renderPdfPage",
-                "(Ljava/lang/String;II)[B",
+                "(Ljava/lang/String;II)Ljava/nio/ByteBuffer;",
                 &[
                     JValue::Object(&jpath),
                     JValue::Int(page_index as i32),
@@ -438,21 +438,25 @@ pub fn pdf_render_page(
         if obj.is_null() {
             bail!("Android PdfRenderer failed to render page {page_index}");
         }
-        let bytes = env.convert_byte_array(JByteArray::from(obj))?;
-        if bytes.len() < 8 {
+        let buf = JByteBuffer::from(obj);
+        let ptr = env.get_direct_buffer_address(&buf)?;
+        let len = env.get_direct_buffer_capacity(&buf)?;
+        if ptr.is_null() || len < 8 {
             bail!("Invalid rendered PDF buffer from Android PdfRenderer");
         }
+        // SAFETY: `buf` is a live direct `ByteBuffer` allocated in Kotlin with `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
         let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let rgba = bytes[8..].to_vec();
         let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-        if rgba.len() != expected {
+        if len - 8 != expected {
             bail!(
                 "Rendered PDF buffer size mismatch: got {}, expected {}",
-                rgba.len(),
+                len - 8,
                 expected
             );
         }
+        let rgba = bytes[8..].to_vec();
         Ok((width, height, rgba))
     })
 }

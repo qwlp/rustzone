@@ -11,19 +11,26 @@ use crate::{
 use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text, text_input};
 
 fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El) -> El {
-    el().key(key)
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .px(16.0)
-        .py(16.0)
-        .center()
-        .fill(Color::BLACK.alpha(0.52))
-        .backdrop_blur(8.0)
-        .transition(motion::backdrop_transition())
-        .transition_motion(motion::SNAPPY, motion::SNAPPY)
-        .modal(true, dismiss)
-        .child(card)
+    let dimmer = if cfg!(target_os = "android") {
+        Color::BLACK.alpha(0.66)
+    } else {
+        Color::BLACK.alpha(0.52)
+    };
+    crate::ui::adaptive_backdrop_blur(
+        el().key(key)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .px(16.0)
+            .py(16.0)
+            .center()
+            .fill(dimmer),
+        8.0,
+    )
+    .transition(motion::backdrop_transition())
+    .transition_motion(motion::SNAPPY, motion::SNAPPY)
+    .modal(true, dismiss)
+    .child(card)
 }
 
 impl RustZone {

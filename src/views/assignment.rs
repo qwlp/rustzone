@@ -28,48 +28,33 @@ impl RustZone {
             .or_else(|| a.topic.as_ref().map(|t| t.title.clone()))
             .unwrap_or_else(|| "Assignment".into());
 
-        let toolbar = if is_mobile {
-            row()
-                .key("assign/toolbar")
-                .w_full()
-                .pt(safe_top + 8.0)
-                .pb(8.0)
-                .pl(safe_left + 12.0)
-                .pr(safe_right + 12.0)
-                .items_center()
-                .gap(10.0)
-                .fill(rgb(p.background))
-                .child(
-                    glass_circle_button("assign/back", "back", "Back")
-                        .on_press(|s: &mut RustZone| s.navigate_back()),
-                )
-                .child(
-                    text(title.as_str())
-                        .font(font_ui(15.5, 600.0))
-                        .color(rgb(p.foreground))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
+        let mobile_toolbar = if is_mobile {
+            Some(
+                row()
+                    .key("assign/toolbar")
+                    .w_full()
+                    .pt(safe_top + 8.0)
+                    .pb(8.0)
+                    .pl(safe_left + 12.0)
+                    .pr(safe_right + 12.0)
+                    .items_center()
+                    .gap(10.0)
+                    .fill(rgb(p.background))
+                    .child(
+                        glass_circle_button("assign/back", "back", "Back")
+                            .on_press(|s: &mut RustZone| s.navigate_back()),
+                    )
+                    .child(
+                        text(title.as_str())
+                            .font(font_ui(15.5, 600.0))
+                            .color(rgb(p.foreground))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
         } else {
-            row()
-                .key("assign/toolbar")
-                .w_full()
-                .px(20.0)
-                .py(10.0)
-                .items_center()
-                .justify_between()
-                .gap(10.0)
-                .fill(rgb(p.panel))
-                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-                .child(
-                    text(title.as_str())
-                        .font(font_ui(14.5, 600.0))
-                        .color(rgb(p.foreground))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
+            None
         };
 
         let body = if a.loading {
@@ -546,6 +531,10 @@ impl RustZone {
             col().w_full().grow(1.0).center().child(caption("No details"))
         };
 
-        col().w_full().grow(1.0).min_h(0.0).child(toolbar).child(body)
+        let mut root = col().w_full().grow(1.0).min_h(0.0);
+        if let Some(tb) = mobile_toolbar {
+            root = root.child(tb);
+        }
+        root.child(body)
     }
 }

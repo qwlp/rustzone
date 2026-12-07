@@ -401,9 +401,9 @@ impl RustZone {
         let now = now_unix_secs();
         let q = self.query().trim().to_lowercase();
 
-        let mut upcoming: Vec<(u64, String, Deadline)> = Vec::new();
-        let mut past: Vec<(u64, String, Deadline)> = Vec::new();
-        let mut other: Vec<(u64, String, Deadline)> = Vec::new();
+        let mut upcoming: Vec<(u64, String, &Deadline)> = Vec::new();
+        let mut past: Vec<(u64, String, &Deadline)> = Vec::new();
+        let mut other: Vec<(u64, String, &Deadline)> = Vec::new();
 
         for (cid, list) in &self.deadlines_cache {
             let course = self.courses.iter().find(|c| c.id == *cid);
@@ -429,11 +429,11 @@ impl RustZone {
                 }
                 let urgency = d.urgency(now);
                 if !is_academic_module || urgency == DeadlineUrgency::NoDueDate {
-                    other.push((*cid, cname.clone(), d.clone()));
+                    other.push((*cid, cname.clone(), d));
                 } else if urgency == DeadlineUrgency::Overdue {
-                    past.push((*cid, cname.clone(), d.clone()));
+                    past.push((*cid, cname.clone(), d));
                 } else {
-                    upcoming.push((*cid, cname.clone(), d.clone()));
+                    upcoming.push((*cid, cname.clone(), d));
                 }
             }
         }
@@ -865,7 +865,7 @@ impl RustZone {
                 {
                     continue;
                 }
-                items.push((*cid, cname.clone(), n.clone()));
+                items.push((*cid, cname.clone(), n));
             }
         }
         items.sort_by(|a, b| b.2.start_date.cmp(&a.2.start_date));
@@ -1041,10 +1041,82 @@ impl RustZone {
                     el()
                 })
         } else {
+            let unread_label = if unread_count > 0 {
+                format!("Unread ({unread_count})")
+            } else {
+                "Unread".to_owned()
+            };
+            let filter_pill = |key: &str, label: String, active: bool, target: bool| {
+                motion::interactive(
+                    el().key(key)
+                        .px(11.0)
+                        .py(5.0)
+                        .radius(r_pill())
+                        .fill(if active {
+                            tint(p.accent, 0x22)
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .hover_fill(if active {
+                            tint(p.accent, 0x2c)
+                        } else {
+                            rgb(p.raised)
+                        })
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.news_unread_only = target)
+                        .child(
+                            text(label)
+                                .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                                .color(if active {
+                                    rgb(p.accent)
+                                } else {
+                                    rgb(p.muted)
+                                }),
+                        ),
+                )
+            };
+
+            let mut right_actions = row().items_center().gap(6.0).child(
+                row()
+                    .padding(3.0)
+                    .gap(2.0)
+                    .radius(r_pill())
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(filter_pill(
+                        "news/filter-all",
+                        "All".to_owned(),
+                        !self.news_unread_only,
+                        false,
+                    ))
+                    .child(filter_pill(
+                        "news/filter-unread",
+                        unread_label,
+                        self.news_unread_only,
+                        true,
+                    )),
+            );
+            if unread_count > 0 {
+                let ids = unread_ids.clone();
+                right_actions = right_actions.child(
+                    icon_button("news/mark-all-read", "check", "Mark all as read").on_press(
+                        move |s: &mut RustZone| {
+                            for id in &ids {
+                                s.state.seen_announcements.insert(*id);
+                                s.new_announcements.remove(id);
+                            }
+                            s.state.save();
+                            s.push_toast("Marked all announcements as read");
+                        },
+                    ),
+                );
+            }
+
             row()
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap(12.0)
                 .child(
                     col()
                         .gap(4.0)
@@ -1055,24 +1127,10 @@ impl RustZone {
                         )
                         .child(news_stats),
                 )
-                .child(if unread_count > 0 {
-                    let ids = unread_ids.clone();
-                    icon_button("news/mark-all-read", "check", "Mark all as read").on_press(
-                        move |s: &mut RustZone| {
-                            for id in &ids {
-                                s.state.seen_announcements.insert(*id);
-                                s.new_announcements.remove(id);
-                            }
-                            s.state.save();
-                            s.push_toast("Marked all announcements as read");
-                        },
-                    )
-                } else {
-                    el()
-                })
+                .child(right_actions)
         };
 
-        let mut list = col().w_full().gap(if is_mobile { 14.0 } else { 6.0 });
+        let mut list = col().w_full().gap(if is_mobile { 14.0 } else { 16.0 });
         if items.is_empty() {
             list = list.child(
                 col()
@@ -1084,7 +1142,7 @@ impl RustZone {
                     .child(caption("No announcements yet.")),
             );
         } else if is_mobile {
-            let mut month_groups: Vec<(String, Vec<(u64, String, crate::api::NewsItem)>)> =
+            let mut month_groups: Vec<(String, Vec<(u64, String, &crate::api::NewsItem)>)> =
                 Vec::new();
             for entry in items {
                 let label = entry
@@ -1198,43 +1256,57 @@ impl RustZone {
                 list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         } else {
-            for (_ix, (cid, cname, item)) in items.into_iter().enumerate() {
-                let unread = self.new_announcements.contains(&item.id);
-                let excerpt = strip_html_plain(&item.body.html);
-                let flat_excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
-                let snippet: String = flat_excerpt.chars().take(500).collect();
-                let date = item
+            let mut month_groups: Vec<(String, Vec<(u64, String, &crate::api::NewsItem)>)> =
+                Vec::new();
+            for entry in items {
+                let label = entry
+                    .2
                     .start_date
                     .as_deref()
-                    .map(format_compact_due)
-                    .unwrap_or_default();
-                let title = item.title.clone();
-                let html = item.body.html.clone();
-                let id = item.id;
-                let bar_color = if unread { p.accent } else { p.muted };
+                    .map(format_month_group_header)
+                    .unwrap_or_else(|| "RECENT".to_owned());
+                if let Some(last) = month_groups.last_mut()
+                    && last.0 == label
+                {
+                    last.1.push(entry);
+                } else {
+                    month_groups.push((label, vec![entry]));
+                }
+            }
+            for (month_label, group_items) in month_groups {
+                let hdr = el().pl(4.0).child(
+                    text(month_label)
+                        .font(font_ui(11.0, 700.0))
+                        .color(rgb(p.muted)),
+                );
+                let mut card = col()
+                    .w_full()
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .clip_rounded(r_lg());
+                for (ix, (cid, cname, item)) in group_items.into_iter().enumerate() {
+                    let unread = self.new_announcements.contains(&item.id);
+                    let date = item
+                        .start_date
+                        .as_deref()
+                        .map(format_compact_due)
+                        .unwrap_or_default();
+                    let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
+                    let title = item.title.clone();
+                    let html = item.body.html.clone();
+                    let id = item.id;
 
-                let news_card = {
-                    row()
+                    let mut item_row = row()
                         .key(format!("news/{cid}/{id}"))
                         .w_full()
-                        .px(14.0)
+                        .px(16.0)
                         .py(12.0)
                         .items_center()
                         .justify_between()
                         .gap(16.0)
-                        .radius(r_md())
-                        .continuous_corners()
-                        .fill(rgb(p.panel))
-                        .border(
-                            1.0,
-                            if unread {
-                                tint(p.accent, 0x44)
-                            } else {
-                                divider_subtle()
-                            },
-                        )
                         .hover_fill(rgb(p.raised))
-                        .hover_border(tint(bar_color, 0x66))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustZone| {
                             s.state.seen_announcements.insert(id);
@@ -1249,84 +1321,63 @@ impl RustZone {
                         .child(
                             row()
                                 .items_center()
-                                .gap(12.0)
+                                .gap(10.0)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .child(icon(
-                                    "bell",
-                                    14.5,
-                                    if unread { rgb(p.accent) } else { rgb(p.muted) },
-                                ))
                                 .child(
-                                    col()
+                                    el().size(6.0, 6.0)
+                                        .shrink_by(0.0)
+                                        .radius(3.0)
+                                        .fill(if unread {
+                                            rgb(p.accent)
+                                        } else {
+                                            rune::Color::TRANSPARENT
+                                        }),
+                                )
+                                .child(
+                                    text(item.title.as_str())
+                                        .font(font_ui(
+                                            13.5,
+                                            if unread { 600.0 } else { 500.0 },
+                                        ))
+                                        .color(if unread {
+                                            rgb(p.foreground)
+                                        } else {
+                                            tint(p.foreground, 0xd8)
+                                        })
                                         .grow(1.0)
                                         .min_w(0.0)
-                                        .gap(3.0)
-                                        .child(
-                                            row()
-                                                .w_full()
-                                                .items_center()
-                                                .gap(10.0)
-                                                .child(
-                                                    text(item.title.as_str())
-                                                        .font(font_ui(
-                                                            13.5,
-                                                            if unread { 600.0 } else { 500.0 },
-                                                        ))
-                                                        .color(rgb(p.foreground))
-                                                        .grow(1.0)
-                                                        .min_w(0.0)
-                                                        .truncate(),
-                                                )
-                                                .child(
-                                                    row()
-                                                        .items_center()
-                                                        .gap(4.0)
-                                                        .max_w(220.0)
-                                                        .child(icon("book", 11.0, rgb(p.muted)))
-                                                        .child(
-                                                            text(cname)
-                                                                .font(font_ui(12.0, 400.0))
-                                                                .color(rgb(p.muted))
-                                                                .truncate(),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(if !snippet.trim().is_empty() {
-                                            text(snippet)
-                                                .font(font_ui(12.0, 400.0))
-                                                .color(tint(p.muted, 0xcc))
-                                                .truncate()
-                                        } else {
-                                            el()
-                                        }),
+                                        .truncate(),
                                 ),
                         )
                         .child(
                             row()
                                 .items_center()
-                                .gap(10.0)
+                                .gap(14.0)
+                                .shrink_by(0.0)
                                 .child(
-                                    row()
-                                        .w(118.0)
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(5.0)
-                                        .child(if !date.is_empty() {
-                                            row()
-                                                .items_center()
-                                                .gap(5.0)
-                                                .child(icon("clock", 12.0, rgb(p.muted)))
-                                                .child(caption(date))
-                                        } else {
-                                            el()
-                                        }),
+                                    el().max_w(260.0).child(
+                                        text(cname)
+                                            .font(font_ui(12.0, 400.0))
+                                            .color(rgb(p.muted))
+                                            .truncate(),
+                                    ),
                                 )
-                                .child(icon("chevron", 13.0, rgb(p.muted))),
-                        )
-                };
-
-                list = list.child(motion::interactive(news_card));
+                                .child(
+                                    el().w(54.0).items_end().child(
+                                        text(short_date)
+                                            .font(font_ui(12.0, 500.0))
+                                            .color(tint(p.muted, 0xcc)),
+                                    ),
+                                )
+                                .child(icon("chevron", 13.0, tint(p.muted, 0x99))),
+                        );
+                    if ix > 0 {
+                        item_row = item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                    }
+                    card = card.child(motion::interactive(item_row));
+                }
+                list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         }
 
@@ -1342,7 +1393,7 @@ impl RustZone {
                         .w_full()
                         .px(if is_mobile { 14.0 } else { 32.0 })
                         .pt(if is_mobile { 14.0 } else { 24.0 })
-                        .pb(if is_mobile { 104.0 } else { 24.0 })
+                        .pb(if is_mobile { 104.0 } else { 28.0 })
                         .gap(if is_mobile { 12.0 } else { 20.0 })
                         .child(header)
                         .child(list),

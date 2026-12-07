@@ -4,6 +4,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import dev.rune.RuneActivity
@@ -17,6 +19,20 @@ import dev.rune.RuneActivity
  */
 class RustZoneActivity : RuneActivity() {
 
+    private var preferredRefreshHz: Float = 0f
+
+    private val frameRateSurfaceCallback = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            applySurfaceFrameRate(holder.surface)
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            applySurfaceFrameRate(holder.surface)
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {}
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Load the native library and attach RustZoneBridge BEFORE super.onCreate(),
         // because RuneActivity.onCreate() creates RuneView and starts RustZone's init_state()
@@ -25,12 +41,74 @@ class RustZoneActivity : RuneActivity() {
         RustZoneBridge.attach(this)
         super.onCreate(savedInstanceState)
         configureCutoutAndSystemBars()
+        configureHighRefreshRate()
+        runeView.holder.addCallback(frameRateSurfaceCallback)
     }
 
     override fun onResume() {
         super.onResume()
         RustZoneBridge.attach(this)
         configureCutoutAndSystemBars()
+        configureHighRefreshRate()
+    }
+
+    override fun onDestroy() {
+        runeView.holder.removeCallback(frameRateSurfaceCallback)
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureHighRefreshRate() {
+        try {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= 30) {
+                display
+            } else {
+                windowManager.defaultDisplay
+            } ?: return
+
+            val currentMode = activeDisplay.mode
+            val bestMode = activeDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: currentMode
+
+            preferredRefreshHz = bestMode.refreshRate
+            val attrs = window.attributes
+            if (attrs.preferredDisplayModeId != bestMode.modeId ||
+                attrs.preferredRefreshRate != bestMode.refreshRate
+            ) {
+                attrs.preferredDisplayModeId = bestMode.modeId
+                attrs.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = attrs
+            }
+            val surface = runeView.holder.surface
+            if (surface != null && surface.isValid) {
+                applySurfaceFrameRate(surface)
+            }
+        } catch (_: Throwable) {
+            // Best-effort high refresh rate hint.
+        }
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface) {
+        val hz = preferredRefreshHz
+        if (hz <= 0f || !surface.isValid) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(
+                    hz,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                )
+            } else if (Build.VERSION.SDK_INT >= 30) {
+                surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        } catch (_: Throwable) {
+            // Ignore if vendor SurfaceFlinger rejects frame-rate hint.
+        }
     }
 
     @Suppress("DEPRECATION")

@@ -1,12 +1,14 @@
 //! High-craft, keyboard-first native Quiz / Test taking view powered by Rune springs.
 use crate::{
     RustZone, motion,
-    quiz::{QuestionKind, QuizAttemptResult, QuizAvailability, QuizPageData, QuizSummary},
+    quiz::{
+        QuestionKind, QuizAttemptResult, QuizAvailability, QuizNavSlot, QuizPageData, QuizSummary,
+    },
     theme::palette,
     ui::{
         button, button_accent, button_icon, caption, card_shadow, contrast_text, divider_color,
         divider_subtle, font_ui, glass_circle_button, h_divider, icon, icon_button, loading_state,
-        modal_shadow, pill, r_lg, r_md, r_sm, rgb, scroll_spec, tint,
+        modal_shadow, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
     views::feeds::format_compact_due,
 };
@@ -45,6 +47,15 @@ impl RustZone {
             .map(|s| s.name.clone())
             .unwrap_or_else(|| "Quiz".into());
         let web_url = format!("/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}");
+
+        let is_retake_mode = qs
+            .page_data
+            .as_ref()
+            .is_some_and(|d| d.retake_incorrect_only)
+            || qs
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.retake_incorrect_only);
 
         let (answered, total) = qs
             .page_data
@@ -193,15 +204,54 @@ impl RustZone {
             }
             bar
         } else {
+            let course_sub = self
+                .courses
+                .iter()
+                .find(|c| c.id == course_id)
+                .map(|c| c.title().to_owned());
+            let mut title_block = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .min_w(0.0)
+                        .child(
+                            text(title.as_str())
+                                .font(font_ui(13.5, 700.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
+                        )
+                        .child(pill("QUIZ", p.accent))
+                        .child(if is_retake_mode {
+                            pill("RETAKE", p.yellow)
+                        } else {
+                            el()
+                        }),
+                );
+            if let Some(sub) = course_sub {
+                title_block = title_block.child(
+                    text(sub)
+                        .font(font_ui(11.0, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                );
+            }
+
             row()
                 .key("quiz/toolbar")
                 .w_full()
-                .px(20.0)
-                .py(10.0)
+                .h(52.0)
+                .px(16.0)
                 .items_center()
                 .justify_between()
-                .fill(rgb(p.panel))
+                .gap(12.0)
+                .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .window_drag()
+                .motion(motion::SNAPPY)
                 .child(
                     row()
                         .items_center()
@@ -209,12 +259,10 @@ impl RustZone {
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            text(title.as_str())
-                                .font(font_ui(14.5, 700.0))
-                                .color(rgb(p.foreground))
-                                .truncate(),
+                            icon_button("quiz/back", "back", "Back (Esc)")
+                                .on_press(|s: &mut RustZone| s.navigate_back()),
                         )
-                        .child(pill("QUIZ", p.accent)),
+                        .child(title_block),
                 )
                 .child(right_bar)
         };
@@ -280,8 +328,22 @@ impl RustZone {
                 )
                 .child(
                     text(if unanswered > 0 {
+                        let q_word = if is_retake_mode {
+                            "retake questions"
+                        } else {
+                            "questions"
+                        };
                         format!(
-                            "You have answered {answered} of {total} questions ({unanswered} unanswered). Once submitted, you cannot change your answers for this attempt."
+                            "You have answered {answered} of {total} {q_word} ({unanswered} unanswered). Once submitted, you cannot change your answers for this attempt."
+                        )
+                    } else if is_retake_mode {
+                        let q_word = if total == 1 {
+                            "retake question"
+                        } else {
+                            "retake questions"
+                        };
+                        format!(
+                            "All {total} {q_word} answered and saved. Ready to submit your attempt?"
                         )
                     } else {
                         format!(
@@ -319,19 +381,25 @@ impl RustZone {
                 );
 
             root = root.child(
-                el().key("quiz/submit-backdrop")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .center()
-                    .fill(Color::BLACK.alpha(0.55))
-                    .backdrop_blur(8.0)
-                    .modal(true, |s: &mut RustZone| {
-                        if let Some(q) = &mut s.quiz {
-                            q.confirm_submit = false;
-                        }
-                    })
-                    .child(card),
+                crate::ui::adaptive_backdrop_blur(
+                    el().key("quiz/submit-backdrop")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .center()
+                        .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
+                            0.68
+                        } else {
+                            0.55
+                        })),
+                    8.0,
+                )
+                .modal(true, |s: &mut RustZone| {
+                    if let Some(q) = &mut s.quiz {
+                        q.confirm_submit = false;
+                    }
+                })
+                .child(card),
             );
         }
 
@@ -374,6 +442,9 @@ impl RustZone {
         };
 
         let mut badges = row().items_center().gap(8.0).flex_wrap().child(status_pill);
+        if s.retake_incorrect_only {
+            badges = badges.child(pill("Retake incorrect only", p.yellow));
+        }
         if s.requires_password {
             badges = badges.child(pill("Password required", p.red));
         }
@@ -433,6 +504,9 @@ impl RustZone {
         if let Some(due) = due_str {
             meta_card = meta_card.child(info_row("Due", due, true));
         }
+        if let Some(n) = s.retake_questions_count {
+            meta_card = meta_card.child(info_row("Questions to answer", n.to_string(), true));
+        }
         if matches!(
             s.availability,
             QuizAvailability::NotYetOpen | QuizAvailability::Closed
@@ -449,6 +523,51 @@ impl RustZone {
             }
         }
         inner = inner.child(meta_card);
+
+        if s.retake_incorrect_only {
+            let mut retake_hdr = row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon("refresh", 14.0, rgb(p.yellow)))
+                        .child(
+                            text("Retake Incorrect Questions Only")
+                                .font(font_ui(13.5, 600.0))
+                                .color(rgb(p.foreground)),
+                        ),
+                );
+            if let Some(n) = s.retake_questions_count {
+                let lbl = if n == 1 {
+                    "1 question".to_owned()
+                } else {
+                    format!("{n} questions")
+                };
+                retake_hdr = retake_hdr.child(pill(lbl, p.yellow));
+            }
+            inner = inner.child(
+                col()
+                    .w_full()
+                    .padding(16.0)
+                    .gap(6.0)
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(tint(p.yellow, 0x14))
+                    .border(1.0, tint(p.yellow, 0x44))
+                    .child(retake_hdr)
+                    .child(
+                        text("You can only answer questions that were answered incorrectly on previous attempts. Previously correct questions are locked.")
+                            .w_full()
+                            .font(font_ui(12.5, 400.0).lh(19.0))
+                            .color(rgb(p.muted))
+                            .wrap(),
+                    ),
+            );
+        }
 
         let body_note = if !s.instructions.trim().is_empty() {
             Some(s.instructions.trim())
@@ -603,9 +722,29 @@ impl RustZone {
     fn quiz_taking_screen(&self, qs: &QuizSession, data: &QuizPageData, is_mobile: bool) -> El {
         let p = palette();
 
-        // Left Question Navigator rail
-        let mut nav_grid = row().w_full().gap(6.0).flex_wrap();
-        for (ix, q) in data.questions.iter().enumerate() {
+        // Build full question slot list (falling back to editable questions if nav_slots is empty)
+        let fallback_slots: Vec<QuizNavSlot> = if data.nav_slots.is_empty() {
+            data.questions
+                .iter()
+                .enumerate()
+                .map(|(ix, q)| QuizNavSlot {
+                    number: q.number,
+                    question_ix: Some(ix),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let slots: &[QuizNavSlot] = if data.nav_slots.is_empty() {
+            &fallback_slots
+        } else {
+            &data.nav_slots
+        };
+        let locked_count = slots.iter().filter(|s| s.question_ix.is_none()).count();
+        let editable_count = data.questions.len();
+
+        let make_editable_tile = |ix: usize, num: usize| {
+            let q = &data.questions[ix];
             let active = ix == qs.focused_question;
             let answered = q.is_answered();
             let flagged = q.flagged;
@@ -633,7 +772,7 @@ impl RustZone {
                 rgb(p.foreground)
             };
 
-            nav_grid = nav_grid.child(motion::interactive(
+            motion::interactive(
                 el().key(format!("quiz/nav/{ix}"))
                     .size(38.0, 38.0)
                     .center()
@@ -643,6 +782,11 @@ impl RustZone {
                     .border(if active || flagged { 1.5 } else { 1.0 }, border)
                     .motion(motion::SNAPPY)
                     .cursor(Cursor::Pointer)
+                    .help(if q.is_retake || data.retake_incorrect_only {
+                        format!("Question {num} — retake question")
+                    } else {
+                        format!("Question {num}")
+                    })
                     .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
                         if let Some(q) = &mut s.quiz {
                             q.focused_question = ix;
@@ -650,20 +794,84 @@ impl RustZone {
                         tx.scroll_into_view(format!("quiz/q/{ix}"));
                     })
                     .child(
-                        text(format!("{}", q.number))
+                        text(format!("{num}"))
                             .font(font_ui(12.5, 600.0))
                             .color(fg),
                     ),
-            ));
+            )
+        };
+
+        // Left Question Navigator rail (full grid on desktop; compact on mobile if many locked)
+        let compact_mobile_nav = is_mobile && locked_count > 0 && slots.len() > 12;
+        let mut nav_grid = row().w_full().gap(6.0).flex_wrap();
+        for slot in slots {
+            if let Some(ix) = slot.question_ix {
+                nav_grid = nav_grid.child(make_editable_tile(ix, slot.number));
+            } else if !compact_mobile_nav {
+                nav_grid = nav_grid.child(
+                    col()
+                        .key(format!("quiz/nav-locked/{}", slot.number))
+                        .size(38.0, 38.0)
+                        .center()
+                        .gap(1.0)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .fill(tint(p.foreground, 0x06))
+                        .border(1.0, divider_subtle())
+                        .help(format!(
+                            "Question {} — locked (answered correctly)",
+                            slot.number
+                        ))
+                        .child(
+                            text(format!("{}", slot.number))
+                                .font(font_ui(10.5, 500.0))
+                                .color(tint(p.muted, 0xaa)),
+                        )
+                        .child(icon("lock", 9.5, tint(p.muted, 0x88))),
+                );
+            }
         }
 
         let flagged_count = data.questions.iter().filter(|q| q.flagged).count();
 
         // Main Questions (flat editorial sections, no card-on-card clutter)
         let mut cards = col().w_full().max_w(740.0).gap(6.0);
+        if data.questions.is_empty() && locked_count > 0 {
+            cards = cards.child(
+                col()
+                    .w_full()
+                    .padding(24.0)
+                    .center()
+                    .gap(10.0)
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(
+                        el().size(40.0, 40.0)
+                            .radius(20.0)
+                            .fill(tint(p.green, 0x20))
+                            .border(1.0, tint(p.green, 0x44))
+                            .center()
+                            .child(icon("lock", 18.0, rgb(p.green))),
+                    )
+                    .child(
+                        text("All questions on this page are locked")
+                            .font(font_ui(15.0, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(
+                        text("You already answered these questions correctly in a previous attempt.")
+                            .font(font_ui(13.0, 400.0))
+                            .color(rgb(p.muted))
+                            .wrap(),
+                    ),
+            );
+        }
         for (q_ix, q) in data.questions.iter().enumerate() {
             let is_focused = q_ix == qs.focused_question;
             let flagged = q.flagged;
+            let show_retake_badge = q.is_retake || data.retake_incorrect_only;
 
             if q_ix > 0 {
                 cards = cards.child(h_divider());
@@ -691,8 +899,11 @@ impl RustZone {
                             row()
                                 .items_center()
                                 .gap(8.0)
+                                .flex_wrap()
                                 .child(
-                                    el().size(24.0, 24.0)
+                                    el().min_w(24.0)
+                                        .h(24.0)
+                                        .px(6.0)
                                         .center()
                                         .radius(r_sm())
                                         .continuous_corners()
@@ -723,6 +934,24 @@ impl RustZone {
                                 )
                                 .child(if !q.points.is_empty() {
                                     caption(format!("({})", q.points))
+                                } else {
+                                    el()
+                                })
+                                .child(if show_retake_badge {
+                                    row()
+                                        .items_center()
+                                        .gap(4.0)
+                                        .px(8.0)
+                                        .py(2.0)
+                                        .radius(r_pill())
+                                        .fill(tint(p.yellow, 0x20))
+                                        .border(1.0, tint(p.yellow, 0x55))
+                                        .child(icon("refresh", 10.5, rgb(p.yellow)))
+                                        .child(
+                                            text("Retake question")
+                                                .font(font_ui(11.0, 600.0))
+                                                .color(rgb(p.yellow)),
+                                        )
                                 } else {
                                     el()
                                 })
@@ -992,63 +1221,124 @@ impl RustZone {
 
         if is_mobile {
             let mut stacked = col().w_full().grow(1.0).min_h(0.0);
-            if data.questions.len() > 1 || flagged_count > 0 {
-                stacked = stacked.child(
-                    col()
-                        .key("quiz/nav-strip")
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .gap(8.0)
-                        .fill(rgb(p.sidebar))
-                        .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-                        .child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    text(format!("Page {}", data.page))
-                                        .font(font_ui(12.5, 700.0))
-                                        .color(rgb(p.foreground)),
-                                )
-                                .child(if flagged_count > 0 {
-                                    pill(format!("{flagged_count} flagged"), p.yellow)
-                                } else {
-                                    el()
-                                }),
-                        )
-                        .child(nav_grid),
-                );
+            if slots.len() > 1 || flagged_count > 0 || locked_count > 0 {
+                let mut strip = col()
+                    .key("quiz/nav-strip")
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .fill(rgb(p.sidebar))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(
+                                        text(format!("Page {}", data.page))
+                                            .font(font_ui(12.5, 700.0))
+                                            .color(rgb(p.foreground)),
+                                    )
+                                    .child(if locked_count > 0 {
+                                        row()
+                                            .items_center()
+                                            .gap(10.0)
+                                            .child(
+                                                row()
+                                                    .items_center()
+                                                    .gap(4.0)
+                                                    .child(icon("refresh", 11.0, rgb(p.yellow)))
+                                                    .child(caption(format!("{editable_count} retake"))),
+                                            )
+                                            .child(
+                                                row()
+                                                    .items_center()
+                                                    .gap(4.0)
+                                                    .child(icon("lock", 11.0, rgb(p.muted)))
+                                                    .child(caption(format!("{locked_count} locked"))),
+                                            )
+                                    } else {
+                                        el()
+                                    }),
+                            )
+                            .child(if flagged_count > 0 {
+                                pill(format!("{flagged_count} flagged"), p.yellow)
+                            } else {
+                                el()
+                            }),
+                    );
+                if !data.questions.is_empty() || !compact_mobile_nav {
+                    strip = strip.child(nav_grid);
+                }
+                stacked = stacked.child(strip);
             }
             stacked.child(main_scroll)
         } else {
+            let mut left_hdr = col().w_full().gap(4.0).child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(format!("Page {}", data.page))
+                            .font(font_ui(13.0, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(if flagged_count > 0 {
+                        pill(format!("{flagged_count} flagged"), p.yellow)
+                    } else {
+                        el()
+                    }),
+            );
+            if locked_count > 0 {
+                left_hdr = left_hdr.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(10.0)
+                        .flex_wrap()
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(4.0)
+                                .child(icon("refresh", 11.0, rgb(p.yellow)))
+                                .child(caption(format!("{editable_count} retake"))),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(4.0)
+                                .child(icon("lock", 11.0, rgb(p.muted)))
+                                .child(caption(format!("{locked_count} locked"))),
+                        ),
+                );
+            }
+
             let left_rail = col()
                 .key("quiz/nav-rail")
                 .w(196.0)
                 .h_full()
                 .min_h(0.0)
                 .padding(16.0)
-                .gap(14.0)
+                .gap(12.0)
                 .fill(rgb(p.sidebar))
                 .border_sides([0.0, 1.0, 0.0, 0.0], divider_color())
+                .child(left_hdr)
                 .child(
-                    row()
+                    col()
+                        .key("scroll/quiz-nav")
                         .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(format!("Page {}", data.page))
-                                .font(font_ui(13.0, 700.0))
-                                .color(rgb(p.foreground)),
-                        )
-                        .child(if flagged_count > 0 {
-                            pill(format!("{flagged_count} flagged"), p.yellow)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(nav_grid);
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(scroll_spec())
+                        .child(nav_grid),
+                );
 
             row()
                 .w_full()

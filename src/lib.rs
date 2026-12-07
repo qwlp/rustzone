@@ -164,6 +164,9 @@ pub struct DocPreview {
     pub page_texts: Vec<String>,
     pub page_layouts: Vec<preview::PdfPageLayout>,
     pub zoom: f32,
+    pub zoom_target: f32,
+    pub zoom_anchor: Option<(f32, f32)>,
+    pub zoom_last_tick: Option<f64>,
     pub rendered_zoom: f32,
     pub render_gen: u64,
     pub active_render_gen: Arc<AtomicU64>,
@@ -173,15 +176,38 @@ pub struct DocPreview {
     pub error: Option<String>,
 }
 
+pub struct CachedCourseHydration {
+    pub images: HashMap<u64, PathBuf>,
+    pub content: HashMap<u64, Arc<Toc>>,
+    pub news: HashMap<u64, Vec<NewsItem>>,
+    pub activity: HashMap<u64, Vec<ActivityPost>>,
+    pub grades: HashMap<u64, Vec<GradeValue>>,
+    pub deadlines: HashMap<u64, Vec<Deadline>>,
+    pub has_saved_credentials: bool,
+}
+
 pub enum AppMsg {
     StartupCached(Vec<Course>),
+    StartupHydrated(CachedCourseHydration),
     CoursesLoaded(Client, Vec<Course>),
+    CourseDataSynced {
+        course_id: u64,
+        image: Option<PathBuf>,
+        toc: Option<Arc<Toc>>,
+        news: Option<Vec<NewsItem>>,
+        deadlines: Option<Vec<Deadline>>,
+        grades: Option<Vec<GradeValue>>,
+    },
     CourseImage(u64, PathBuf),
     ContentLoaded(u64, Arc<Toc>),
     NewsLoaded(u64, Vec<NewsItem>),
     ActivityLoaded(u64, Vec<ActivityPost>),
     GradesLoaded(u64, Vec<GradeValue>),
     DeadlinesLoaded(u64, Vec<Deadline>),
+    SilentReauthCheckResult {
+        can_reauth: bool,
+        original_error: String,
+    },
     AuthFinished {
         silent: bool,
         result: Result<auth::LoginOutcome, String>,
@@ -299,6 +325,17 @@ pub enum AppMsg {
     Error(String),
 }
 
+pub struct DashboardDerived {
+    pub rev: u64,
+    pub minute: i64,
+    pub files_tab: usize,
+    pub upcoming_deadlines: Vec<(u64, String, Deadline)>,
+    pub recent_graded: Vec<(u64, String, Deadline)>,
+    pub recent_uploads: Vec<(u64, String, Arc<Topic>)>,
+    pub pinned_files: Vec<(u64, String, Arc<Topic>)>,
+    pub recent_news: Vec<(u64, String, NewsItem)>,
+}
+
 pub struct RustZone {
     pub tx_msg: async_channel::Sender<AppMsg>,
     pub rx_msg: async_channel::Receiver<AppMsg>,
@@ -322,6 +359,8 @@ pub struct RustZone {
     pub activity_cache: HashMap<u64, Vec<ActivityPost>>,
     pub grades_cache: HashMap<u64, Vec<GradeValue>>,
     pub deadlines_cache: HashMap<u64, Vec<Deadline>>,
+    pub cal_month_offset: i32,
+    pub cal_selected_day: Option<(i32, u32, u32)>,
 
     pub reader: Option<reader_ui::Reader>,
     pub doc_preview: Option<DocPreview>,
@@ -410,8 +449,10 @@ pub struct RustZone {
     pub update_status: Option<String>,
     last_theme_poll: f64,
     theme_stamp: theme::ThemeStamp,
-    started_data_load: bool,
-    is_demo_scene: bool,
+    pub started_data_load: bool,
+    pub is_demo_scene: bool,
+    pub data_rev: u64,
+    pub dashboard_cache: std::cell::RefCell<Option<Arc<DashboardDerived>>>,
 }
 
 impl RustZone {
@@ -424,9 +465,14 @@ impl RustZone {
         ));
         let downloads = cache::DownloadManifest::load();
         let (tx_msg, rx_msg) = async_channel::unbounded();
-        let has_saved_credentials = auth::has_saved_credentials();
         let available_themes = theme::available_themes();
         let has_cookie = options.cookie.is_file();
+        // Avoid synchronous Android Keystore / OS keyring I/O on the UI thread for returning users.
+        let has_saved_credentials = if !state.onboarded && !has_cookie {
+            auth::has_saved_credentials()
+        } else {
+            false
+        };
         let first_run_onboarding = !state.onboarded && !has_cookie && !has_saved_credentials;
 
         let mut app = Self {
@@ -451,6 +497,8 @@ impl RustZone {
             activity_cache: HashMap::new(),
             grades_cache: HashMap::new(),
             deadlines_cache: HashMap::new(),
+            cal_month_offset: 0,
+            cal_selected_day: None,
             reader: None,
             doc_preview: None,
             assignment: None,
@@ -534,13 +582,25 @@ impl RustZone {
             theme_stamp: theme::ThemeStamp::current(&theme::theme_source_path()),
             started_data_load: false,
             is_demo_scene: false,
+            data_rev: 1,
+            dashboard_cache: std::cell::RefCell::new(None),
         };
 
-        // Load cached courses immediately for instant frame 1.
+        // Load only the lightweight course list immediately for instant frame 1;
+        // per-course metadata (TOC, news, activity, grades, deadlines) and credential status
+        // are hydrated asynchronously in `setup()` so the Android UI thread never stalls on startup.
         if let Some(cached) = cache::load_courses() {
-            app.apply_cached_courses(cached);
+            app.courses = cached;
+            if app.year.is_none() {
+                app.year = app.courses.iter().filter_map(Course::year).max();
+            }
+            app.rebuild_visible_courses();
         }
         app
+    }
+
+    pub fn bump_data_rev(&mut self) {
+        self.data_rev = self.data_rev.wrapping_add(1);
     }
 
     pub fn query(&self) -> &str {
@@ -575,6 +635,23 @@ impl RustZone {
     }
 
     pub fn ensure_image_loaded(&mut self, path: PathBuf) {
+        self.ensure_image_loaded_sized(path, 512.0);
+    }
+
+    pub fn ensure_course_image_loaded(&mut self, path: PathBuf) {
+        let max_logical = if cfg!(target_os = "android") {
+            160.0
+        } else {
+            320.0
+        };
+        self.ensure_image_loaded_sized(path, max_logical);
+    }
+
+    pub fn ensure_avatar_loaded(&mut self, path: PathBuf) {
+        self.ensure_image_loaded_sized(path, 96.0);
+    }
+
+    fn ensure_image_loaded_sized(&mut self, path: PathBuf, max_logical: f32) {
         if self.decoded_images.contains_key(&path) || !path.is_file() {
             return;
         }
@@ -584,7 +661,7 @@ impl RustZone {
             {
                 self.decoded_images.remove(&evict);
             }
-            let img = cache.file(&path, 512.0, 2.0);
+            let img = cache.file(&path, max_logical, 2.0);
             self.decoded_images.insert(path, img);
         }
     }
@@ -620,22 +697,52 @@ impl RustZone {
     fn setup(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
         self.image_cache = Some(ImageCache::new(waker));
-        let mut paths: Vec<PathBuf> = self.images.values().cloned().collect();
-        for posts in self.activity_cache.values() {
-            for post in posts {
-                if let Some(p) = &post.author_image {
-                    paths.push(p.clone());
-                }
-            }
-        }
-        for p in paths {
-            self.ensure_image_loaded(p);
-        }
         if !self.is_demo_scene && !self.started_data_load {
             self.started_data_load = true;
+            let course_ids: Vec<u64> = self.courses.iter().map(|c| c.id).collect();
+            self.spawn_bg(move |tx, waker| {
+                let mut hydration = CachedCourseHydration {
+                    images: HashMap::new(),
+                    content: HashMap::new(),
+                    news: HashMap::new(),
+                    activity: HashMap::new(),
+                    grades: HashMap::new(),
+                    deadlines: HashMap::new(),
+                    has_saved_credentials: auth::has_saved_credentials(),
+                };
+                for cid in course_ids {
+                    if let Some(img) = cache::cached_course_image(cid) {
+                        hydration.images.insert(cid, img);
+                    }
+                    if let Some(toc) = cache::load_toc(cid) {
+                        hydration.content.insert(cid, Arc::new(toc));
+                    }
+                    if let Some(news) = cache::load_news(cid) {
+                        hydration.news.insert(cid, news);
+                    }
+                    if let Some(act) = cache::load_activity_feed(cid) {
+                        hydration.activity.insert(cid, act);
+                    }
+                    if let Some(grades) = cache::load_grades(cid) {
+                        hydration.grades.insert(cid, grades);
+                    }
+                    if let Some(deadlines) = cache::load_deadlines(cid) {
+                        hydration.deadlines.insert(cid, deadlines);
+                    }
+                }
+                let _ = tx.send_blocking(AppMsg::StartupHydrated(hydration));
+                if let Some(w) = waker {
+                    w();
+                }
+            });
             self.refresh();
             if self.state.auto_update_check {
                 self.check_for_updates(false);
+            }
+        } else {
+            let paths: Vec<PathBuf> = self.images.values().cloned().collect();
+            for p in paths {
+                self.ensure_course_image_loaded(p);
             }
         }
     }
@@ -701,27 +808,44 @@ impl RustZone {
                         send(AppMsg::CoursesLoaded(client, courses));
                         for course in list {
                             let id = course.id;
-                            if let Ok(path) = c_clone.image(&course) {
-                                send(AppMsg::CourseImage(id, path));
-                            }
-                            if let Ok(toc) = c_clone.toc(id) {
-                                cache::save_toc(id, &toc);
-                                send(AppMsg::ContentLoaded(id, Arc::new(toc)));
-                            }
-                            if let Ok(news) = c_clone.news(id) {
-                                cache::save_news(id, &news);
-                                send(AppMsg::NewsLoaded(id, news));
-                            }
-                            let deadlines = c_clone.deadlines(id);
-                            if !deadlines.is_empty() {
-                                cache::save_deadlines(id, &deadlines);
-                                send(AppMsg::DeadlinesLoaded(id, deadlines));
-                            }
-                            if course.year().is_some()
-                                && let Ok(grades) = c_clone.grades(id)
+                            let image = c_clone.image(&course).ok();
+                            let toc = c_clone.toc(id).ok().map(|t| {
+                                cache::save_toc(id, &t);
+                                Arc::new(t)
+                            });
+                            let news = c_clone.news(id).ok().inspect(|n| {
+                                cache::save_news(id, n);
+                            });
+                            let deadlines = {
+                                let d = c_clone.deadlines(id);
+                                if !d.is_empty() {
+                                    cache::save_deadlines(id, &d);
+                                    Some(d)
+                                } else {
+                                    None
+                                }
+                            };
+                            let grades = if course.year().is_some() {
+                                c_clone.grades(id).ok().inspect(|g| {
+                                    cache::save_grades(id, g);
+                                })
+                            } else {
+                                None
+                            };
+                            if image.is_some()
+                                || toc.is_some()
+                                || news.is_some()
+                                || deadlines.is_some()
+                                || grades.is_some()
                             {
-                                cache::save_grades(id, &grades);
-                                send(AppMsg::GradesLoaded(id, grades));
+                                send(AppMsg::CourseDataSynced {
+                                    course_id: id,
+                                    image,
+                                    toc,
+                                    news,
+                                    deadlines,
+                                    grades,
+                                });
                             }
                         }
                     }
@@ -1133,6 +1257,15 @@ impl RustZone {
         self.searching = false;
         self.search_edit.clear();
         self.toc = self.content_cache.get(&id).cloned();
+        if let Some(posts) = self.activity_cache.get(&id) {
+            let avatar_paths: Vec<PathBuf> = posts
+                .iter()
+                .filter_map(|p| p.author_image.clone())
+                .collect();
+            for p in avatar_paths {
+                self.ensure_avatar_loaded(p);
+            }
+        }
         self.rebuild_rows();
         self.ensure_content_preview_for_selected();
 
@@ -1321,6 +1454,15 @@ impl RustZone {
             })
         });
         self.visible_courses_cache = list;
+        self.bump_data_rev();
+        let visible_img_paths: Vec<PathBuf> = self
+            .visible_courses_cache
+            .iter()
+            .filter_map(|c| self.images.get(&c.id).cloned())
+            .collect();
+        for p in visible_img_paths {
+            self.ensure_course_image_loaded(p);
+        }
     }
 
     pub fn rebuild_rows(&mut self) {
@@ -1453,6 +1595,9 @@ impl RustZone {
             page_texts: Vec::new(),
             page_layouts: Vec::new(),
             zoom: 1.0,
+            zoom_target: 1.0,
+            zoom_anchor: None,
+            zoom_last_tick: None,
             rendered_zoom: 1.0,
             render_gen: 1,
             active_render_gen: Arc::clone(&active_render_gen),
@@ -1576,7 +1721,7 @@ impl RustZone {
             });
 
             let initial_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
-            let _ = preview::stream_pdf_pages(&pdf_path, 0, initial_end, 1280.0, |ix, px| {
+            let _ = preview::stream_pdf_pages(&pdf_path, 0, initial_end, 2400.0, |ix, px| {
                 if active_render_gen.load(Ordering::Relaxed) != 1 {
                     return false;
                 }
@@ -1622,7 +1767,15 @@ impl RustZone {
         let render_gen = prev.render_gen;
         let active_gen = Arc::clone(&prev.active_render_gen);
         let zoom = prev.zoom;
-        let target_w = (1280.0 * zoom).clamp(720.0, 2800.0);
+        let viewport_w = prev
+            .scroll_pos
+            .lock()
+            .ok()
+            .map(|g| g.1[0])
+            .filter(|&w| w > 240.0)
+            .unwrap_or(1440.0);
+        let display_w = (viewport_w * zoom).max(160.0);
+        let target_w = (display_w * 1.75).clamp(1600.0, 4096.0);
         self.spawn_bg(move |tx, waker| {
             let send = |m: AppMsg| {
                 let _ = tx.send_blocking(m);
@@ -1671,50 +1824,125 @@ impl RustZone {
         })
     }
 
-    pub fn adjust_preview_zoom(&mut self, delta: f32, anchor: Option<(f32, f32)>, tx: &mut Tx) {
+    /// Sets a new multiplicative zoom target (or resets to 1.0 when `factor <= 0.0`)
+    /// and animates smoothly via `tick_preview_zoom` in `poll`.
+    pub fn set_preview_zoom_target(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        let next_target = if factor <= 0.0 {
+            1.0
+        } else {
+            (prev.zoom_target * factor).clamp(0.25, 10.0)
+        };
+        if (next_target - prev.zoom_target).abs() < 0.0005
+            && (next_target - prev.zoom).abs() < 0.0005
+        {
+            return;
+        }
+        prev.zoom_target = next_target;
+        prev.zoom_anchor = anchor;
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    /// Applies an immediate zoom step (for 1:1 native trackpad/touchscreen pinch gestures).
+    pub fn adjust_preview_zoom_immediate(
+        &mut self,
+        factor: f32,
+        anchor: Option<(f32, f32)>,
+        tx: &mut Tx,
+    ) {
+        let Some(prev) = &self.doc_preview else {
+            return;
+        };
+        let next = if factor <= 0.0 {
+            1.0
+        } else {
+            (prev.zoom * factor).clamp(0.25, 10.0)
+        };
+        if let Some(pr) = &mut self.doc_preview {
+            pr.zoom_target = next;
+            pr.zoom_anchor = anchor;
+            pr.zoom_last_tick = None;
+        }
+        self.apply_preview_zoom_value(next, anchor, tx, true);
+    }
+
+    /// Steps the smooth zoom animation toward `zoom_target` each frame in `poll`.
+    fn tick_preview_zoom(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let Some(prev) = &mut self.doc_preview else {
+            return false;
+        };
+        let diff = prev.zoom_target - prev.zoom;
+        if diff.abs() <= 0.0008 {
+            prev.zoom_last_tick = None;
+            return false;
+        }
+        let dt = prev
+            .zoom_last_tick
+            .map(|t| (now_secs - t).clamp(0.001, 0.05) as f32)
+            .unwrap_or(1.0 / 60.0);
+        prev.zoom_last_tick = Some(now_secs);
+        let alpha = 1.0 - (-dt * 14.0).exp();
+        let settled = diff.abs() < 0.002;
+        let next = if settled {
+            prev.zoom_target
+        } else {
+            prev.zoom + diff * alpha
+        };
+        let anchor = prev.zoom_anchor;
+        if settled {
+            prev.zoom_last_tick = None;
+        }
+        self.apply_preview_zoom_value(next, anchor, tx, settled);
+        if !settled
+            && let Some(w) = &self.waker
+        {
+            w();
+        }
+        true
+    }
+
+    fn apply_preview_zoom_value(
+        &mut self,
+        next: f32,
+        anchor: Option<(f32, f32)>,
+        tx: &mut Tx,
+        allow_reraster: bool,
+    ) {
         let Some(prev) = &mut self.doc_preview else {
             return;
         };
         let old_zoom = prev.zoom;
-        let next = if delta == 0.0 {
-            1.0
-        } else {
-            (old_zoom + delta).clamp(0.6, 3.5)
-        };
-        if (next - old_zoom).abs() < 0.0005 {
+        if (next - old_zoom).abs() < 0.0001 && !allow_reraster {
             return;
         }
-        // Keep the document point under the cursor / pinch midpoint pinned in place.
+        // Keep the document point under the cursor / viewport center pinned in place.
         if let Ok(mut guard) = prev.scroll_pos.lock() {
             let (offset, viewport) = *guard;
             let (ax, ay) = anchor.unwrap_or((viewport[0] * 0.5, viewport[1] * 0.5));
-            let is_narrow = cfg!(target_os = "android") || (viewport[0] > 0.0 && viewport[0] < 868.0);
-            let pad_x = if is_narrow { 10.0 } else { 24.0 };
-            let pad_y = if is_narrow { 12.0 } else { 24.0 };
-            let base_w = if viewport[0] > 0.0 && is_narrow {
-                (viewport[0] - pad_x * 2.0).max(240.0)
-            } else {
-                820.0
-            };
-            let old_w = (base_w * old_zoom).clamp(220.0, 1800.0);
-            let new_w = (base_w * next).clamp(220.0, 1800.0);
+            let base_w = viewport[0].max(240.0);
+            let old_w = (base_w * old_zoom).max(160.0);
+            let new_w = (base_w * next).max(160.0);
             let ratio = new_w / old_w;
-            let old_left = ((viewport[0] - old_w) * 0.5).max(pad_x);
-            let new_left = ((viewport[0] - new_w) * 0.5).max(pad_x);
-            let new_content_w = (new_w + pad_x * 2.0).max(viewport[0]);
+            let old_left = ((viewport[0] - old_w) * 0.5).max(0.0);
+            let new_left = ((viewport[0] - new_w) * 0.5).max(0.0);
+            let new_content_w = new_w.max(viewport[0]);
             let max_x = (new_content_w - viewport[0]).max(0.0);
             let page_x = offset[0] + ax - old_left;
             let new_x = (new_left + page_x * ratio - ax).clamp(0.0, max_x);
-            let new_y = ((offset[1] + ay - pad_y) * ratio + pad_y - ay).max(0.0);
-            // Immediately sync cached scroll_pos so rapid 120Hz pinch frames don't fight each other.
+            let new_y = ((offset[1] + ay) * ratio - ay).max(0.0);
             *guard = ([new_x, new_y], viewport);
             tx.scroll_to_instant("scroll/preview", new_x, new_y);
         }
 
         prev.zoom = next;
-        // Only re-rasterize with MuPDF when zoom diverges meaningfully from rendered resolution;
-        // intermediate wheel ticks scale smoothly on the GPU at 120Hz with zero stutter.
-        if (next - prev.rendered_zoom).abs() < 0.22 && !prev.page_images.is_empty() {
+        if !allow_reraster {
+            return;
+        }
+        if (next - prev.rendered_zoom).abs() < 0.16 && !prev.page_images.is_empty() {
             return;
         }
         prev.render_gen += 1;
@@ -1723,6 +1951,40 @@ impl RustZone {
         prev.fresh_pages.clear();
         prev.loading_more = false;
         self.ensure_preview_pages();
+    }
+
+    /// Smoothly scrolls the PDF viewer to the previous (`-1`) or next (`+1`) page.
+    pub fn step_preview_page(&mut self, delta: isize, tx: &mut Tx) {
+        let Some(prev) = &self.doc_preview else {
+            return;
+        };
+        if prev.total_pages == 0 {
+            return;
+        }
+        if let Ok(mut guard) = prev.scroll_pos.lock() {
+            let (offset, viewport) = *guard;
+            let base_w = viewport[0].max(240.0);
+            let page_w = (base_w * prev.zoom).max(160.0);
+            let mut tops = Vec::with_capacity(prev.total_pages);
+            let mut bottoms = Vec::with_capacity(prev.total_pages);
+            let mut y = 0.0f32;
+            for ix in 0..prev.total_pages {
+                let aspect = prev.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
+                let h = (page_w * aspect).max(160.0);
+                tops.push(y);
+                y += h;
+                bottoms.push(y);
+            }
+            let cur_y = offset[1] + 120.0;
+            let cur_ix = bottoms
+                .iter()
+                .position(|&b| cur_y < b)
+                .unwrap_or(prev.total_pages - 1);
+            let target_ix = (cur_ix as isize + delta).clamp(0, prev.total_pages as isize - 1) as usize;
+            let target_y = tops[target_ix];
+            guard.0[1] = target_y;
+            tx.scroll_to("scroll/preview", offset[0], target_y);
+        }
     }
 
     pub fn close_doc_preview(&mut self) {
@@ -2438,8 +2700,12 @@ impl RustZone {
         }
     }
 
-    fn poll(&mut self, now_secs: f64, _tx: &mut Tx) -> bool {
+    fn poll(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+
+        if self.tick_preview_zoom(now_secs, tx) {
+            changed = true;
+        }
 
         // Auto-dismiss toast after 4.0 seconds
         if let Some((_, at)) = &self.toast
@@ -2475,6 +2741,46 @@ impl RustZone {
                 AppMsg::StartupCached(courses) => {
                     self.apply_cached_courses(courses);
                 }
+                AppMsg::StartupHydrated(h) => {
+                    self.has_saved_credentials = h.has_saved_credentials;
+                    for (cid, path) in h.images {
+                        self.images.entry(cid).or_insert_with(|| path.clone());
+                        if self.visible_courses_cache.iter().any(|c| c.id == cid) {
+                            self.ensure_course_image_loaded(path);
+                        }
+                    }
+                    for (cid, toc) in h.content {
+                        self.content_cache.entry(cid).or_insert(toc);
+                    }
+                    for (cid, news) in h.news {
+                        self.news_cache.entry(cid).or_insert(news);
+                    }
+                    for (cid, act) in h.activity {
+                        self.activity_cache.entry(cid).or_insert(act);
+                    }
+                    for (cid, grades) in h.grades {
+                        self.grades_cache.entry(cid).or_insert(grades);
+                    }
+                    for (cid, deadlines) in h.deadlines {
+                        self.deadlines_cache.entry(cid).or_insert(deadlines);
+                    }
+                    self.bump_data_rev();
+                    if let Some(cid) = self.course.as_ref().map(|c| c.id) {
+                        if self.toc.is_none() {
+                            self.toc = self.content_cache.get(&cid).cloned();
+                            self.rebuild_rows();
+                        }
+                        if let Some(posts) = self.activity_cache.get(&cid) {
+                            let avatar_paths: Vec<PathBuf> = posts
+                                .iter()
+                                .filter_map(|p| p.author_image.clone())
+                                .collect();
+                            for p in avatar_paths {
+                                self.ensure_avatar_loaded(p);
+                            }
+                        }
+                    }
+                }
                 AppMsg::CoursesLoaded(client, courses) => {
                     self.client = Some(client);
                     self.courses = courses;
@@ -2492,12 +2798,57 @@ impl RustZone {
                         self.open_course(c);
                     }
                 }
+                AppMsg::CourseDataSynced {
+                    course_id: id,
+                    image,
+                    toc,
+                    news,
+                    deadlines,
+                    grades,
+                } => {
+                    if let Some(path) = image {
+                        self.images.insert(id, path.clone());
+                        if self.visible_courses_cache.iter().any(|c| c.id == id) {
+                            self.ensure_course_image_loaded(path);
+                        }
+                    }
+                    if let Some(toc) = toc {
+                        self.content_cache.insert(id, Arc::clone(&toc));
+                        if self.course.as_ref().map(|c| c.id) == Some(id) {
+                            self.toc = Some(Arc::clone(&toc));
+                            self.rebuild_rows();
+                            self.ensure_content_preview_for_selected();
+                            if let Some(pid) = self.initial_page.take()
+                                && let Some(t) =
+                                    toc.modules.iter().find_map(|m| m.find_topic(pid)).cloned()
+                            {
+                                self.read_page(Arc::new(t));
+                            }
+                        }
+                    }
+                    if let Some(news) = news {
+                        for item in &news {
+                            if !self.state.seen_announcements.contains(&item.id) {
+                                self.new_announcements.insert(item.id);
+                            }
+                        }
+                        self.news_cache.insert(id, news);
+                    }
+                    if let Some(deadlines) = deadlines {
+                        self.deadlines_cache.insert(id, deadlines);
+                    }
+                    if let Some(grades) = grades {
+                        self.grades_cache.insert(id, grades);
+                    }
+                    self.bump_data_rev();
+                }
                 AppMsg::CourseImage(id, path) => {
                     self.images.insert(id, path.clone());
-                    self.ensure_image_loaded(path);
+                    self.ensure_course_image_loaded(path);
                 }
                 AppMsg::ContentLoaded(id, toc) => {
                     self.content_cache.insert(id, Arc::clone(&toc));
+                    self.bump_data_rev();
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
                         self.toc = Some(Arc::clone(&toc));
                         self.rebuild_rows();
@@ -2516,20 +2867,25 @@ impl RustZone {
                         }
                     }
                     self.news_cache.insert(id, news);
+                    self.bump_data_rev();
                 }
                 AppMsg::ActivityLoaded(id, items) => {
-                    for post in &items {
-                        if let Some(p) = &post.author_image {
-                            self.ensure_image_loaded(p.clone());
+                    if self.course.as_ref().map(|c| c.id) == Some(id) {
+                        for post in &items {
+                            if let Some(p) = &post.author_image {
+                                self.ensure_avatar_loaded(p.clone());
+                            }
                         }
                     }
                     self.activity_cache.insert(id, items);
                 }
                 AppMsg::GradesLoaded(id, grades) => {
                     self.grades_cache.insert(id, grades);
+                    self.bump_data_rev();
                 }
                 AppMsg::DeadlinesLoaded(id, deadlines) => {
                     self.deadlines_cache.insert(id, deadlines);
+                    self.bump_data_rev();
                 }
                 AppMsg::AuthFinished { silent, result } => {
                     self.auth_in_progress = false;
@@ -2656,11 +3012,7 @@ impl RustZone {
                             *g = (0, init_end);
                         }
                         if total_pages > 0 {
-                            prev.page_label.set(if cfg!(target_os = "android") {
-                                format!("1 / {total_pages}")
-                            } else {
-                                format!("Page 1 / {total_pages}")
-                            });
+                            prev.page_label.set(format!("1 / {total_pages}"));
                         }
                         prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
                         prev.page_layouts = layouts;
@@ -3053,17 +3405,43 @@ impl RustZone {
                     }
                 }
                 AppMsg::Toast(msg) => self.push_toast(msg),
+                AppMsg::SilentReauthCheckResult {
+                    can_reauth,
+                    original_error,
+                } => {
+                    if can_reauth && !self.auth_in_progress {
+                        self.error = None;
+                        self.start_browser_login(true);
+                    } else {
+                        self.error = Some(original_error);
+                    }
+                }
                 AppMsg::Error(e) => {
                     self.loading = false;
                     self.offline = true;
                     if looks_like_auth_error(&e)
                         && !self.silent_reauth_tried
                         && !self.auth_in_progress
-                        && (auth::has_saved_profile() || self.has_saved_credentials)
                     {
                         self.silent_reauth_tried = true;
-                        self.error = None;
-                        self.start_browser_login(true);
+                        if self.has_saved_credentials {
+                            self.error = None;
+                            self.start_browser_login(true);
+                        } else {
+                            // Check saved WebView/browser profile off the UI thread so Android
+                            // CookieManager.getInstance() never cold-loads Chromium on the main thread.
+                            let orig = e;
+                            self.spawn_bg(move |tx, waker| {
+                                let can_reauth = auth::has_saved_profile();
+                                let _ = tx.send_blocking(AppMsg::SilentReauthCheckResult {
+                                    can_reauth,
+                                    original_error: orig,
+                                });
+                                if let Some(w) = waker {
+                                    w();
+                                }
+                            });
+                        }
                     } else {
                         self.error = Some(e);
                     }
@@ -3116,7 +3494,7 @@ impl RustZone {
         }
         if event.is_command('+') || event.is_command('=') {
             if self.doc_preview.is_some() {
-                self.adjust_preview_zoom(0.15, None, tx);
+                self.set_preview_zoom_target(1.18, None);
             } else {
                 self.adjust_ui_font_size(1.0);
             }
@@ -3124,7 +3502,7 @@ impl RustZone {
         }
         if event.is_command('-') {
             if self.doc_preview.is_some() {
-                self.adjust_preview_zoom(-0.15, None, tx);
+                self.set_preview_zoom_target(1.0 / 1.18, None);
             } else {
                 self.adjust_ui_font_size(-1.0);
             }
@@ -3132,7 +3510,7 @@ impl RustZone {
         }
         if event.is_command('0') {
             if self.doc_preview.is_some() {
-                self.adjust_preview_zoom(0.0, None, tx);
+                self.set_preview_zoom_target(0.0, None);
             } else {
                 self.reset_ui_font_size();
             }
@@ -3356,15 +3734,15 @@ impl RustZone {
                     return true;
                 }
                 Key::Text(t) if t == "K" || t == "+" || t == "=" => {
-                    self.adjust_preview_zoom(0.15, None, tx);
+                    self.set_preview_zoom_target(1.18, None);
                     return true;
                 }
                 Key::Text(t) if t == "J" || t == "-" => {
-                    self.adjust_preview_zoom(-0.15, None, tx);
+                    self.set_preview_zoom_target(1.0 / 1.18, None);
                     return true;
                 }
                 Key::Text(t) if t == "0" => {
-                    self.adjust_preview_zoom(0.0, None, tx);
+                    self.set_preview_zoom_target(0.0, None);
                     return true;
                 }
                 _ => {}
@@ -3535,16 +3913,59 @@ impl RustZone {
                         ),
                 )
         } else if has_subview {
-            row()
+            let subview_title: Option<(String, Option<String>)> = if let Some(a) = &self.assignment
+            {
+                let t = a
+                    .detail
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .or_else(|| a.topic.as_ref().map(|t| t.title.clone()))
+                    .unwrap_or_else(|| "Assignment".into());
+                let sub = self
+                    .courses
+                    .iter()
+                    .find(|c| c.id == a.course_id)
+                    .map(|c| c.title().to_owned());
+                Some((t, sub))
+            } else if let Some(q) = &self.quiz {
+                self.courses
+                    .iter()
+                    .find(|c| c.id == q.course_id)
+                    .map(|c| (c.title().to_owned(), Some(c.label().to_owned())))
+            } else {
+                None
+            };
+
+            let mut r = row()
                 .items_center()
-                .gap(8.0)
+                .gap(10.0)
+                .grow(1.0)
+                .min_w(0.0)
                 .child(if is_mobile {
                     ui::glass_circle_button("header/back", "back", "Back (Esc)")
                         .on_press(|s: &mut RustZone| s.navigate_back())
                 } else {
                     icon_button("header/back", "back", "Back (Esc)")
                         .on_press(|s: &mut RustZone| s.navigate_back())
-                })
+                });
+            if let Some((title, subtitle)) = subview_title {
+                let mut title_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                    text(title)
+                        .font(font_ui(13.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .truncate(),
+                );
+                if let Some(sub) = subtitle {
+                    title_col = title_col.child(
+                        text(sub)
+                            .font(font_ui(11.0, 400.0))
+                            .color(rgb(p.muted))
+                            .truncate(),
+                    );
+                }
+                r = r.child(title_col);
+            }
+            r
         } else if is_mobile {
             let title = match self.view {
                 View::Courses => "Courses",
@@ -3793,6 +4214,143 @@ impl RustZone {
             )
         };
 
+        let desktop_course_tabs = if !is_mobile
+            && !has_subview
+            && self.view == View::Course
+            && let Some(course) = &self.course
+        {
+            let course_id = course.id;
+            let course_tab_pill = |key: &str, label: &str, ic: &str, tab: CourseTab| {
+                let active = self.course_tab == tab;
+                let fg = if active {
+                    contrast_text(p.accent)
+                } else {
+                    rgb(p.muted)
+                };
+                motion::interactive(
+                    row()
+                        .key(key)
+                        .px(10.0)
+                        .py(5.5)
+                        .items_center()
+                        .gap(6.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(if active {
+                            rgb(p.accent)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(if active {
+                            rgb(p.accent)
+                        } else {
+                            tint(p.foreground, 0x0d)
+                        })
+                        .motion(motion::SNAPPY)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| s.set_course_tab(tab))
+                        .child(icon(ic, 13.5, fg))
+                        .child(
+                            text(label)
+                                .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
+                                .color(fg),
+                        ),
+                )
+            };
+
+            let sync_btn = if let Some(sync) = &self.course_sync
+                && sync.course_id == course_id
+            {
+                let pct = if sync.total > 0 {
+                    (sync.completed as f32 / sync.total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                row()
+                    .key("header/course-sync-progress")
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .gap(8.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(tint(p.accent, 0x1a))
+                    .border(1.0, tint(p.accent, 0x44))
+                    .child(
+                        text(format!("Syncing {}/{}", sync.completed, sync.total))
+                            .font(font_ui(11.5, 600.0))
+                            .color(rgb(p.accent)),
+                    )
+                    .child(
+                        el().w(48.0)
+                            .h(4.0)
+                            .radius(2.0)
+                            .fill(tint(p.foreground, 0x1a))
+                            .child(
+                                el().h(4.0)
+                                    .w_frac(pct)
+                                    .radius(2.0)
+                                    .fill(rgb(p.accent))
+                                    .motion(motion::SMOOTH),
+                            ),
+                    )
+            } else {
+                icon_button("course/sync", "download", "Sync course offline")
+                    .on_press(|s: &mut RustZone| s.start_course_offline_sync())
+            };
+
+            Some((
+                row()
+                    .key("header/course-tabs")
+                    .items_center()
+                    .gap(3.0)
+                    .transition(motion::view_transition())
+                    .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                    .child(course_tab_pill(
+                        "tab/activity",
+                        "Activity",
+                        "bell",
+                        CourseTab::Activity,
+                    ))
+                    .child(course_tab_pill(
+                        "tab/content",
+                        "Content",
+                        "layers",
+                        CourseTab::Content,
+                    ))
+                    .child(course_tab_pill(
+                        "tab/files",
+                        "Files",
+                        "folder",
+                        CourseTab::Files,
+                    ))
+                    .child(course_tab_pill(
+                        "tab/quizzes",
+                        "Quizzes",
+                        "clipboard-check",
+                        CourseTab::Quizzes,
+                    ))
+                    .child(course_tab_pill(
+                        "tab/grades",
+                        "Grades",
+                        "award",
+                        CourseTab::Grades,
+                    )),
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(sync_btn)
+                    .child(
+                        icon_button("course/web", "external", "Open in LearningZone")
+                            .on_press(move |s: &mut RustZone| {
+                                s.open_url(&format!("/d2l/home/{course_id}"));
+                            }),
+                    ),
+            ))
+        } else {
+            None
+        };
+
         let mut hdr = col()
             .key("app/header")
             .w_full()
@@ -3813,6 +4371,29 @@ impl RustZone {
                     .child(left)
                     .child(right),
             );
+        } else if let Some((course_tabs, course_actions)) = desktop_course_tabs {
+            hdr = hdr
+                .fill(rgb(p.sidebar))
+                .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .child(
+                    row()
+                        .w_full()
+                        .h(52.0)
+                        .px(16.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(12.0)
+                        .child(el().max_w(280.0).min_w(0.0).child(left))
+                        .child(course_tabs)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(course_actions)
+                                .child(el().w(1.0).h(18.0).mx(2.0).fill(ui::divider_subtle()))
+                                .child(right),
+                        ),
+                );
         } else {
             hdr = hdr
                 .fill(rgb(p.sidebar))
@@ -3890,7 +4471,13 @@ impl RustZone {
             )
         };
 
-        let glass_fill = if is_light {
+        let glass_fill = if cfg!(target_os = "android") {
+            if is_light {
+                tint(p.panel, 0xEC)
+            } else {
+                tint(p.panel, 0xE6)
+            }
+        } else if is_light {
             tint(p.panel, 0xBC)
         } else {
             tint(p.panel, 0x9C)
@@ -3916,18 +4503,20 @@ impl RustZone {
             tint(p.accent, 0x52)
         };
 
-        el().key("app/mobile-bottom-nav")
-            .absolute(bar_left, bar_top)
-            .size(bar_w, bar_h)
-            .radius(bar_h * 0.5)
-            .continuous_corners()
-            .backdrop_blur(26.0)
-            .fill(glass_fill)
-            .border(1.0, glass_rim)
-            .shadow(10.0, 28.0, glass_shadow)
-            .clip_rounded(bar_h * 0.5)
-            .transition(motion::toast_transition())
-            .transition_motion(motion::POP, motion::SNAPPY)
+        ui::adaptive_backdrop_blur(
+            el().key("app/mobile-bottom-nav")
+                .absolute(bar_left, bar_top)
+                .size(bar_w, bar_h)
+                .radius(bar_h * 0.5)
+                .continuous_corners(),
+            26.0,
+        )
+        .fill(glass_fill)
+        .border(1.0, glass_rim)
+        .shadow(10.0, 28.0, glass_shadow)
+        .clip_rounded(bar_h * 0.5)
+        .transition(motion::toast_transition())
+        .transition_motion(motion::POP, motion::SNAPPY)
             .child(
                 el().key("mnav/active-pill")
                     .absolute(pill_x, pad)
@@ -4035,7 +4624,13 @@ impl RustZone {
             )
         };
 
-        let glass_fill = if is_light {
+        let glass_fill = if cfg!(target_os = "android") {
+            if is_light {
+                tint(p.panel, 0xEC)
+            } else {
+                tint(p.panel, 0xE6)
+            }
+        } else if is_light {
             tint(p.panel, 0xBC)
         } else {
             tint(p.panel, 0x9C)
@@ -4061,18 +4656,20 @@ impl RustZone {
             tint(p.accent, 0x52)
         };
 
-        el().key("app/mobile-course-nav")
-            .absolute(bar_left, bar_top)
-            .size(bar_w, bar_h)
-            .radius(bar_h * 0.5)
-            .continuous_corners()
-            .backdrop_blur(26.0)
-            .fill(glass_fill)
-            .border(1.0, glass_rim)
-            .shadow(10.0, 28.0, glass_shadow)
-            .clip_rounded(bar_h * 0.5)
-            .transition(motion::toast_transition())
-            .transition_motion(motion::POP, motion::SNAPPY)
+        ui::adaptive_backdrop_blur(
+            el().key("app/mobile-course-nav")
+                .absolute(bar_left, bar_top)
+                .size(bar_w, bar_h)
+                .radius(bar_h * 0.5)
+                .continuous_corners(),
+            26.0,
+        )
+        .fill(glass_fill)
+        .border(1.0, glass_rim)
+        .shadow(10.0, 28.0, glass_shadow)
+        .clip_rounded(bar_h * 0.5)
+        .transition(motion::toast_transition())
+        .transition_motion(motion::POP, motion::SNAPPY)
             .child(
                 el().key("cmnav/active-pill")
                     .absolute(pill_x, pad)
@@ -4153,13 +4750,15 @@ impl RustZone {
             .transition_motion(motion::SMOOTH, motion::SNAPPY)
             .child(body_content);
 
+        let subview_has_own_bar =
+            self.quiz.is_some() || self.doc_preview.is_some() || self.reader.is_some();
         let mut root = col()
             .key("app/root")
             .w_full()
             .h_full()
             .fill(rgb(p.background))
             .motion(motion::SMOOTH);
-        if !(is_mobile && has_subview) {
+        if !(is_mobile && has_subview) && !subview_has_own_bar {
             root = root.child(self.header(is_mobile, safe_top, safe_left, safe_right));
         }
 
@@ -4610,6 +5209,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                         requires_password: false,
                         availability: quiz::QuizAvailability::Open,
                         can_take: true,
+                        retake_incorrect_only: false,
+                        retake_questions_count: None,
                     }),
                     page_data: Some(quiz::QuizPageData {
                         course_id: 101,
@@ -4637,6 +5238,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                 text_answer: String::new(),
                                 saved: true,
                                 flagged: false,
+                                is_retake: false,
                                 eliminated: HashSet::new(),
                             },
                             quiz::QuizQuestion {
@@ -4658,9 +5260,15 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                 text_answer: String::new(),
                                 saved: false,
                                 flagged: true,
+                                is_retake: false,
                                 eliminated: HashSet::from(["o1".into()]),
                             },
                         ],
+                        nav_slots: vec![
+                            quiz::QuizNavSlot { number: 1, question_ix: Some(0) },
+                            quiz::QuizNavSlot { number: 2, question_ix: Some(1) },
+                        ],
+                        retake_incorrect_only: false,
                         hidden_fields: vec![],
                         xsrf_token: String::new(),
                         hit_code_seed: String::new(),

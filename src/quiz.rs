@@ -102,6 +102,8 @@ pub struct QuizSummary {
     pub requires_password: bool,
     pub availability: QuizAvailability,
     pub can_take: bool,
+    pub retake_incorrect_only: bool,
+    pub retake_questions_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +136,7 @@ pub struct QuizQuestion {
     pub text_answer: String,
     pub saved: bool,
     pub flagged: bool,
+    pub is_retake: bool,
     pub eliminated: HashSet<String>,
 }
 
@@ -148,6 +151,12 @@ impl QuizQuestion {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuizNavSlot {
+    pub number: usize,
+    pub question_ix: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct QuizPageData {
     pub course_id: u64,
@@ -156,6 +165,8 @@ pub struct QuizPageData {
     pub page: usize,
     pub total_pages: usize,
     pub questions: Vec<QuizQuestion>,
+    pub nav_slots: Vec<QuizNavSlot>,
+    pub retake_incorrect_only: bool,
     pub hidden_fields: Vec<(String, String)>,
     pub xsrf_token: String,
     pub hit_code_seed: String,
@@ -399,6 +410,9 @@ impl Client {
         };
         let can_take = availability == QuizAvailability::Open;
 
+        let (retake_incorrect_only, retake_questions_count) =
+            parse_summary_retake_info(&summary_html);
+
         Ok(QuizSummary {
             course_id,
             quiz_id,
@@ -418,6 +432,8 @@ impl Client {
             requires_password: detail.password.as_deref().is_some_and(|p| !p.is_empty()),
             availability,
             can_take,
+            retake_incorrect_only,
+            retake_questions_count,
         })
     }
 
@@ -533,12 +549,7 @@ impl Client {
         ))?;
 
         let mut parsed = parse_quiz_page_html(&html, course_id, quiz_id, ai, page);
-        if parsed.questions.is_empty() {
-            return Err(anyhow!(
-                "No interactive questions found on page {page}. This quiz may require browser-only components."
-            ));
-        }
-        // Check infoFrame for total pages if > 1
+        // Check infoFrame for total pages and full question navigator slots (including locked questions)
         if let Ok(info_html) = self.get_text(&format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_info_auto.d2l?ou={course_id}&isprv=&pg={page}&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&cft=&d2l_body_type=3"
         )) {
@@ -546,6 +557,18 @@ impl Client {
             if max_pg > parsed.total_pages {
                 parsed.total_pages = max_pg;
             }
+            let slots = parse_info_page_slots(&info_html, page, &parsed.questions);
+            if !slots.is_empty() {
+                if slots.iter().any(|s| s.question_ix.is_none()) {
+                    parsed.retake_incorrect_only = true;
+                }
+                parsed.nav_slots = slots;
+            }
+        }
+        if parsed.questions.is_empty() && parsed.nav_slots.is_empty() {
+            return Err(anyhow!(
+                "No interactive questions found on page {page}. This quiz may require browser-only components."
+            ));
         }
         Ok(parsed)
     }
@@ -906,6 +929,223 @@ fn extract_hit_code_seed(html: &str) -> String {
     }
 }
 
+fn strip_blocks(html: &str, tag: &str) -> String {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        if let Some(rel) = lower[i..].find(&open_pat) {
+            out.push_str(&html[i..i + rel]);
+            let after_open = i + rel + open_pat.len();
+            if let Some(close_rel) = lower[after_open..].find(&close_pat) {
+                i = after_open + close_rel + close_pat.len();
+            } else {
+                break;
+            }
+        } else {
+            out.push_str(&html[i..]);
+            break;
+        }
+    }
+    out
+}
+
+/// Strips `<script>`/`<style>` blocks and replaces every HTML tag with a space so adjacent
+/// inline elements (`<a>1</a><a>2</a>`) remain separate tokens.
+fn strip_tags_spaced(html: &str) -> String {
+    let cleaned = strip_blocks(&strip_blocks(html, "script"), "style");
+    let mut out = String::with_capacity(cleaned.len());
+    let mut in_tag = false;
+    for ch in cleaned.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    html_unescape(&out)
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+}
+
+/// Parses Brightspace's `quiz_summary.d2l` HTML for "Retake Incorrect Questions Only"
+/// mode and the "Questions to answer – N" count.
+pub fn parse_summary_retake_info(html: &str) -> (bool, Option<usize>) {
+    let plain = strip_tags_spaced(html);
+    let lower = plain.to_ascii_lowercase();
+    let retake = lower.contains("retake incorrect questions only")
+        || lower.contains("only answer questions that were answered incorrectly");
+    let count = lower.find("questions to answer").and_then(|pos| {
+        let after = &plain[pos + "questions to answer".len()..];
+        let trimmed =
+            after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—'));
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<usize>().ok()
+    });
+    (retake || count.is_some(), count)
+}
+
+fn extract_question_number(header_html: &str, fallback: usize) -> usize {
+    let plain = strip_tags_spaced(header_html);
+    let lower = plain.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("question") {
+        let after = &rest[pos + "question".len()..];
+        let trimmed = after.trim_start();
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>()
+            && n > 0
+            && n < 10_000
+        {
+            return n;
+        }
+        rest = after;
+    }
+    fallback
+}
+
+fn is_retake_header(header_html: &str) -> bool {
+    let lower = header_html.to_ascii_lowercase();
+    lower.contains("retake question")
+        || lower.contains("retake-question")
+        || lower.contains("d2l-quiz-retake")
+}
+
+/// Parses Brightspace's `quiz_attempt_info_auto.d2l` sidebar HTML to recover all question
+/// slots on `page`, marking questions absent from `questions` as locked (`question_ix: None`).
+pub fn parse_info_page_slots(
+    info_html: &str,
+    page: usize,
+    questions: &[QuizQuestion],
+) -> Vec<QuizNavSlot> {
+    let mut q_ix_by_num: HashMap<usize, usize> = HashMap::with_capacity(questions.len());
+    for (ix, q) in questions.iter().enumerate() {
+        q_ix_by_num.entry(q.number).or_insert(ix);
+    }
+
+    let cleaned = strip_blocks(&strip_blocks(info_html, "script"), "style");
+    let plain = strip_tags_spaced(&cleaned);
+
+    // Locate the `Page {page}` section up to the next `Page <N>` marker.
+    let page_marker = format!("Page {page}");
+    let mut search_from = 0usize;
+    let mut section_start = None;
+    while let Some(rel) = plain[search_from..].find(&page_marker) {
+        let end = search_from + rel + page_marker.len();
+        let next_ch = plain[end..].chars().next();
+        if !next_ch.is_some_and(|c| c.is_ascii_digit()) {
+            section_start = Some(end);
+            break;
+        }
+        search_from = end;
+    }
+
+    let section = if let Some(start) = section_start {
+        let tail = &plain[start..];
+        // Find next "Page <digits>"
+        let mut end = tail.len();
+        let mut scan = 0usize;
+        while let Some(rel) = tail[scan..].find("Page ") {
+            let after_idx = scan + rel + 5;
+            if tail[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                end = scan + rel;
+                break;
+            }
+            scan = after_idx;
+        }
+        &tail[..end]
+    } else {
+        plain.as_str()
+    };
+
+    // Extract contiguous ascending runs of question numbers (1..=500), ignoring immediate duplicates.
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    for tok in section.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| !c.is_ascii_digit());
+        if trimmed.is_empty() || trimmed.len() != tok.trim_matches([':', '.', ',', ')', '(']).len() {
+            continue;
+        }
+        let Ok(n) = trimmed.parse::<usize>() else {
+            continue;
+        };
+        if !(1..=500).contains(&n) {
+            continue;
+        }
+        if let Some(&last) = cur.last() {
+            if n == last {
+                continue;
+            }
+            if n == last + 1 {
+                cur.push(n);
+            } else {
+                runs.push(std::mem::take(&mut cur));
+                cur.push(n);
+            }
+        } else {
+            cur.push(n);
+        }
+    }
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+
+    let best_run = if !questions.is_empty() {
+        runs.iter()
+            .filter(|r| r.iter().any(|n| q_ix_by_num.contains_key(n)))
+            .max_by_key(|r| r.len())
+            .or_else(|| runs.iter().max_by_key(|r| r.len()))
+    } else {
+        runs.iter().max_by_key(|r| r.len())
+    };
+
+    if let Some(run) = best_run
+        && (run.len() > questions.len()
+            || (run.len() == questions.len()
+                && run.iter().all(|n| q_ix_by_num.contains_key(n))))
+    {
+        let mut slots: Vec<QuizNavSlot> = run
+            .iter()
+            .map(|&n| QuizNavSlot {
+                number: n,
+                question_ix: q_ix_by_num.get(&n).copied(),
+            })
+            .collect();
+        // Defensively ensure every parsed editable question has a slot
+        for (ix, q) in questions.iter().enumerate() {
+            if !slots.iter().any(|s| s.number == q.number) {
+                slots.push(QuizNavSlot {
+                    number: q.number,
+                    question_ix: Some(ix),
+                });
+            }
+        }
+        return slots;
+    }
+
+    questions
+        .iter()
+        .enumerate()
+        .map(|(ix, q)| QuizNavSlot {
+            number: q.number,
+            question_ix: Some(ix),
+        })
+        .collect()
+}
+
 pub fn parse_quiz_page_html(
     html: &str,
     course_id: u64,
@@ -922,20 +1162,39 @@ pub fn parse_quiz_page_html(
     let marker = "d2l-quiz-question-header-row";
     let parts: Vec<&str> = html.split(marker).collect();
     for (idx, chunk) in parts.iter().skip(1).enumerate() {
-        let number = idx + 1;
-        let points = chunk
-            .find('(')
-            .and_then(|s| {
-                let sub = &chunk[s..chunk.len().min(s + 40)];
-                let e = sub.find(')')?;
-                let inner = &sub[1..e];
-                if inner.contains("point") {
-                    Some(inner.to_owned())
+        // Header scope ends before the prompt HTML block or answer fieldset
+        let header_end = [
+            chunk.find("<d2l-html-block"),
+            chunk.find("<fieldset"),
+            Some(chunk.len().min(1200)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(chunk.len());
+        let header_scope = &chunk[..header_end];
+
+        let number = extract_question_number(header_scope, idx + 1);
+        let is_retake = is_retake_header(header_scope);
+        let points = {
+            let header_plain = strip_tags_spaced(header_scope);
+            let mut found = String::new();
+            let mut rest = header_plain.as_str();
+            while let Some(s) = rest.find('(') {
+                let sub = &rest[s + 1..];
+                if let Some(e) = sub.find(')') {
+                    let inner = sub[..e].trim();
+                    if inner.to_ascii_lowercase().contains("point") {
+                        found = inner.to_owned();
+                        break;
+                    }
+                    rest = &sub[e + 1..];
                 } else {
-                    None
+                    break;
                 }
-            })
-            .unwrap_or_default();
+            }
+            found
+        };
 
         let object_id = chunk
             .find("d2l-quiz-question-object-id")
@@ -1067,10 +1326,21 @@ pub fn parse_quiz_page_html(
                 text_answer,
                 saved,
                 flagged: false,
+                is_retake,
                 eliminated: HashSet::new(),
             });
         }
     }
+
+    let retake_incorrect_only = questions.iter().any(|q| q.is_retake);
+    let nav_slots = questions
+        .iter()
+        .enumerate()
+        .map(|(ix, q)| QuizNavSlot {
+            number: q.number,
+            question_ix: Some(ix),
+        })
+        .collect();
 
     QuizPageData {
         course_id,
@@ -1079,6 +1349,8 @@ pub fn parse_quiz_page_html(
         page,
         total_pages: page.max(1),
         questions,
+        nav_slots,
+        retake_incorrect_only,
         hidden_fields,
         xsrf_token,
         hit_code_seed,
@@ -1230,7 +1502,10 @@ pub fn parse_attempt_result_html(
     let marker = "updated-submission-question-header";
     let parts: Vec<&str> = html.split(marker).collect();
     for (idx, chunk) in parts.iter().skip(1).enumerate() {
-        let number = idx + 1;
+        let header_end = chunk
+            .find("<d2l-html-block")
+            .unwrap_or_else(|| chunk.len().min(600));
+        let number = extract_question_number(&chunk[..header_end], idx + 1);
         let score = chunk
             .find("dlay_r")
             .and_then(|p| {
@@ -1513,5 +1788,63 @@ mod tests {
         assert_eq!(res.questions[0].prompt, "Calculate 101 x 1000");
         assert_eq!(res.questions[0].answers, vec!["101000"]);
         assert_eq!(res.questions[0].correct, Some(true));
+    }
+
+    #[test]
+    fn parses_retake_incorrect_summary_page_and_sidebar_slots() {
+        let summary_html = r#"
+            <h3>Retake Incorrect Questions Only</h3>
+            <p>You can only answer questions that were answered incorrectly on previous attempts.</p>
+            <div>Questions to answer &ndash; 1</div>
+        "#;
+        assert_eq!(parse_summary_retake_info(summary_html), (true, Some(1)));
+        assert_eq!(
+            parse_summary_retake_info("<h3>Attempts</h3><p>Allowed - 3</p>"),
+            (false, None)
+        );
+
+        let retake_page_html = r#"
+            <input type="hidden" name="d2l_referrer" value="tok_retake" />
+            <div class="d2l-quiz-question-header-row">
+                <h2><strong>Question 15</strong> <span>(2 points)</span> <span>Retake question</span></h2>
+                <div class="d2l-quiz-question-autosave-is-saved"><input type="hidden" value="True" /></div>
+                <div class="d2l-quiz-question-object-id"><input type="hidden" value="99915" /></div>
+                <d2l-html-block html="&lt;p>The nested loop in Question 12 is run with n = 3. How many lines does it print?&lt;/p>"></d2l-html-block>
+                <fieldset>
+                    <input type="radio" name="tAtom15_1" value="o27" checked="checked" />
+                    <d2l-html-block html="&lt;p>27&lt;/p>"></d2l-html-block>
+                    <input type="radio" name="tAtom15_1" value="o9" />
+                    <d2l-html-block html="&lt;p>9&lt;/p>"></d2l-html-block>
+                </fieldset>
+            </div>
+        "#;
+        let data = parse_quiz_page_html(retake_page_html, 10, 20, 30, 1);
+        assert!(data.retake_incorrect_only);
+        assert_eq!(data.questions.len(), 1);
+        assert_eq!(data.questions[0].number, 15);
+        assert_eq!(data.questions[0].points, "2 points");
+        assert!(data.questions[0].is_retake);
+        assert!(data.questions[0].saved);
+
+        let mut info_html = String::from("<script>var x = 999;</script><h2>Page 1:</h2><ul>");
+        for n in 1..=30 {
+            if n == 15 {
+                info_html.push_str(&format!(
+                    "<li><a href=\"#q15\">{n}</a><d2l-icon icon=\"tier1:check\"></d2l-icon></li>"
+                ));
+            } else {
+                info_html.push_str(&format!(
+                    "<li><span>{n}</span><d2l-icon icon=\"tier1:lock-closed\"></d2l-icon></li>"
+                ));
+            }
+        }
+        info_html.push_str("</ul>");
+
+        let slots = parse_info_page_slots(&info_html, 1, &data.questions);
+        assert_eq!(slots.len(), 30);
+        assert_eq!(slots[0], QuizNavSlot { number: 1, question_ix: None });
+        assert_eq!(slots[14], QuizNavSlot { number: 15, question_ix: Some(0) });
+        assert_eq!(slots[29], QuizNavSlot { number: 30, question_ix: None });
+        assert_eq!(slots.iter().filter(|s| s.question_ix.is_none()).count(), 29);
     }
 }

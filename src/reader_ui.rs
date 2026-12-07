@@ -564,27 +564,49 @@ impl RustZone {
                 )
                 .child(glass_capsule(actions))
         } else {
+            let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
+            let mut title_block = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(topic.title.as_str())
+                        .font(font_ui(13.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .truncate(),
+                );
+            if let Some(sub) = course_sub {
+                title_block = title_block.child(
+                    text(sub)
+                        .font(font_ui(11.0, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                );
+            }
+
             row()
                 .key("reader/toolbar")
                 .w_full()
-                .px(20.0)
-                .py(10.0)
+                .h(52.0)
+                .px(16.0)
                 .items_center()
                 .justify_between()
-                .fill(rgb(p.panel))
+                .gap(12.0)
+                .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .window_drag()
+                .motion(motion::SNAPPY)
                 .child(
                     row()
                         .items_center()
-                        .gap(8.0)
+                        .gap(10.0)
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            text(topic.title.as_str())
-                                .font(font_ui(14.5, 600.0))
-                                .color(rgb(p.foreground))
-                                .truncate(),
-                        ),
+                            icon_button("reader/back", "back", "Back (Esc)")
+                                .on_press(|s: &mut RustZone| s.navigate_back()),
+                        )
+                        .child(title_block),
                 )
                 .child(actions)
         };

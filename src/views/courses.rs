@@ -52,6 +52,13 @@ fn first_weekday_mon0(year: i32, month: u32) -> u32 {
     (sun0 + 6) % 7
 }
 
+fn add_months(year: i32, month: u32, offset: i32) -> (i32, u32) {
+    let total = year * 12 + (month as i32 - 1) + offset;
+    let y = total.div_euclid(12);
+    let m = (total.rem_euclid(12) + 1) as u32;
+    (y, m)
+}
+
 fn month_name(m: u32) -> &'static str {
     match m {
         1 => "January",
@@ -551,15 +558,37 @@ impl RustZone {
         recent_graded: &[(u64, String, Deadline)],
     ) -> El {
         let p = palette();
-        let (year, month, today) = today_local_ymd();
+        let (today_y, today_m, today_d) = today_local_ymd();
+        let (year, month) = add_months(today_y, today_m, self.cal_month_offset);
         let total_days = days_in_month(year, month);
         let offset = first_weekday_mon0(year, month);
         let month_prefix = format!("{year:04}-{month:02}-");
 
-        let mut day_events: HashMap<u32, (u32, Vec<String>)> = HashMap::new();
+        let deadline_color = |d: &Deadline| -> u32 {
+            let is_sub = d.submitted == Some(true) || d.score.is_some();
+            if is_sub {
+                p.green
+            } else if d.urgency(now) == DeadlineUrgency::Overdue {
+                if d.submitted == Some(false) {
+                    p.red
+                } else {
+                    p.muted
+                }
+            } else if d.urgency(now) == DeadlineUrgency::DueSoon {
+                p.yellow
+            } else {
+                p.accent
+            }
+        };
+
+        // Map day -> list of (course_id, course_name, deadline, color) for the displayed month
+        let mut day_events: HashMap<u32, Vec<(u64, String, Deadline, u32)>> = HashMap::new();
+        let mut month_deadlines: Vec<(u64, String, Deadline)> = Vec::new();
         for (cid, list) in &self.deadlines_cache {
-            let course = self.courses.iter().find(|c| c.id == *cid);
-            if course.is_none_or(|c| c.year().is_none()) {
+            let Some(course) = self.courses.iter().find(|c| c.id == *cid) else {
+                continue;
+            };
+            if course.year().is_none() {
                 continue;
             }
             for d in list {
@@ -573,27 +602,24 @@ impl RustZone {
                 let Ok(day) = local[8..10].parse::<u32>() else {
                     continue;
                 };
-                let is_sub = d.submitted == Some(true) || d.score.is_some();
-                let color = if is_sub {
-                    p.green
-                } else if d.urgency(now) == DeadlineUrgency::Overdue {
-                    if d.submitted == Some(false) {
-                        p.red
-                    } else {
-                        p.muted
-                    }
-                } else if d.urgency(now) == DeadlineUrgency::DueSoon {
-                    p.yellow
-                } else {
-                    p.accent
-                };
-                let entry = day_events.entry(day).or_insert((color, Vec::new()));
-                if color == p.red || color == p.yellow {
-                    entry.0 = color;
-                }
-                entry.1.push(d.title.clone());
+                let color = deadline_color(d);
+                day_events.entry(day).or_default().push((
+                    *cid,
+                    course.name.clone(),
+                    d.clone(),
+                    color,
+                ));
+                month_deadlines.push((*cid, course.name.clone(), d.clone()));
             }
         }
+        for items in day_events.values_mut() {
+            items.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
+        }
+        month_deadlines.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
+
+        let selected_day_in_month = self
+            .cal_selected_day
+            .and_then(|(sy, sm, sd)| (sy == year && sm == month).then_some(sd));
 
         let mut cal_grid = col().w_full().gap(4.0);
         let mut dow_row = row().w_full().gap(4.0);
@@ -619,57 +645,359 @@ impl RustZone {
             for col_i in 0..7 {
                 let idx = w * 7 + col_i;
                 if idx < offset || idx >= offset + total_days {
-                    week_row = week_row.child(el().grow(1.0).min_w(0.0).h(32.0));
+                    week_row = week_row.child(el().grow(1.0).min_w(0.0).h(34.0));
                 } else {
                     let day = idx - offset + 1;
-                    let is_today = day == today;
-                    let ev = day_events.get(&day);
-                    let mut cell = col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(32.0)
-                        .center()
-                        .gap(2.0)
-                        .radius(r_sm())
-                        .fill(if is_today {
-                            tint(p.accent, 0x2a)
-                        } else if let Some((c, _)) = ev {
-                            tint(*c, 0x12)
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .border(
-                            1.0,
-                            if is_today {
-                                rgb(p.accent)
-                            } else {
-                                Color::TRANSPARENT
-                            },
-                        )
-                        .child(
-                            text(format!("{day}"))
-                                .font(font_ui(11.5, if is_today { 700.0 } else { 500.0 }))
-                                .color(if is_today {
-                                    rgb(p.accent)
-                                } else {
-                                    rgb(p.foreground)
-                                }),
-                        );
-                    if let Some((dot_color, titles)) = ev {
-                        cell = cell
-                            .help(titles.join("\n"))
-                            .child(el().size(4.0, 4.0).radius(2.0).fill(rgb(*dot_color)));
+                    let is_today = year == today_y && month == today_m && day == today_d;
+                    let is_selected = selected_day_in_month == Some(day);
+                    let evs = day_events.get(&day);
+
+                    let primary_color = evs.and_then(|list| {
+                        list.iter()
+                            .map(|e| e.3)
+                            .find(|&c| c == p.red)
+                            .or_else(|| list.iter().map(|e| e.3).find(|&c| c == p.yellow))
+                            .or_else(|| list.first().map(|e| e.3))
+                    });
+
+                    let cell_fill = if is_selected {
+                        rgb(p.accent)
+                    } else if is_today {
+                        tint(p.accent, 0x24)
+                    } else if let Some(c) = primary_color {
+                        tint(c, 0x16)
                     } else {
-                        cell = cell.child(el().size(4.0, 4.0));
+                        Color::TRANSPARENT
+                    };
+                    let cell_hover = if is_selected {
+                        rgb(p.accent)
+                    } else if is_today {
+                        tint(p.accent, 0x34)
+                    } else if let Some(c) = primary_color {
+                        tint(c, 0x28)
+                    } else {
+                        rgb(p.raised)
+                    };
+                    let cell_border = if is_selected || is_today {
+                        rgb(p.accent)
+                    } else if let Some(c) = primary_color {
+                        tint(c, 0x33)
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    let num_color = if is_selected {
+                        contrast_text(p.accent)
+                    } else if is_today {
+                        rgb(p.accent)
+                    } else {
+                        rgb(p.foreground)
+                    };
+
+                    let mut dots_row = row().h(4.0).items_center().justify_center().gap(2.5);
+                    if let Some(list) = evs {
+                        for (_, _, _, c) in list.iter().take(3) {
+                            let dot_c = if is_selected {
+                                contrast_text(p.accent)
+                            } else {
+                                rgb(*c)
+                            };
+                            dots_row = dots_row.child(el().size(4.0, 4.0).radius(2.0).fill(dot_c));
+                        }
                     }
+
+                    let tip = if let Some(list) = evs {
+                        list.iter()
+                            .map(|(_, _, d, _)| d.title.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        format!("{day} {}", month_name(month))
+                    };
+
+                    let cell = motion::interactive(
+                        col()
+                            .key(format!("dash/cal-day/{year}-{month}-{day}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(34.0)
+                            .center()
+                            .gap(2.0)
+                            .radius(r_sm())
+                            .continuous_corners()
+                            .fill(cell_fill)
+                            .hover_fill(cell_hover)
+                            .border(if is_selected { 1.5 } else { 1.0 }, cell_border)
+                            .motion(motion::SNAPPY)
+                            .cursor(Cursor::Pointer)
+                            .help(tip)
+                            .on_press(move |s: &mut RustZone| {
+                                if s.cal_selected_day == Some((year, month, day)) {
+                                    s.cal_selected_day = None;
+                                } else {
+                                    s.cal_selected_day = Some((year, month, day));
+                                }
+                            })
+                            .child(
+                                text(format!("{day}"))
+                                    .font(font_ui(
+                                        11.5,
+                                        if is_selected || is_today { 700.0 } else { 500.0 },
+                                    ))
+                                    .color(num_color),
+                            )
+                            .child(dots_row),
+                    );
                     week_row = week_row.child(cell);
                 }
             }
             cal_grid = cal_grid.child(week_row);
         }
 
+        // Helper to build a clickable deadline row
+        let make_dl_row = |key: String, cid: u64, cname: &str, d: &Deadline, show_date: bool| {
+            let is_sub = d.submitted == Some(true) || d.score.is_some();
+            let color = if is_sub {
+                p.green
+            } else if d.urgency(now) == DeadlineUrgency::Overdue {
+                p.red
+            } else if d.urgency(now) == DeadlineUrgency::DueSoon {
+                p.yellow
+            } else {
+                p.blue
+            };
+            let folder_id = (d.kind == DeadlineKind::Assignment).then_some(d.id);
+            let quiz_id = (d.kind == DeadlineKind::Quiz).then_some(d.id);
+            let due_txt = d
+                .due_date
+                .as_deref()
+                .map(format_compact_due)
+                .unwrap_or_default();
+            let time_only = d
+                .due_date
+                .as_deref()
+                .map(format_iso_short)
+                .and_then(|s| (s.len() >= 16).then(|| s[11..16].to_owned()))
+                .unwrap_or_else(|| due_txt.clone());
+            let cd = d
+                .due_date
+                .as_deref()
+                .and_then(|iso| format_relative_countdown(iso, now));
+            let short_score = d
+                .score
+                .as_deref()
+                .map(|sc| sc.split(" (").next().unwrap_or(sc).to_owned());
+
+            let subtitle = if show_date {
+                text(due_txt.clone())
+                    .font(font_ui(10.5, 400.0))
+                    .color(rgb(p.muted))
+                    .truncate()
+            } else {
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(cname.to_owned())
+                            .font(font_ui(10.5, 500.0))
+                            .color(rgb(p.muted))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(time_only)
+                            .font(font_ui(10.5, 400.0))
+                            .color(tint(p.muted, 0xcc)),
+                    )
+            };
+
+            let right_badge = if let Some(sc) = short_score {
+                row()
+                    .px(7.0)
+                    .py(2.0)
+                    .items_center()
+                    .gap(4.0)
+                    .radius(r_pill())
+                    .fill(tint(p.green, 0x22))
+                    .child(icon("award", 11.0, rgb(p.green)))
+                    .child(
+                        text(sc)
+                            .font(font_ui(11.0, 600.0))
+                            .color(rgb(p.green)),
+                    )
+            } else if is_sub {
+                el().size(22.0, 22.0)
+                    .center()
+                    .radius(r_pill())
+                    .fill(tint(p.green, 0x20))
+                    .help("Submitted")
+                    .child(icon("upload", 11.5, rgb(p.green)))
+            } else {
+                pill(
+                    cd.unwrap_or_else(|| {
+                        if d.urgency(now) == DeadlineUrgency::Overdue {
+                            "Overdue".into()
+                        } else {
+                            "Soon".into()
+                        }
+                    }),
+                    color,
+                )
+            };
+
+            motion::interactive(
+                row()
+                    .key(key)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .radius(r_sm())
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .help(format!("{cname} ({due_txt})"))
+                    .on_press(move |s: &mut RustZone| {
+                        if let Some(fid) = folder_id {
+                            s.open_assignment(cid, fid, None);
+                        } else if let Some(qid) = quiz_id {
+                            s.open_quiz(cid, qid);
+                        }
+                    })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(d.title.as_str())
+                                    .font(font_ui(12.0, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .truncate(),
+                            )
+                            .child(subtitle),
+                    )
+                    .child(right_badge),
+            )
+        };
+
         let mut list_col = col().w_full().gap(4.0);
-        if upcoming_deadlines.is_empty() && recent_graded.is_empty() {
+        if let Some((sy, sm, sd)) = self.cal_selected_day {
+            // Selected-day detail view
+            let is_sel_today = sy == today_y && sm == today_m && sd == today_d;
+            let day_label = format!("{sd} {}", month_name(sm));
+            let sel_hdr = row()
+                .w_full()
+                .px(4.0)
+                .pb(4.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(day_label.clone())
+                                .font(font_ui(12.0, 700.0))
+                                .color(rgb(p.foreground)),
+                        )
+                        .child(if is_sel_today {
+                            pill("Today", p.accent)
+                        } else {
+                            el()
+                        }),
+                )
+                .child(
+                    icon_button("dash/cal-clear-day", "close", "Show overview")
+                        .on_press(|s: &mut RustZone| s.cal_selected_day = None),
+                );
+            list_col = list_col.child(sel_hdr);
+
+            let selected_items: Vec<(u64, String, Deadline)> = if sy == year && sm == month {
+                day_events
+                    .get(&sd)
+                    .map(|v| {
+                        v.iter()
+                            .map(|(cid, cname, d, _)| (*cid, cname.clone(), d.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                let prefix = format!("{sy:04}-{sm:02}-{sd:02}");
+                let mut found = Vec::new();
+                for (cid, list) in &self.deadlines_cache {
+                    let Some(course) = self.courses.iter().find(|c| c.id == *cid) else {
+                        continue;
+                    };
+                    if course.year().is_none() {
+                        continue;
+                    }
+                    for d in list {
+                        if d.due_date
+                            .as_deref()
+                            .is_some_and(|iso| format_iso_short(iso).starts_with(&prefix))
+                        {
+                            found.push((*cid, course.name.clone(), d.clone()));
+                        }
+                    }
+                }
+                found.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
+                found
+            };
+
+            if selected_items.is_empty() {
+                list_col = list_col.child(
+                    row()
+                        .w_full()
+                        .px(4.0)
+                        .py(8.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon("check", 13.5, rgb(p.muted)))
+                        .child(caption(format!("Nothing due on {day_label}"))),
+                );
+            } else {
+                for (ix, (cid, cname, d)) in selected_items.iter().enumerate() {
+                    list_col = list_col.child(make_dl_row(
+                        format!("dash/cal-sel/{sy}-{sm}-{sd}/{ix}"),
+                        *cid,
+                        cname,
+                        d,
+                        false,
+                    ));
+                }
+            }
+        } else if self.cal_month_offset != 0 {
+            // Browsing another month without a specific day selected: show that month's deadlines
+            if month_deadlines.is_empty() {
+                list_col = list_col.child(
+                    row()
+                        .w_full()
+                        .px(4.0)
+                        .py(8.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon("calendar", 13.5, rgb(p.muted)))
+                        .child(caption(format!(
+                            "No deadlines in {} {year}",
+                            month_name(month)
+                        ))),
+                );
+            } else {
+                for (ix, (cid, cname, d)) in month_deadlines.iter().take(6).enumerate() {
+                    list_col = list_col.child(make_dl_row(
+                        format!("dash/cal-mo/{year}-{month}/{ix}"),
+                        *cid,
+                        cname,
+                        d,
+                        true,
+                    ));
+                }
+            }
+        } else if upcoming_deadlines.is_empty() && recent_graded.is_empty() {
             list_col = list_col.child(
                 row()
                     .w_full()
@@ -681,81 +1009,12 @@ impl RustZone {
             );
         } else {
             for (ix, (cid, cname, d)) in upcoming_deadlines.iter().take(3).enumerate() {
-                let is_sub = d.submitted == Some(true) || d.score.is_some();
-                let color = if is_sub {
-                    p.green
-                } else if d.urgency(now) == DeadlineUrgency::DueSoon {
-                    p.yellow
-                } else {
-                    p.blue
-                };
-                let folder_id = (d.kind == DeadlineKind::Assignment).then_some(d.id);
-                let quiz_id = (d.kind == DeadlineKind::Quiz).then_some(d.id);
-                let cid = *cid;
-                let due_txt = d
-                    .due_date
-                    .as_deref()
-                    .map(format_compact_due)
-                    .unwrap_or_default();
-                let cd = d
-                    .due_date
-                    .as_deref()
-                    .and_then(|iso| format_relative_countdown(iso, now));
-
-                list_col = list_col.child(motion::interactive(
-                    row()
-                        .key(format!("dash/cal-dl/{ix}"))
-                        .w_full()
-                        .px(8.0)
-                        .py(6.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(10.0)
-                        .radius(r_sm())
-                        .hover_fill(rgb(p.raised))
-                        .cursor(Cursor::Pointer)
-                        .help(format!("{cname} ({due_txt})"))
-                        .on_press(move |s: &mut RustZone| {
-                            if let Some(fid) = folder_id {
-                                s.open_assignment(cid, fid, None);
-                            } else if let Some(qid) = quiz_id {
-                                s.open_quiz(cid, qid);
-                            }
-                        })
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(1.0)
-                                .child(
-                                    text(d.title.as_str())
-                                        .font(font_ui(12.0, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(due_txt)
-                                        .font(font_ui(10.5, 400.0))
-                                        .color(rgb(p.muted))
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w(60.0)
-                                .items_center()
-                                .justify_end()
-                                .child(if is_sub {
-                                    el().size(22.0, 22.0)
-                                        .center()
-                                        .radius(r_pill())
-                                        .fill(tint(p.green, 0x20))
-                                        .help("Submitted")
-                                        .child(icon("upload", 11.5, rgb(p.green)))
-                                } else {
-                                    pill(cd.unwrap_or_else(|| "Soon".into()), color)
-                                }),
-                        ),
+                list_col = list_col.child(make_dl_row(
+                    format!("dash/cal-dl/{ix}"),
+                    *cid,
+                    cname,
+                    d,
+                    true,
                 ));
             }
             if !recent_graded.is_empty() {
@@ -815,6 +1074,43 @@ impl RustZone {
             }
         }
 
+        let mut nav_controls = row().items_center().gap(2.0);
+        if self.cal_month_offset != 0 {
+            nav_controls = nav_controls.child(motion::interactive(
+                el().key("dash/cal-today")
+                    .px(8.0)
+                    .py(3.0)
+                    .mr(4.0)
+                    .radius(r_pill())
+                    .fill(tint(p.accent, 0x1c))
+                    .hover_fill(tint(p.accent, 0x2e))
+                    .cursor(Cursor::Pointer)
+                    .help("Jump to current month")
+                    .on_press(|s: &mut RustZone| {
+                        s.cal_month_offset = 0;
+                        s.cal_selected_day = None;
+                    })
+                    .child(
+                        text("Today")
+                            .font(font_ui(11.0, 600.0))
+                            .color(rgb(p.accent)),
+                    ),
+            ));
+        }
+        nav_controls = nav_controls
+            .child(
+                icon_button("dash/cal-prev", "chevron-left", "Previous month")
+                    .on_press(|s: &mut RustZone| s.cal_month_offset -= 1),
+            )
+            .child(
+                icon_button("dash/cal-next", "chevron", "Next month")
+                    .on_press(|s: &mut RustZone| s.cal_month_offset += 1),
+            )
+            .child(
+                icon_button("dash/all-deadlines", "list", "View all deadlines")
+                    .on_press(|s: &mut RustZone| s.set_view(View::Deadlines)),
+            );
+
         col()
             .w_full()
             .padding(20.0)
@@ -828,21 +1124,29 @@ impl RustZone {
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .gap(8.0)
                     .child(
-                        row()
-                            .items_center()
-                            .gap(7.0)
-                            .child(icon("calendar", 14.5, rgb(p.accent)))
-                            .child(
-                                text(format!("{} {year}", month_name(month)))
-                                    .font(font_ui(13.5, 700.0))
-                                    .color(rgb(p.foreground)),
-                            ),
+                        motion::interactive(
+                            row()
+                                .key("dash/cal-title")
+                                .items_center()
+                                .gap(7.0)
+                                .px(4.0)
+                                .py(2.0)
+                                .radius(r_sm())
+                                .hover_fill(rgb(p.raised))
+                                .cursor(Cursor::Pointer)
+                                .help("View all deadlines")
+                                .on_press(|s: &mut RustZone| s.set_view(View::Deadlines))
+                                .child(icon("calendar", 14.5, rgb(p.accent)))
+                                .child(
+                                    text(format!("{} {year}", month_name(month)))
+                                        .font(font_ui(13.5, 700.0))
+                                        .color(rgb(p.foreground)),
+                                ),
+                        ),
                     )
-                    .child(
-                        icon_button("dash/all-deadlines", "chevron", "View all deadlines")
-                            .on_press(|s: &mut RustZone| s.set_view(View::Deadlines)),
-                    ),
+                    .child(nav_controls),
             )
             .child(cal_grid)
             .child(h_divider())
@@ -862,89 +1166,119 @@ impl RustZone {
             .filter(|c| c.year().is_some())
             .collect();
 
-        // Upcoming deadlines & recently graded
-        let mut upcoming_deadlines: Vec<(u64, String, Deadline)> = Vec::new();
-        let mut recent_graded: Vec<(u64, String, Deadline)> = Vec::new();
-        for (cid, list) in &self.deadlines_cache {
-            let course = self.courses.iter().find(|c| c.id == *cid);
-            if course.is_none_or(|c| c.year().is_none()) {
-                continue;
-            }
-            let cname = course
-                .map(|c| c.title().to_owned())
-                .unwrap_or_else(|| format!("Course {cid}"));
-            for d in list {
-                let urg = d.urgency(now);
-                if urg != DeadlineUrgency::Overdue && urg != DeadlineUrgency::NoDueDate {
-                    upcoming_deadlines.push((*cid, cname.clone(), d.clone()));
-                } else if d.score.is_some() {
-                    recent_graded.push((*cid, cname.clone(), d.clone()));
-                }
-            }
-        }
-        upcoming_deadlines.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
-        recent_graded.sort_by(|a, b| b.2.due_date.cmp(&a.2.due_date));
-
-        // Recently uploaded files across visible courses (only compute when tab 0 is active,
-        // and borrow while sorting so we only clone the top 7 items).
-        let recent_uploads: Vec<(u64, String, Arc<Topic>)> = if self.dashboard_files_tab == 0 {
-            fn collect_refs<'a>(mods: &'a [Module], out: &mut Vec<&'a Topic>) {
-                for m in mods {
-                    for t in &m.topics {
-                        if t.file() && t.last_modified_date.is_some() {
-                            out.push(t);
+        // Reuse cached sorted deadlines, recent uploads, pinned files, and announcements
+        // unless underlying course data or the minute bucket changed.
+        let minute_bucket = now / 60;
+        let derived: Arc<crate::DashboardDerived> = {
+            let cached = self.dashboard_cache.borrow();
+            if let Some(d) = cached.as_ref()
+                && d.rev == self.data_rev
+                && d.minute == minute_bucket
+                && d.files_tab == self.dashboard_files_tab
+                && d.pinned_files.len() == self.state.pinned_topics.len()
+            {
+                Arc::clone(d)
+            } else {
+                drop(cached);
+                let mut upcoming_deadlines: Vec<(u64, String, Deadline)> = Vec::new();
+                let mut recent_graded: Vec<(u64, String, Deadline)> = Vec::new();
+                for (cid, list) in &self.deadlines_cache {
+                    let course = self.courses.iter().find(|c| c.id == *cid);
+                    if course.is_none_or(|c| c.year().is_none()) {
+                        continue;
+                    }
+                    let cname = course
+                        .map(|c| c.title().to_owned())
+                        .unwrap_or_else(|| format!("Course {cid}"));
+                    for d in list {
+                        let urg = d.urgency(now);
+                        if urg != DeadlineUrgency::Overdue && urg != DeadlineUrgency::NoDueDate {
+                            upcoming_deadlines.push((*cid, cname.clone(), d.clone()));
+                        } else if d.score.is_some() {
+                            recent_graded.push((*cid, cname.clone(), d.clone()));
                         }
                     }
-                    collect_refs(&m.modules, out);
                 }
-            }
-            let mut refs: Vec<(u64, &str, &Topic)> = Vec::new();
-            for c in &self.visible_courses_cache {
-                if let Some(toc) = self.content_cache.get(&c.id) {
-                    let mut topics = Vec::new();
-                    collect_refs(&toc.modules, &mut topics);
-                    for t in topics {
-                        refs.push((c.id, c.title(), t));
+                upcoming_deadlines.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
+                recent_graded.sort_by(|a, b| b.2.due_date.cmp(&a.2.due_date));
+
+                let recent_uploads: Vec<(u64, String, Arc<Topic>)> = if self.dashboard_files_tab == 0
+                {
+                    fn collect_refs<'a>(mods: &'a [Module], out: &mut Vec<&'a Topic>) {
+                        for m in mods {
+                            for t in &m.topics {
+                                if t.file() && t.last_modified_date.is_some() {
+                                    out.push(t);
+                                }
+                            }
+                            collect_refs(&m.modules, out);
+                        }
+                    }
+                    let mut refs: Vec<(u64, &str, &Topic)> = Vec::new();
+                    for c in &self.visible_courses_cache {
+                        if let Some(toc) = self.content_cache.get(&c.id) {
+                            let mut topics = Vec::new();
+                            collect_refs(&toc.modules, &mut topics);
+                            for t in topics {
+                                refs.push((c.id, c.title(), t));
+                            }
+                        }
+                    }
+                    refs.sort_by(|a, b| b.2.last_modified_date.cmp(&a.2.last_modified_date));
+                    refs.into_iter()
+                        .take(7)
+                        .map(|(cid, cname, t)| (cid, cname.to_owned(), Arc::new(t.clone())))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                let mut pinned_files: Vec<(u64, String, Arc<Topic>)> = Vec::new();
+                if self.dashboard_files_tab == 1 {
+                    for &(cid, tid) in &self.state.pinned_topics {
+                        if let Some(toc) = self.content_cache.get(&cid)
+                            && let Some(t) = toc.modules.iter().find_map(|m| m.find_topic(tid))
+                        {
+                            let cname = self
+                                .courses
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .map(|c| c.title().to_owned())
+                                .unwrap_or_default();
+                            pinned_files.push((cid, cname, Arc::new(t.clone())));
+                        }
                     }
                 }
+
+                let mut recent_news: Vec<(u64, String, crate::api::NewsItem)> = Vec::new();
+                for c in &active_courses {
+                    if let Some(list) = self.news_cache.get(&c.id) {
+                        for item in list {
+                            recent_news.push((c.id, c.title().to_owned(), item.clone()));
+                        }
+                    }
+                }
+                recent_news.sort_by(|a, b| b.2.start_date.cmp(&a.2.start_date));
+
+                let fresh = Arc::new(crate::DashboardDerived {
+                    rev: self.data_rev,
+                    minute: minute_bucket,
+                    files_tab: self.dashboard_files_tab,
+                    upcoming_deadlines,
+                    recent_graded,
+                    recent_uploads,
+                    pinned_files,
+                    recent_news,
+                });
+                *self.dashboard_cache.borrow_mut() = Some(Arc::clone(&fresh));
+                fresh
             }
-            refs.sort_by(|a, b| b.2.last_modified_date.cmp(&a.2.last_modified_date));
-            refs.into_iter()
-                .take(7)
-                .map(|(cid, cname, t)| (cid, cname.to_owned(), Arc::new(t.clone())))
-                .collect()
-        } else {
-            Vec::new()
         };
-
-        // Pinned files (only compute when tab 1 is active)
-        let mut pinned_files: Vec<(u64, String, Arc<Topic>)> = Vec::new();
-        if self.dashboard_files_tab == 1 {
-            for &(cid, tid) in &self.state.pinned_topics {
-                if let Some(toc) = self.content_cache.get(&cid)
-                    && let Some(t) = toc.modules.iter().find_map(|m| m.find_topic(tid))
-                {
-                    let cname = self
-                        .courses
-                        .iter()
-                        .find(|c| c.id == cid)
-                        .map(|c| c.title().to_owned())
-                        .unwrap_or_default();
-                    pinned_files.push((cid, cname, Arc::new(t.clone())));
-                }
-            }
-        }
-
-        // Recent announcements
-        let mut recent_news: Vec<(u64, String, crate::api::NewsItem)> = Vec::new();
-        for c in &active_courses {
-            if let Some(list) = self.news_cache.get(&c.id) {
-                for item in list {
-                    recent_news.push((c.id, c.title().to_owned(), item.clone()));
-                }
-            }
-        }
-        recent_news.sort_by(|a, b| b.2.start_date.cmp(&a.2.start_date));
+        let upcoming_deadlines = &derived.upcoming_deadlines;
+        let recent_graded = &derived.recent_graded;
+        let recent_uploads = &derived.recent_uploads;
+        let pinned_files = &derived.pinned_files;
+        let recent_news = &derived.recent_news;
 
         // ── Courses section ──────────────────────────────────────────────────
         let mut years: Vec<u32> = self.courses.iter().filter_map(Course::year).collect();

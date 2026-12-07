@@ -867,18 +867,24 @@ impl RustZone {
             .child(top_bar)
             .child(animated_step);
 
-        el().key("modal/onboarding")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .px(16.0)
-            .py(16.0)
-            .fill(Color::BLACK.alpha(0.58))
-            .backdrop_blur(10.0)
-            .center()
-            .transition(motion::backdrop_transition())
-            .transition_motion(motion::SNAPPY, motion::SNAPPY)
-            .modal(true, |_: &mut RustZone| {})
-            .child(card)
+        crate::ui::adaptive_backdrop_blur(
+            el().key("modal/onboarding")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .px(16.0)
+                .py(16.0)
+                .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
+                    0.70
+                } else {
+                    0.58
+                })),
+            10.0,
+        )
+        .center()
+        .transition(motion::backdrop_transition())
+        .transition_motion(motion::SNAPPY, motion::SNAPPY)
+        .modal(true, |_: &mut RustZone| {})
+        .child(card)
     }
 }

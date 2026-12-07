@@ -133,8 +133,8 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         return PdfRendererHelper.inspectAspects(path)
     }
 
-    /** Renders a single PDF page to `[width_u32_le, height_u32_le, rgba...]`. */
-    fun renderPdfPage(path: String, pageIndex: Int, targetWidthPx: Int): ByteArray? {
+    /** Renders a single PDF page to a direct ByteBuffer `[width_u32_le, height_u32_le, rgba...]`. */
+    fun renderPdfPage(path: String, pageIndex: Int, targetWidthPx: Int): java.nio.ByteBuffer? {
         return PdfRendererHelper.renderPage(path, pageIndex, targetWidthPx)
     }
 

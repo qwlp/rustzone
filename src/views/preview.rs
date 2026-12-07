@@ -29,30 +29,54 @@ impl RustZone {
         let tid = topic.topic_id;
         let title_note = topic.title.clone();
         let local_path = prev.local_path.clone();
-        let zoom_pct = (prev.zoom * 100.0).round() as i32;
+        let zoom_pct = (prev.zoom_target * 100.0).round() as i32;
 
-        let mut zoom_tools = row().items_center().gap(4.0);
+        let mut zoom_tools = row().items_center().gap(6.0);
         if prev.pdf_path.is_some() {
-            zoom_tools = zoom_tools
+            let zoom_capsule = row()
+                .items_center()
+                .px(3.0)
+                .py(2.0)
+                .gap(2.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.background))
+                .border(1.0, divider_subtle())
                 .child(
-                    icon_button("preview/zoom-out", "minus", "Zoom out (-)")
-                        .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                            s.adjust_preview_zoom(-0.15, None, tx);
-                        }),
-                )
-                .child(
-                    button("preview/zoom-reset", format!("{zoom_pct}%")).on_press_tx(
-                        |s: &mut RustZone, tx: &mut Tx| {
-                            s.adjust_preview_zoom(0.0, None, tx);
+                    icon_button("preview/zoom-out", "minus", "Zoom out (J / -)").on_press(
+                        |s: &mut RustZone| {
+                            s.set_preview_zoom_target(1.0 / 1.18, None);
                         },
                     ),
                 )
+                .child(motion::interactive(
+                    el().key("preview/zoom-reset")
+                        .h(26.0)
+                        .min_w(52.0)
+                        .px(8.0)
+                        .center()
+                        .radius(r_sm())
+                        .hover_fill(rgb(p.raised))
+                        .cursor(Cursor::Pointer)
+                        .help("Reset zoom to 100% (0)")
+                        .on_press(|s: &mut RustZone| {
+                            s.set_preview_zoom_target(0.0, None);
+                        })
+                        .child(
+                            text(format!("{zoom_pct}%"))
+                                .font(font_mono(11.5, 600.0))
+                                .color(rgb(p.foreground)),
+                        ),
+                ))
                 .child(
-                    icon_button("preview/zoom-in", "plus", "Zoom in (+)")
-                        .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                            s.adjust_preview_zoom(0.15, None, tx);
-                        }),
-                )
+                    icon_button("preview/zoom-in", "plus", "Zoom in (K / +)").on_press(
+                        |s: &mut RustZone| {
+                            s.set_preview_zoom_target(1.18, None);
+                        },
+                    ),
+                );
+            zoom_tools = zoom_tools
+                .child(zoom_capsule)
                 .child(
                     button(
                         "preview/text-mode",
@@ -63,7 +87,8 @@ impl RustZone {
                             pr.text_mode = !pr.text_mode;
                         }
                     }),
-                );
+                )
+                .child(el().w(1.0).h(18.0).mx(2.0).fill(divider_subtle()));
         }
 
         let is_pinned = self.state.is_topic_pinned(course_id, tid);
@@ -146,8 +171,8 @@ impl RustZone {
                         .border(1.0, glass_rim)
                         .shadow(4.0, 14.0, glass_shadow)
                         .cursor(Cursor::Pointer)
-                        .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                            s.adjust_preview_zoom(0.0, None, tx);
+                        .on_press(|s: &mut RustZone| {
+                            s.set_preview_zoom_target(0.0, None);
                         })
                         .child(
                             text(format!("{zoom_pct}%"))
@@ -198,15 +223,45 @@ impl RustZone {
                 )
                 .child(right_tools)
         } else {
+            let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
+            let mut title_block = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .min_w(0.0)
+                        .child(
+                            text(topic.title.as_str())
+                                .font(font_ui(13.5, 600.0))
+                                .color(rgb(p.foreground))
+                                .truncate(),
+                        )
+                        .child(pill(prev.kind.clone(), p.accent)),
+                );
+            if let Some(sub) = course_sub {
+                title_block = title_block.child(
+                    text(sub)
+                        .font(font_ui(11.0, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                );
+            }
+
             row()
                 .key("preview/toolbar")
                 .w_full()
-                .px(20.0)
-                .py(10.0)
+                .h(52.0)
+                .px(16.0)
                 .items_center()
                 .justify_between()
-                .fill(rgb(p.panel))
+                .gap(12.0)
+                .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
+                .window_drag()
+                .motion(motion::SNAPPY)
                 .child(
                     row()
                         .items_center()
@@ -214,27 +269,16 @@ impl RustZone {
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            text(topic.title.as_str())
-                                .font(font_ui(14.5, 600.0))
-                                .color(rgb(p.foreground))
-                                .truncate(),
+                            icon_button("preview/back", "back", "Back (Esc)")
+                                .on_press(|s: &mut RustZone| s.navigate_back()),
                         )
-                        .child(pill(prev.kind.clone(), p.accent))
-                        .child(if prev.total_pages > 0 {
-                            text(format!("Page {} / {}", prev.total_pages, prev.total_pages))
-                                .min_w(96.0)
-                                .shrink_by(0.0)
-                                .font(font_ui(12.0, 500.0))
-                                .color(rgb(p.muted))
-                                .live_text(&prev.page_label)
-                        } else {
-                            el()
-                        }),
+                        .child(title_block),
                 )
                 .child(
                     row()
                         .items_center()
                         .gap(6.0)
+                        .shrink_by(0.0)
                         .child(zoom_tools)
                         .child(action_tools),
                 )
@@ -308,52 +352,50 @@ impl RustZone {
                         .child(text_col),
                 )
         } else {
-            let pad_x = if is_mobile { 10.0 } else { 24.0 };
-            let pad_y = if is_mobile { 12.0 } else { 24.0 };
-            let page_gap = if is_mobile { 12.0 } else { 18.0 };
-            let base_page_w = if viewport_w > 0.0 && (is_mobile || viewport_w < 868.0) {
-                (viewport_w - pad_x * 2.0).max(240.0)
+            let base_page_w = if viewport_w > 0.0 {
+                viewport_w.max(240.0)
             } else {
-                820.0
+                960.0
             };
-            let page_w = (base_page_w * prev.zoom).clamp(220.0, 1800.0);
-            let content_w = (page_w + pad_x * 2.0).max(viewport_w);
+            let page_w = (base_page_w * prev.zoom).max(160.0);
+            let content_w = page_w.max(viewport_w);
             let mut pages_col = col()
                 .w(content_w)
                 .items_center()
-                .px(pad_x)
-                .pt(pad_y)
-                .pb(pad_y + if is_mobile { safe_bottom + 64.0 } else { 0.0 })
-                .gap(page_gap)
+                .pb(if is_mobile { safe_bottom + 64.0 } else { 0.0 })
+                .gap(0.0)
                 .motion(rune::Spring::NONE);
 
             let mut page_bottoms = Vec::with_capacity(prev.total_pages);
-            let mut cursor_y = pad_y;
+            let mut cursor_y = 0.0f32;
             for ix in 0..prev.total_pages {
                 let aspect = prev.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
                 let page_h = (page_w * aspect).max(160.0);
-                cursor_y += page_h + page_gap;
+                cursor_y += page_h;
                 page_bottoms.push(cursor_y);
 
+                let page_sep = tint(0x000000, 0x1a);
                 if let Some(px) = prev.page_images.get(&ix) {
-                    pages_col = pages_col.child(
-                        el().key(format!("pdf-page/{ix}"))
-                            .size(page_w, page_h)
-                            .radius(r_sm())
-                            .clip_rounded(r_sm())
-                            .fill(rgb(0xffffff))
-                            .pixels_fit(px, SurfaceFit::Fit),
-                    );
+                    let mut pg = el()
+                        .key(format!("pdf-page/{ix}"))
+                        .size(page_w, page_h)
+                        .fill(rgb(0xffffff))
+                        .pixels_fit(px, SurfaceFit::Fit);
+                    if ix > 0 {
+                        pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], page_sep);
+                    }
+                    pages_col = pages_col.child(pg);
                 } else {
-                    pages_col = pages_col.child(
-                        el().key(format!("pdf-placeholder/{ix}"))
-                            .size(page_w, page_h)
-                            .radius(r_sm())
-                            .fill(rgb(p.panel))
-                            .border(1.0, divider_subtle())
-                            .center()
-                            .child(caption(format!("Rendering page {}…", ix + 1))),
-                    );
+                    let mut pg = el()
+                        .key(format!("pdf-placeholder/{ix}"))
+                        .size(page_w, page_h)
+                        .fill(rgb(p.panel))
+                        .center()
+                        .child(caption(format!("Rendering page {}…", ix + 1)));
+                    if ix > 0 {
+                        pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                    }
+                    pages_col = pages_col.child(pg);
                 }
             }
 
@@ -364,7 +406,7 @@ impl RustZone {
             let tx_msg = self.tx_msg.clone();
             let waker = self.waker.clone();
             let nav = self.navigation;
-            col()
+            let scroll_el = col()
                 .key("scroll/preview")
                 .w_full()
                 .grow(1.0)
@@ -382,11 +424,7 @@ impl RustZone {
                         .iter()
                         .position(|&b| y < b)
                         .unwrap_or(total_pages - 1);
-                    if is_mobile {
-                        page_label.set(format!("{} / {total_pages}", ix + 1));
-                    } else {
-                        page_label.set(format!("Page {} / {total_pages}", ix + 1));
-                    }
+                    page_label.set(format!("{} / {total_pages}", ix + 1));
 
                     let top_y = pos.offset[1].max(0.0);
                     let bot_y = top_y + pos.viewport[1].max(400.0);
@@ -424,79 +462,155 @@ impl RustZone {
                 })
                 .on_magnify(|s: &mut RustZone, ev: MagnifyEvent, tx: &mut Tx| {
                     if ev.delta.abs() > 0.0001 {
-                        let current = s.doc_preview.as_ref().map_or(1.0, |pr| pr.zoom);
-                        s.adjust_preview_zoom(current * ev.delta, Some((ev.x, ev.y)), tx);
+                        s.adjust_preview_zoom_immediate(1.0 + ev.delta, Some((ev.x, ev.y)), tx);
                     }
                     true
                 })
-                .on_wheel(|s: &mut RustZone, ev: WheelEvent, tx: &mut Tx| {
+                .on_wheel(|s: &mut RustZone, ev: WheelEvent, _tx: &mut Tx| {
                     if ev.mods.ctrl || ev.mods.cmd {
-                        let delta = if ev.dy > 0.0 {
-                            0.12
-                        } else if ev.dy < 0.0 {
-                            -0.12
-                        } else {
-                            0.0
-                        };
-                        if delta != 0.0 {
-                            s.adjust_preview_zoom(delta, Some((ev.x, ev.y)), tx);
+                        if ev.dy.abs() > 0.0001 {
+                            let raw = (ev.dy * 0.0045).clamp(-0.16, 0.16);
+                            let step = if raw.abs() < 0.04 {
+                                0.04 * ev.dy.signum()
+                            } else {
+                                raw
+                            };
+                            s.set_preview_zoom_target(step.exp(), Some((ev.x, ev.y)));
                         }
                         return true;
                     }
                     false
                 })
-                .child(pages_col)
+                .child(pages_col);
+
+            if prev.total_pages > 0 && viewport_w > 0.0 && viewport_h > 0.0 {
+                let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
+                let digits = prev.total_pages.to_string().len().max(1);
+                let wide_sample = format!("{} / {}", "8".repeat(digits), "8".repeat(digits));
+                let body_vp = prev
+                    .scroll_pos
+                    .lock()
+                    .ok()
+                    .map(|g| g.1)
+                    .filter(|vp| vp[0] > 0.0 && vp[1] > 0.0)
+                    .unwrap_or([
+                        viewport_w,
+                        (viewport_h - if is_mobile { safe_top + 52.0 } else { 104.0 }).max(120.0),
+                    ]);
+
+                let pill_h = if is_mobile { 34.0 } else { 38.0 };
+                let pill_w = if is_mobile {
+                    (digits as f32 * 16.0 + 44.0).max(76.0)
+                } else {
+                    (digits as f32 * 16.0 + 108.0).max(136.0)
+                };
+                let pill_left = ((body_vp[0] - pill_w) * 0.5).max(12.0);
+                let bottom_margin = if is_mobile {
+                    safe_bottom.max(10.0) + 16.0
+                } else {
+                    20.0
+                };
+                let pill_top = (body_vp[1] - pill_h - bottom_margin).max(8.0);
+
+                let floating_pill = if is_mobile {
+                    crate::ui::adaptive_backdrop_blur(
+                        el().key("preview/page-pill")
+                            .absolute(pill_left, pill_top)
+                            .size(pill_w, pill_h)
+                            .center()
+                            .radius(pill_h * 0.5)
+                            .continuous_corners(),
+                        24.0,
+                    )
+                    .fill(if cfg!(target_os = "android") {
+                        tint(p.panel, 0xE8)
+                    } else {
+                        glass_fill
+                    })
+                    .border(1.0, glass_rim)
+                    .shadow(8.0, 24.0, glass_shadow)
+                    .child(
+                        text(wide_sample)
+                            .font(font_mono(12.0, 600.0))
+                            .color(rgb(p.foreground))
+                            .align(rune::Align::Center)
+                            .live_text(&prev.page_label),
+                    )
+                } else {
+                    crate::ui::adaptive_backdrop_blur(
+                        row()
+                            .key("preview/page-pill")
+                            .absolute(pill_left, pill_top)
+                            .size(pill_w, pill_h)
+                            .px(6.0)
+                            .items_center()
+                            .justify_between()
+                            .radius(pill_h * 0.5)
+                            .continuous_corners(),
+                        22.0,
+                    )
+                    .fill(glass_fill)
+                    .border(1.0, glass_rim)
+                    .shadow(8.0, 24.0, glass_shadow)
+                        .child(
+                            motion::interactive(
+                                el().key("preview/prev-page")
+                                    .size(26.0, 26.0)
+                                    .center()
+                                    .radius(13.0)
+                                    .hover_fill(tint(p.foreground, 0x16))
+                                    .cursor(Cursor::Pointer)
+                                    .help("Previous page")
+                                    .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                                        s.step_preview_page(-1, tx);
+                                    })
+                                    .child(icon("chevron-left", 14.0, rgb(p.foreground))),
+                            ),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(0.0).center().child(
+                                text(wide_sample)
+                                    .w_full()
+                                    .font(font_mono(12.5, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .align(rune::Align::Center)
+                                    .live_text(&prev.page_label),
+                            ),
+                        )
+                        .child(
+                            motion::interactive(
+                                el().key("preview/next-page")
+                                    .size(26.0, 26.0)
+                                    .center()
+                                    .radius(13.0)
+                                    .hover_fill(tint(p.foreground, 0x16))
+                                    .cursor(Cursor::Pointer)
+                                    .help("Next page")
+                                    .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                                        s.step_preview_page(1, tx);
+                                    })
+                                    .child(icon("chevron", 14.0, rgb(p.foreground))),
+                            ),
+                        )
+                };
+
+                el().w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(scroll_el)
+                    .child(floating_pill)
+            } else {
+                scroll_el
+            }
         };
 
-        let content = col()
+        col()
             .w_full()
             .h_full()
             .grow(1.0)
             .min_h(0.0)
             .child(toolbar)
-            .child(body);
-
-        if is_mobile
-            && prev.total_pages > 0
-            && !prev.text_mode
-            && !prev.loading
-            && prev.error.is_none()
-            && viewport_w > 0.0
-            && viewport_h > 0.0
-        {
-            let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
-            let digits = prev.total_pages.to_string().len().max(1);
-            let wide_sample = format!("{} / {}", "8".repeat(digits), "8".repeat(digits));
-            let pill_w = (digits as f32 * 16.0 + 44.0).max(76.0);
-            let pill_h = 34.0;
-            let pill_left = ((viewport_w - pill_w) * 0.5).max(12.0);
-            let pill_top = (viewport_h - pill_h - safe_bottom.max(10.0) - 16.0).max(0.0);
-
-            el().w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(content)
-                .child(
-                    el().key("preview/page-pill")
-                        .absolute(pill_left, pill_top)
-                        .size(pill_w, pill_h)
-                        .center()
-                        .radius(pill_h * 0.5)
-                        .continuous_corners()
-                        .backdrop_blur(24.0)
-                        .fill(glass_fill)
-                        .border(1.0, glass_rim)
-                        .shadow(8.0, 24.0, glass_shadow)
-                        .child(
-                            text(wide_sample)
-                                .font(font_mono(12.0, 600.0))
-                                .color(rgb(p.foreground))
-                                .live_text(&prev.page_label),
-                        ),
-                )
-        } else {
-            content
-        }
+            .child(body)
     }
 
     fn render_native_workbook(&self, sheets: &[office::Sheet], active_sheet: usize) -> El {

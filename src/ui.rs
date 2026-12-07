@@ -448,3 +448,14 @@ pub fn contrast_text(bg_hex: u32) -> Color {
 pub fn scroll_spec() -> ScrollSpec {
     ScrollSpec::default()
 }
+
+/// Applies `backdrop_blur` on desktop targets while skipping it on Android, where
+/// backdrop blur disables Rune's retained-frame partial redraw and forces TBDR
+/// render-pass splits every frame.
+pub fn adaptive_backdrop_blur(node: El, radius: f32) -> El {
+    if cfg!(target_os = "android") {
+        node
+    } else {
+        node.backdrop_blur(radius)
+    }
+}
