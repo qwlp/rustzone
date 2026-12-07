@@ -512,7 +512,7 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let mut pids = Vec::new();
-        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:RUSTZONE_AUTH_NEEDLE) } | Select-Object -ExpandProperty ProcessId"#;
+        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($env:RUSTZONE_AUTH_NEEDLE, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -ExpandProperty ProcessId"#;
         if let Ok(output) = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -624,15 +624,29 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
     if !pids.is_empty() {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+            WaitForSingleObject,
         };
+        let mut wait_handles = Vec::new();
         for &pid in &pids {
             unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
                 if !handle.is_null() {
                     TerminateProcess(handle, 1);
-                    CloseHandle(handle);
+                    wait_handles.push(handle);
+                } else {
+                    let term_only = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                    if !term_only.is_null() {
+                        TerminateProcess(term_only, 1);
+                        CloseHandle(term_only);
+                    }
                 }
+            }
+        }
+        for handle in wait_handles {
+            unsafe {
+                WaitForSingleObject(handle, 1500);
+                CloseHandle(handle);
             }
         }
         std::thread::sleep(Duration::from_millis(150));
@@ -680,13 +694,99 @@ struct BrowserGuard {
     child: Child,
     port: u16,
     profile: PathBuf,
+    remove_profile_on_drop: bool,
 }
 
 impl Drop for BrowserGuard {
     fn drop(&mut self) {
         shutdown_browser(&mut self.child, self.port);
         cleanup_stale_auth_browsers(&self.profile);
+        if self.remove_profile_on_drop {
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
     }
+}
+
+/// Chromium `RESULT_CODE_PROFILE_IN_USE`: another browser process is still holding `--user-data-dir`.
+const CHROMIUM_EXIT_PROFILE_IN_USE: i32 = 21;
+
+enum MonitorResult {
+    Outcome(LoginOutcome),
+    ProfileInUse,
+}
+
+#[cfg(not(target_os = "android"))]
+fn launch_and_monitor_browser(
+    browser: &Path,
+    profile: &Path,
+    cookie_file: &Path,
+    login_url: &str,
+    silent: bool,
+    creds: Option<&SavedCredentials>,
+    remove_profile_on_drop: bool,
+) -> Result<MonitorResult> {
+    crate::api::private_dir(profile)?;
+    cleanup_stale_auth_browsers(profile);
+
+    let port = pick_free_port()?;
+    let mut cmd = Command::new(browser);
+    cmd.arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-default-apps")
+        .arg("--disable-extensions")
+        .arg("--disable-background-mode")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // On Windows, prevent Microsoft Edge Startup Boost / background services from keeping
+    // `msedge.exe` alive after the sign-in window closes and locking `auth-profile`.
+    #[cfg(target_os = "windows")]
+    cmd.arg("--disable-features=msEdgeStartupBoost")
+        .arg("--no-service-autorun");
+
+    // On Linux, pin Chromium's cookie encryption to the profile-local basic store for both
+    // interactive and headless runs so `--headless=new` can always decrypt Microsoft Entra ID
+    // persistent MFA/KMSI cookies saved by interactive sign-in (instead of hitting a
+    // libsecret v11 vs headless v10 OSCrypt mismatch). `auth-profile` is already 0700 private.
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "windows"),
+        not(target_os = "android")
+    ))]
+    cmd.arg("--password-store=basic");
+
+    if silent {
+        // Start on about:blank so we can clear stale Brightspace session cookies via the
+        // page target's Network.deleteCookies before navigating to LearningZone SSO.
+        cmd.arg("--headless=new").arg("about:blank");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    } else {
+        cmd.arg(format!("--app={login_url}"))
+            .arg("--window-size=540,760");
+        #[cfg(target_os = "linux")]
+        cmd.arg("--class=rustzone-auth");
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to launch {}", browser.display()))?;
+    let mut guard = BrowserGuard {
+        child,
+        port,
+        profile: profile.to_path_buf(),
+        remove_profile_on_drop,
+    };
+
+    monitor_cdp_for_cookies(&mut guard.child, port, cookie_file, login_url, silent, creds)
 }
 
 /// Launches Chromium against LearningZone SSO (`idpedir.dmu.ac.uk` + Microsoft Entra ID + MFA),
@@ -746,69 +846,48 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
                 "no saved session or credentials".into(),
             ));
         }
-        crate::api::private_dir(&profile)?;
-        cleanup_stale_auth_browsers(&profile);
-
-        let port = pick_free_port()?;
         let login_url = format!("{BASE}/d2l/home");
 
-        let mut cmd = Command::new(&browser);
-        cmd.arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--remote-debugging-port={port}"))
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-default-apps")
-            .arg("--disable-extensions")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        // On Linux, pin Chromium's cookie encryption to the profile-local basic store for both
-        // interactive and headless runs so `--headless=new` can always decrypt Microsoft Entra ID
-        // persistent MFA/KMSI cookies saved by interactive sign-in (instead of hitting a
-        // libsecret v11 vs headless v10 OSCrypt mismatch). `auth-profile` is already 0700 private.
-        #[cfg(all(
-            not(target_os = "macos"),
-            not(target_os = "windows"),
-            not(target_os = "android")
-        ))]
-        cmd.arg("--password-store=basic");
-
-        if silent {
-            // Start on about:blank so we can clear stale Brightspace session cookies via the
-            // page target's Network.deleteCookies before navigating to LearningZone SSO.
-            cmd.arg("--headless=new").arg("about:blank");
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-        } else {
-            cmd.arg(format!("--app={login_url}"))
-                .arg("--window-size=540,760");
-            #[cfg(target_os = "linux")]
-            cmd.arg("--class=rustzone-auth");
-        }
-
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to launch {}", browser.display()))?;
-        let mut guard = BrowserGuard {
-            child,
-            port,
-            profile,
-        };
-
-        monitor_cdp_for_cookies(
-            &mut guard.child,
-            port,
+        match launch_and_monitor_browser(
+            &browser,
+            &profile,
             cookie_file,
             &login_url,
             silent,
             creds.as_ref(),
-        )
+            false,
+        )? {
+            MonitorResult::Outcome(outcome) => Ok(outcome),
+            MonitorResult::ProfileInUse => {
+                if silent {
+                    return Ok(LoginOutcome::NeedsInteractive(
+                        "auth profile is in use by another browser process".into(),
+                    ));
+                }
+                // Fallback to an isolated per-attempt profile when another browser process
+                // (e.g. Windows Edge Startup Boost) still holds `auth-profile\lockfile`.
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let fallback_profile = cache::state_dir()
+                    .join(format!("auth-profile-tmp-{}-{nonce}", std::process::id()));
+                match launch_and_monitor_browser(
+                    &browser,
+                    &fallback_profile,
+                    cookie_file,
+                    &login_url,
+                    false,
+                    creds.as_ref(),
+                    true,
+                )? {
+                    MonitorResult::Outcome(outcome) => Ok(outcome),
+                    MonitorResult::ProfileInUse => {
+                        bail!("Sign-in window closed before login completed (exit code: 21).")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -899,7 +978,7 @@ fn monitor_cdp_for_cookies(
     login_url: &str,
     silent: bool,
     creds: Option<&SavedCredentials>,
-) -> Result<LoginOutcome> {
+) -> Result<MonitorResult> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
         .http_status_as_error(false)
@@ -917,18 +996,21 @@ fn monitor_cdp_for_cookies(
     let start = Instant::now();
     let ws_url = loop {
         if let Some(status) = child.try_wait()? {
+            if status.code() == Some(CHROMIUM_EXIT_PROFILE_IN_USE) {
+                return Ok(MonitorResult::ProfileInUse);
+            }
             if silent {
-                return Ok(LoginOutcome::NeedsInteractive(format!(
-                    "headless browser exited early ({status})"
+                return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
+                    format!("headless browser exited early ({status})"),
                 )));
             }
-            bail!("Sign-in window closed before login completed (exit {status}).");
+            bail!("Sign-in window closed before login completed ({status}).");
         }
         if start.elapsed() > Duration::from_secs(12) {
             if silent {
-                return Ok(LoginOutcome::NeedsInteractive(
+                return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
                     "headless browser startup timed out".into(),
-                ));
+                )));
             }
             bail!("Timed out waiting for the sign-in browser to start.");
         }
@@ -951,6 +1033,7 @@ fn monitor_cdp_for_cookies(
     let mut req_id = 1u64;
     let mut page_req_id = 100u64;
     let mut last_tested_cookie = String::new();
+    let mut last_tested_at: Option<Instant> = None;
     let mut autofill = AutofillState::default();
     let mut cached_page_ws: Option<(String, CdpSocket)> = None;
 
@@ -977,39 +1060,42 @@ fn monitor_cdp_for_cookies(
             std::thread::sleep(Duration::from_millis(100));
         }
         if !navigated {
-            return Ok(LoginOutcome::NeedsInteractive(
+            return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
                 "could not initialize headless login page".into(),
-            ));
+            )));
         }
     }
 
     loop {
         if child.try_wait()?.is_some() {
             if silent {
-                return Ok(LoginOutcome::NeedsInteractive(
+                return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
                     "headless browser closed unexpectedly".into(),
-                ));
+                )));
             }
             bail!("Sign-in window was closed before login finished.");
         }
         if poll_start.elapsed() > timeout {
             if silent {
-                return Ok(LoginOutcome::NeedsInteractive(
+                return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
                     "silent sign-in timed out".into(),
-                ));
+                )));
             }
             bail!("Sign-in timed out after 5 minutes.");
         }
 
         if let Ok(cookies) = ws.get_cookies(&mut req_id) {
-            if let Some(header) = build_learningzone_cookie_header(&cookies)
-                && header != last_tested_cookie
-            {
-                last_tested_cookie = header.clone();
-                if verify_cookie_live_with(&verify_agent, &header) {
-                    cache::save_cookie_atomic(cookie_file, &header)?;
-                    let _ = ws.close_browser(&mut req_id);
-                    return Ok(LoginOutcome::SignedIn);
+            if let Some(header) = build_learningzone_cookie_header(&cookies) {
+                let should_test = header != last_tested_cookie
+                    || last_tested_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+                if should_test {
+                    last_tested_cookie = header.clone();
+                    last_tested_at = Some(Instant::now());
+                    if verify_cookie_live_with(&verify_agent, &header) {
+                        cache::save_cookie_atomic(cookie_file, &header)?;
+                        let _ = ws.close_browser(&mut req_id);
+                        return Ok(MonitorResult::Outcome(LoginOutcome::SignedIn));
+                    }
                 }
             }
         } else if let Ok(reconnected) = CdpSocket::connect(&ws_url) {
@@ -1035,15 +1121,17 @@ fn monitor_cdp_for_cookies(
                 PageAction::Continue => {}
                 PageAction::MfaRequired => {
                     let _ = ws.close_browser(&mut req_id);
-                    return Ok(LoginOutcome::MfaRequired);
+                    return Ok(MonitorResult::Outcome(LoginOutcome::MfaRequired));
                 }
                 PageAction::NeedsInteractive(reason) => {
                     let _ = ws.close_browser(&mut req_id);
-                    return Ok(LoginOutcome::NeedsInteractive(reason));
+                    return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
+                        reason,
+                    )));
                 }
                 PageAction::InvalidCredentials => {
                     let _ = ws.close_browser(&mut req_id);
-                    return Ok(LoginOutcome::InvalidCredentials);
+                    return Ok(MonitorResult::Outcome(LoginOutcome::InvalidCredentials));
                 }
             }
         }
