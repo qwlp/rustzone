@@ -132,7 +132,7 @@ impl RustZone {
         let (thumb_w, thumb_h) = if is_narrow {
             (60.0, 60.0)
         } else {
-            (144.0, 104.0)
+            (104.0, 64.0)
         };
         let thumb = if let Some(image) = img.filter(|i| i.size().is_some()) {
             el().w(thumb_w)
@@ -229,7 +229,7 @@ impl RustZone {
             )
         };
 
-        let mut footer_left = row().items_center().gap(8.0);
+        let mut footer_left = row().items_center().gap(6.0);
         if total > 0 {
             footer_left = footer_left.child(caption(format!("{pct}%")));
         }
@@ -297,8 +297,9 @@ impl RustZone {
             .items_center()
             .justify_between()
             .gap(8.0)
-            .child(footer_left.flex_wrap())
-            .child(quick_tabs);
+            .flex_wrap()
+            .child(footer_left.min_w(0.0).flex_wrap())
+            .child(quick_tabs.shrink_by(0.0));
 
         let card_body = if is_narrow {
             let mut mobile_meta = row().items_center().gap(8.0).flex_wrap();
@@ -409,13 +410,13 @@ impl RustZone {
                 )
                 .child(mobile_progress)
         } else {
-            row()
+            col()
                 .key(format!("course-card/{id}"))
                 .grow(1.0)
                 .min_w(0.0)
                 .padding(12.0)
-                .items_center()
-                .gap(16.0)
+                .gap(10.0)
+                .justify_between()
                 .radius(r_lg())
                 .continuous_corners()
                 .fill(rgb(p.panel))
@@ -426,46 +427,48 @@ impl RustZone {
                 .motion(motion::SNAPPY)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
-                .child(thumb)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(104.0)
-                        .justify_between()
-                        .child(
-                            row()
-                                .w_full()
-                                .items_start()
-                                .justify_between()
-                                .gap(8.0)
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            text(course.title())
-                                                .font(font_ui(14.0, 600.0))
-                                                .color(rgb(p.foreground))
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(course.label())
-                                                .font(font_ui(11.0, 400.0))
-                                                .color(rgb(p.muted))
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(pin_btn),
-                        )
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(12.0)
+                        .child(thumb.shrink_by(0.0))
                         .child(
                             col()
-                                .w_full()
-                                .gap(8.0)
-                                .child(progress_bar)
-                                .child(footer),
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap(6.0)
+                                        .child(
+                                            text(course.title())
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .font(font_ui(14.0, 600.0))
+                                                .color(rgb(p.foreground))
+                                                .wrap()
+                                                .max_lines(2),
+                                        )
+                                        .child(pin_btn.shrink_by(0.0)),
+                                )
+                                .child(
+                                    text(course.label())
+                                        .font(font_ui(11.0, 400.0))
+                                        .color(rgb(p.muted))
+                                        .truncate(),
+                                ),
                         ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(progress_bar)
+                        .child(footer),
                 )
         };
 

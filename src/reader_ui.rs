@@ -499,7 +499,12 @@ impl RustZone {
         stack
     }
 
-    pub fn reader_view(&self, is_mobile: bool, safe_area: [f32; 4]) -> El {
+    pub fn reader_view(
+        &self,
+        is_mobile: bool,
+        safe_area: [f32; 4],
+        chrome_insets: rune::ChromeInsets,
+    ) -> El {
         let [safe_top, safe_right, _safe_bottom, safe_left] = safe_area;
         let p = palette();
         let Some(reader) = &self.reader else {
@@ -588,7 +593,8 @@ impl RustZone {
                 .key("reader/toolbar")
                 .w_full()
                 .h(52.0)
-                .px(16.0)
+                .pl(16.0 + chrome_insets.leading)
+                .pr(16.0 + chrome_insets.trailing)
                 .items_center()
                 .justify_between()
                 .gap(12.0)

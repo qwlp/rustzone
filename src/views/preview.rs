@@ -18,6 +18,7 @@ impl RustZone {
         viewport_h: f32,
         is_mobile: bool,
         safe_area: [f32; 4],
+        chrome_insets: rune::ChromeInsets,
     ) -> El {
         let [safe_top, safe_right, safe_bottom, safe_left] = safe_area;
         let p = palette();
@@ -204,8 +205,8 @@ impl RustZone {
                 .w_full()
                 .pt(safe_top + 8.0)
                 .pb(8.0)
-                .pl(safe_left + 12.0)
-                .pr(safe_right + 12.0)
+                .pl(safe_left + 12.0 + chrome_insets.leading)
+                .pr(safe_right + 12.0 + chrome_insets.trailing)
                 .items_center()
                 .gap(10.0)
                 .fill(rgb(p.background))
@@ -254,7 +255,8 @@ impl RustZone {
                 .key("preview/toolbar")
                 .w_full()
                 .h(52.0)
-                .px(16.0)
+                .pl(16.0 + chrome_insets.leading)
+                .pr(16.0 + chrome_insets.trailing)
                 .items_center()
                 .justify_between()
                 .gap(12.0)
@@ -487,16 +489,20 @@ impl RustZone {
                 let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
                 let digits = prev.total_pages.to_string().len().max(1);
                 let wide_sample = format!("{} / {}", "8".repeat(digits), "8".repeat(digits));
-                let body_vp = prev
-                    .scroll_pos
-                    .lock()
-                    .ok()
-                    .map(|g| g.1)
-                    .filter(|vp| vp[0] > 0.0 && vp[1] > 0.0)
-                    .unwrap_or([
-                        viewport_w,
-                        (viewport_h - if is_mobile { safe_top + 52.0 } else { 104.0 }).max(120.0),
-                    ]);
+                let toolbar_h = if is_mobile { safe_top + 52.0 } else { 52.0 };
+                let update_banner_h =
+                    if self.update_available.is_some() && !self.update_dismissed {
+                        42.0
+                    } else {
+                        0.0
+                    };
+                let body_vp = [
+                    viewport_w,
+                    (viewport_h - toolbar_h - update_banner_h).max(120.0),
+                ];
+                if let Ok(mut g) = prev.scroll_pos.lock() {
+                    g.1 = body_vp;
+                }
 
                 let pill_h = if is_mobile { 34.0 } else { 38.0 };
                 let pill_w = if is_mobile {

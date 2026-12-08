@@ -3829,7 +3829,14 @@ impl RustZone {
         }
     }
 
-    fn header(&self, is_mobile: bool, safe_top: f32, safe_left: f32, safe_right: f32) -> El {
+    fn header(
+        &self,
+        is_mobile: bool,
+        safe_top: f32,
+        safe_left: f32,
+        safe_right: f32,
+        chrome_insets: rune::ChromeInsets,
+    ) -> El {
         let p = palette();
         let nav_pill = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
             let fg = if active {
@@ -4364,7 +4371,8 @@ impl RustZone {
                     .w_full()
                     .pt(10.0)
                     .pb(6.0)
-                    .px(16.0)
+                    .pl(16.0 + chrome_insets.leading)
+                    .pr(16.0 + chrome_insets.trailing)
                     .items_center()
                     .justify_between()
                     .gap(10.0)
@@ -4379,7 +4387,8 @@ impl RustZone {
                     row()
                         .w_full()
                         .h(52.0)
-                        .px(16.0)
+                        .pl(16.0 + chrome_insets.leading)
+                        .pr(16.0 + chrome_insets.trailing)
                         .items_center()
                         .justify_between()
                         .gap(12.0)
@@ -4402,7 +4411,8 @@ impl RustZone {
                     row()
                         .w_full()
                         .h(52.0)
-                        .px(16.0)
+                        .pl(16.0 + chrome_insets.leading)
+                        .pr(16.0 + chrome_insets.trailing)
                         .items_center()
                         .justify_between()
                         .child(left)
@@ -4703,6 +4713,8 @@ impl RustZone {
         let p = palette();
 
         let (viewport_w, viewport_h) = cx.window_size();
+        let chrome_insets = cx.chrome_insets();
+        cx.caption_color(rgb(p.foreground));
         let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
         let kb_inset = cx.keyboard_inset();
         let bottom_inset = safe_bottom.max(kb_inset);
@@ -4718,14 +4730,17 @@ impl RustZone {
         // Main workspace body
         let safe_area = [safe_top, safe_right, safe_bottom, safe_left];
         let (body_key, body_content) = if self.quiz.is_some() {
-            ("body/quiz", self.quiz_view(is_mobile, safe_area))
+            ("body/quiz", self.quiz_view(is_mobile, safe_area, chrome_insets))
         } else if self.doc_preview.is_some() {
             (
                 "body/doc-preview",
-                self.doc_preview_view(viewport_w, viewport_h, is_mobile, safe_area),
+                self.doc_preview_view(viewport_w, viewport_h, is_mobile, safe_area, chrome_insets),
             )
         } else if self.reader.is_some() {
-            ("body/reader", self.reader_view(is_mobile, safe_area))
+            (
+                "body/reader",
+                self.reader_view(is_mobile, safe_area, chrome_insets),
+            )
         } else if self.assignment.is_some() {
             (
                 "body/assignment",
@@ -4759,7 +4774,7 @@ impl RustZone {
             .fill(rgb(p.background))
             .motion(motion::SMOOTH);
         if !(is_mobile && has_subview) && !subview_has_own_bar {
-            root = root.child(self.header(is_mobile, safe_top, safe_left, safe_right));
+            root = root.child(self.header(is_mobile, safe_top, safe_left, safe_right, chrome_insets));
         }
 
         // Dismissible update banner when a newer GitHub Release is available
@@ -5289,6 +5304,46 @@ fn build_app_spec() -> AppSpec<RustZone> {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn is_tiling_linux_desktop() -> bool {
+    for var in [
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "SWAYSOCK",
+        "I3SOCK",
+        "NIRI_SOCKET",
+    ] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+    }
+    for var in ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(val) = std::env::var(var) {
+            let lower = val.to_ascii_lowercase();
+            if [
+                "hyprland",
+                "sway",
+                "niri",
+                "i3",
+                "bspwm",
+                "river",
+                "awesome",
+                "dwm",
+                "qtile",
+                "xmonad",
+                "herbstluftwm",
+                "leftwm",
+                "spectrwm",
+            ]
+            .iter()
+            .any(|wm| lower.contains(wm))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn main_desktop() -> anyhow::Result<()> {
     startup::init();
 
@@ -5311,7 +5366,12 @@ pub fn main_desktop() -> anyhow::Result<()> {
     }
 
     rune::prewarm_gpu();
-    rune::run(build_app_spec());
+    let mut titlebar = rune::Titlebar::new(52.0);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    if !is_tiling_linux_desktop() {
+        titlebar = titlebar.own_frame(true);
+    }
+    rune::App::new(build_app_spec()).titlebar(titlebar).run();
     Ok(())
 }
 
