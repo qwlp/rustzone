@@ -6,7 +6,8 @@ use crate::{
     theme::palette,
     ui::{
         breakable_name, button, button_accent, caption, divider_color, divider_subtle, font_ui,
-        h_divider, icon, icon_button, pill, progress_card, r_md, r_sm, rgb, scroll_spec, tint,
+        h_divider, icon, icon_button, icon_control, pill, progress_card, r_md, r_sm, rgb,
+        scroll_spec, tint,
     },
     views::topic_icon_and_color,
 };
@@ -773,14 +774,22 @@ impl RustZone {
                 }
                 let is_pinned = self.state.is_topic_pinned(course_id, tid);
                 icon_tools = icon_tools.child(
-                    icon_button(
+                    icon_control(
                         "inspector/pin",
-                        if is_pinned { "star_filled" } else { "star" },
                         if is_pinned {
                             "Unpin from dashboard"
                         } else {
                             "Pin to dashboard"
                         },
+                        icon(
+                            if is_pinned { "star_filled" } else { "star" },
+                            16.0,
+                            if is_pinned {
+                                rgb(p.yellow)
+                            } else {
+                                rgb(p.foreground)
+                            },
+                        ),
                     )
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
                 );

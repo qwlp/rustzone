@@ -4,8 +4,8 @@ use crate::{
     theme::palette,
     ui::{
         button, button_icon, caption, contrast_text, divider_color, divider_subtle, font_mono,
-        font_ui, glass_capsule, glass_circle_button, glass_tokens, icon, icon_button, pill, r_md,
-        r_pill, r_sm, rgb, scroll_spec, tint,
+        font_ui, glass_capsule, glass_circle_button, glass_tokens, icon, icon_button, icon_control,
+        pill, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
 };
 use rune::{
@@ -95,29 +95,40 @@ impl RustZone {
                 .child(el().w(1.0).h(18.0).mx(2.0).fill(divider_subtle()));
         }
 
-        let is_pinned = self.state.is_topic_pinned(course_id, tid);
+        let can_pin = course_id != 0 && !topic.url.starts_with("/d2l/api/le/");
+        let is_pinned = can_pin && self.state.is_topic_pinned(course_id, tid);
         let mut action_tools = row()
             .items_center()
-            .gap(if is_mobile { 2.0 } else { 6.0 })
-            .child(
-                icon_button(
+            .gap(if is_mobile { 2.0 } else { 6.0 });
+        if can_pin {
+            action_tools = action_tools.child(
+                icon_control(
                     "preview/pin",
-                    if is_pinned { "star_filled" } else { "star" },
                     if is_pinned {
                         "Unpin from dashboard"
                     } else {
                         "Pin to dashboard"
                     },
+                    icon(
+                        if is_pinned { "star_filled" } else { "star" },
+                        16.0,
+                        if is_pinned {
+                            rgb(p.yellow)
+                        } else {
+                            rgb(p.foreground)
+                        },
+                    ),
                 )
                 .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
-            )
-            .child(
-                icon_button("preview/note", "file_text", "Topic notes").on_press(
-                    move |s: &mut RustZone| {
-                        s.open_note_editor(course_id, tid, title_note.clone());
-                    },
-                ),
             );
+        }
+        action_tools = action_tools.child(
+            icon_button("preview/note", "file_text", "Topic notes").on_press(
+                move |s: &mut RustZone| {
+                    s.open_note_editor(course_id, tid, title_note.clone());
+                },
+            ),
+        );
 
         if let Some(path) = local_path {
             let p_open = path.clone();

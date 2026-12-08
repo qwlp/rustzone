@@ -345,13 +345,9 @@ pub fn ensure_pdf_path(
         convert_document_to_pdf_bytes(&bytes, kind)?
     };
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_pdf = target_dir.join(format!("converted.pdf.tmp-{}-{unique}", std::process::id()));
+    let tmp_pdf = cache::unique_temp_path(&converted_pdf);
     if let Err(err) = fs::write(&tmp_pdf, &pdf_bytes)
-        .and_then(|()| fs::rename(&tmp_pdf, &converted_pdf))
+        .and_then(|()| cache::rename_replacing(&tmp_pdf, &converted_pdf))
     {
         let _ = fs::remove_file(&tmp_pdf);
         return Err(err).context("Could not cache converted PDF");

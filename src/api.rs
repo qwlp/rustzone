@@ -3,14 +3,28 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
+    collections::HashMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use url::Url;
 
 pub const BASE: &str = "https://learningzone.dmu.ac.uk";
+
+static DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn lock_download_target(target: &Path) -> Arc<Mutex<()>> {
+    let map = DOWNLOAD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(target.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -1389,13 +1403,20 @@ impl Client {
             .with_config()
             .limit(2 * 1024 * 1024)
             .read_to_vec()?;
-        let temporary = target.with_extension("part");
+        let temporary = crate::cache::unique_temp_path(&target);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
-        let mut file = open_with_mode(&mut opts, 0o600).open(&temporary)?;
-        file.write_all(&data)?;
-        drop(file);
-        fs::rename(temporary, &target)?;
+        let write_res = (|| -> Result<()> {
+            let mut file = open_with_mode(&mut opts, 0o600).open(&temporary)?;
+            file.write_all(&data)?;
+            drop(file);
+            crate::cache::rename_replacing(&temporary, &target)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&temporary);
+            write_res?;
+        }
         Ok(target)
     }
 
@@ -1781,14 +1802,14 @@ impl Client {
             .with_config()
             .limit(10 * 1024 * 1024)
             .read_to_vec()?;
-        let temp = self.cache.join(format!("course-{}.image.part", course.id));
+        let temp = crate::cache::unique_temp_path(&target);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         let write_res = (|| -> Result<()> {
             let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
             file.write_all(&bytes)?;
             drop(file);
-            fs::rename(&temp, &target)?;
+            crate::cache::rename_replacing(&temp, &target)?;
             Ok(())
         })();
         if write_res.is_err() {
@@ -1813,6 +1834,14 @@ impl Client {
         let target = crate::cache::resource_target_path(&self.cache, topic)
             .context("Could not determine cache path for resource")?;
         let has_revision = !crate::cache::topic_revision(topic).is_empty();
+        if has_revision && target.is_file() {
+            if let Ok(meta) = fs::metadata(&target) {
+                on_progress(meta.len(), Some(meta.len()));
+            }
+            return Ok(target);
+        }
+        let path_lock = lock_download_target(&target);
+        let _dl_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
         if has_revision && target.is_file() {
             if let Ok(meta) = fs::metadata(&target) {
                 on_progress(meta.len(), Some(meta.len()));
@@ -1907,7 +1936,15 @@ impl Client {
                     on_progress(meta.len(), Some(meta.len()));
                 }
             } else {
-                self.download_url_to_with_progress(url, &target, 0o600, false, on_progress)?;
+                let path_lock = lock_download_target(&target);
+                let _dl_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if target.is_file() {
+                    if let Ok(meta) = fs::metadata(&target) {
+                        on_progress(meta.len(), Some(meta.len()));
+                    }
+                } else {
+                    self.download_url_to_with_progress(url, &target, 0o600, false, on_progress)?;
+                }
             }
             Ok(target)
         }
@@ -1923,7 +1960,8 @@ impl Client {
     ) -> Result<()> {
         let url = Url::parse(BASE)?.join(source)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Could not create download directory {}", parent.display()))?;
         }
         let mut response = self.response(url.as_str())?;
         let is_html = response
@@ -1942,11 +1980,13 @@ impl Client {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&n| n > 0);
         on_progress(0, total_bytes);
-        let temp = target.with_extension("part");
+        let temp = crate::cache::unique_temp_path(target);
         let result = (|| -> Result<()> {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
-            let mut file = open_with_mode(&mut opts, mode).open(&temp)?;
+            let mut file = open_with_mode(&mut opts, mode)
+                .open(&temp)
+                .with_context(|| format!("Could not create temporary file {}", temp.display()))?;
             let mut reader = response.body_mut().as_reader().take(512 * 1024 * 1024 + 1);
             let mut buf = [0u8; 32 * 1024];
             let mut downloaded: u64 = 0;
@@ -1970,7 +2010,8 @@ impl Client {
             on_progress(downloaded, total_bytes.or(Some(downloaded)));
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp, target)?;
+            crate::cache::rename_replacing(&temp, target)
+                .with_context(|| format!("Could not save downloaded file {}", target.display()))?;
             Ok(())
         })();
         if result.is_err() {
@@ -2003,13 +2044,20 @@ impl Client {
             .with_config()
             .limit(20 * 1024 * 1024)
             .read_to_vec()?;
-        let temp = target.with_extension("part");
+        let temp = crate::cache::unique_temp_path(&target);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
-        let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
-        file.write_all(&data)?;
-        drop(file);
-        fs::rename(temp, &target)?;
+        let write_res = (|| -> Result<()> {
+            let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
+            file.write_all(&data)?;
+            drop(file);
+            crate::cache::rename_replacing(&temp, &target)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&temp);
+            write_res?;
+        }
         Ok(target)
     }
 }

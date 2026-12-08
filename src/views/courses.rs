@@ -544,11 +544,33 @@ impl RustZone {
                         } else {
                             el()
                         })
-                        .child(if pinned {
-                            icon("star_filled", 14.0, rgb(p.yellow))
-                        } else {
-                            el()
-                        })
+                        .child(motion::interactive(
+                            el().key(format!("course-row/{id}/pin"))
+                                .role("button")
+                                .label(if pinned { "Unpin course" } else { "Pin course" })
+                                .help(if pinned { "Unpin course" } else { "Pin course" })
+                                .size(26.0, 26.0)
+                                .center()
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(if pinned {
+                                    tint(p.yellow, 0x26)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .hover_fill(tint(p.foreground, 0x18))
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut RustZone| {
+                                    s.state.toggle_pin_course(id);
+                                    s.state.save();
+                                    s.rebuild_visible_courses();
+                                })
+                                .child(icon(
+                                    if pinned { "star_filled" } else { "star" },
+                                    13.5,
+                                    if pinned { rgb(p.yellow) } else { rgb(p.muted) },
+                                )),
+                        ))
                         .child(icon("chevron", 14.0, rgb(p.muted))),
                 ),
         )
@@ -1178,7 +1200,6 @@ impl RustZone {
                 && d.rev == self.data_rev
                 && d.minute == minute_bucket
                 && d.files_tab == self.dashboard_files_tab
-                && d.pinned_files.len() == self.state.pinned_topics.len()
             {
                 Arc::clone(d)
             } else {
@@ -1237,7 +1258,7 @@ impl RustZone {
                 };
 
                 let mut pinned_files: Vec<(u64, String, Arc<Topic>)> = Vec::new();
-                if self.dashboard_files_tab == 1 {
+                if self.dashboard_files_tab == 2 {
                     for &(cid, tid) in &self.state.pinned_topics {
                         if let Some(toc) = self.content_cache.get(&cid)
                             && let Some(t) = toc.modules.iter().find_map(|m| m.find_topic(tid))

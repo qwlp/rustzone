@@ -170,7 +170,7 @@ fn download_asset(
     crate::api::private_dir(&dir)?;
     let safe_name = crate::cache::sanitize_name(&info.asset_name, "rustzone-update", 140);
     let target = dir.join(&safe_name);
-    let temp = dir.join(format!("{safe_name}.part"));
+    let temp = crate::cache::unique_temp_path(&target);
 
     let fallback_total = (info.asset_size > 0).then_some(info.asset_size);
     on_progress(UpdateProgress {
@@ -238,7 +238,7 @@ fn download_asset(
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, &target)?;
+        crate::cache::rename_replacing(&temp, &target)?;
         Ok(())
     })();
 

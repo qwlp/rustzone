@@ -2504,6 +2504,7 @@ impl RustZone {
     pub fn toggle_pin_topic_ui(&mut self, course_id: u64, topic_id: u64) {
         self.state.toggle_pin_topic(course_id, topic_id);
         self.state.save();
+        self.bump_data_rev();
         let pinned = self.state.is_topic_pinned(course_id, topic_id);
         self.push_toast(if pinned {
             "Pinned file to dashboard"

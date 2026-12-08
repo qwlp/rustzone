@@ -5,11 +5,62 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a unique sibling temporary path for atomic writes (e.g. `foo.pptx.part-1234-7`),
+/// avoiding both cross-thread races on the same file and extension collisions (e.g. `foo.pptx` vs
+/// `foo.pdf` both mapping to `foo.part`).
+pub fn unique_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = target
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("file"));
+    name.push(format!(".part-{pid}-{seq}"));
+    target.with_file_name(name)
+}
+
+/// Atomically moves `from` onto `to`, retrying briefly on Windows if Defender, Search Indexer,
+/// or a concurrent reader transiently holds a handle on the target.
+pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const DELAYS_MS: [u64; 5] = [15, 30, 60, 100, 150];
+        let mut last_err = None;
+        for (attempt, &delay_ms) in std::iter::once(&0).chain(DELAYS_MS.iter()).enumerate() {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32)) =>
+                {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+        }))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
 
 pub fn cache_dir() -> PathBuf {
     crate::platform::cache_dir()
@@ -44,7 +95,7 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
     {
         private_dir(parent)?;
     }
-    let temp = path.with_extension("part");
+    let temp = unique_temp_path(path);
     let result = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -54,7 +105,7 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
         file.write_all(cookie.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
+        rename_replacing(&temp, path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -67,7 +118,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         private_dir(parent)?;
     }
-    let temp = path.with_extension("json.part");
+    let temp = unique_temp_path(path);
     let data = serde_json::to_vec(value)?;
     let result = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();
@@ -77,7 +128,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         let mut file = opts.open(&temp)?;
         file.write_all(&data)?;
         drop(file);
-        fs::rename(&temp, path)?;
+        rename_replacing(&temp, path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -193,6 +244,57 @@ pub fn downloads_dir() -> PathBuf {
     crate::platform::downloads_dir()
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn truncate_preserving_ext(s: &str, max_len: usize) -> String {
+    if s.chars().count() <= max_len {
+        return s.to_owned();
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        let ext_budget = ext.len() + 1;
+        if max_len > ext_budget {
+            let kept_stem: String = stem.chars().take(max_len - ext_budget).collect();
+            let kept_stem = kept_stem.trim().trim_matches('.');
+            if !kept_stem.is_empty() {
+                return format!("{kept_stem}.{ext}");
+            }
+        }
+    }
+    s.chars().take(max_len).collect()
+}
+
 /// Decodes `%XX` sequences and strips unsafe filesystem characters so downloaded
 /// course/module folders and filenames look clean in any file manager.
 pub fn sanitize_name(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -216,10 +318,12 @@ pub fn sanitize_name(raw: &str, fallback: &str, max_len: usize) -> String {
         }
     }
     let trimmed = cleaned.trim().trim_matches('.');
-    let truncated: String = trimmed.chars().take(max_len).collect();
+    let truncated = truncate_preserving_ext(trimmed, max_len);
     let final_str = truncated.trim().trim_matches('.');
     if final_str.is_empty() {
         fallback.to_owned()
+    } else if is_windows_reserved_name(final_str) {
+        format!("_{final_str}")
     } else {
         final_str.to_owned()
     }
@@ -324,9 +428,9 @@ pub fn library_target_path(
         .path_segments()
         .and_then(|mut s| s.next_back())
         .unwrap_or("resource");
-    let course_dir = sanitize_name(course_title, "Course", 80);
-    let module_dir = sanitize_name(module_title, "Resources", 80);
-    let file_name = sanitize_name(raw_name, "resource", 140);
+    let course_dir = sanitize_name(course_title, "Course", 60);
+    let module_dir = sanitize_name(module_title, "Resources", 60);
+    let file_name = sanitize_name(raw_name, "resource", 100);
     let dir = base_dir.join(course_dir).join(module_dir);
     let candidate = dir.join(&file_name);
     if manifest.path_owned_by_other(topic.topic_id, &candidate) {
@@ -358,7 +462,7 @@ pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf>
         .path_segments()
         .and_then(|mut s| s.next_back())
         .unwrap_or("resource");
-    let name: String = encoded
+    let mapped: String = encoded
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || ".-_".contains(c) {
@@ -367,8 +471,14 @@ pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf>
                 '_'
             }
         })
-        .take(140)
         .collect();
+    let truncated = truncate_preserving_ext(mapped.trim_matches('.'), 96);
+    let trimmed = truncated.trim_matches('.');
+    let name = if trimmed.is_empty() {
+        "resource"
+    } else {
+        trimmed
+    };
     let revision: String = topic
         .last_modified_date
         .as_deref()
@@ -1001,5 +1111,78 @@ mod tests {
         assert!(!state.is_topic_completed(101));
         state.completed_topics.insert(101);
         assert!(state.is_topic_completed(101));
+    }
+
+    #[test]
+    fn unique_temp_path_avoids_collisions_and_preserves_parent() {
+        let dir = Path::new("/tmp/rustzone-cache");
+        let pptx = dir.join("Lecture 5.pptx");
+        let pdf = dir.join("Lecture 5.pdf");
+        let t1 = unique_temp_path(&pptx);
+        let t2 = unique_temp_path(&pptx);
+        let t3 = unique_temp_path(&pdf);
+        assert_ne!(t1, t2);
+        assert_ne!(t1, t3);
+        assert_eq!(t1.parent(), Some(dir));
+        assert!(t1.file_name().unwrap().to_string_lossy().starts_with("Lecture 5.pptx.part-"));
+        assert!(t3.file_name().unwrap().to_string_lossy().starts_with("Lecture 5.pdf.part-"));
+    }
+
+    #[test]
+    fn sanitize_name_guards_windows_reserved_names_and_preserves_extensions() {
+        assert_eq!(sanitize_name("CON", "file", 100), "_CON");
+        assert_eq!(sanitize_name("nul.pdf", "file", 100), "_nul.pdf");
+        assert_eq!(sanitize_name("COM1.pptx", "file", 100), "_COM1.pptx");
+        assert_eq!(sanitize_name("lpt9", "file", 100), "_lpt9");
+        assert_eq!(sanitize_name("normal.pptx", "file", 100), "normal.pptx");
+
+        let long = format!("{}.pptx", "a".repeat(120));
+        let sanitized = sanitize_name(&long, "file", 60);
+        assert!(sanitized.len() <= 60);
+        assert!(sanitized.ends_with(".pptx"));
+    }
+
+    #[test]
+    fn resource_target_path_truncates_long_names_preserving_ext_and_no_trailing_dot() {
+        let long_name = format!("{}.pptx", "Lecture_5_Normalization_".repeat(10));
+        let topic = Topic {
+            topic_id: 123456,
+            title: "Lecture 5".into(),
+            url: format!("/content/enforced/1/{long_name}"),
+            type_identifier: "File".into(),
+            is_locked: false,
+            last_modified_date: Some("2026-10-01T12:00:00Z".into()),
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
+        };
+        let path = resource_target_path(Path::new("/tmp/test-cache"), &topic).unwrap();
+        let fname = path.file_name().unwrap().to_string_lossy();
+        assert!(fname.ends_with(".pptx"), "got {fname}");
+        assert!(!fname.ends_with('.'));
+        assert!(fname.len() <= 130, "filename too long: {} ({fname})", fname.len());
+    }
+
+    #[test]
+    fn write_json_atomic_handles_concurrent_writers() {
+        let dir = std::env::temp_dir().join(format!("rustzone-atomic-test-{}", std::process::id()));
+        let target = dir.join("state.json");
+        let _ = fs::remove_dir_all(&dir);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        write_json_atomic(&target, &(i, j)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let parsed: Option<(i32, i32)> = read_json(&target);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(parsed.is_some());
     }
 }
