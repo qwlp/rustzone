@@ -28,6 +28,14 @@ pub enum UpdateCheckResult {
     Available(UpdateInfo),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub fraction: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
     /// Update was applied or installer launched; the caller should exit so the new version takes over.
@@ -149,7 +157,10 @@ pub fn check_for_update() -> Result<UpdateCheckResult> {
     }))
 }
 
-fn download_asset(info: &UpdateInfo) -> Result<PathBuf> {
+fn download_asset(
+    info: &UpdateInfo,
+    mut on_progress: impl FnMut(UpdateProgress),
+) -> Result<PathBuf> {
     ensure!(
         !info.asset_url.is_empty() && !info.asset_name.is_empty(),
         "No downloadable package found for this platform in release {}.",
@@ -161,21 +172,69 @@ fn download_asset(info: &UpdateInfo) -> Result<PathBuf> {
     let target = dir.join(&safe_name);
     let temp = dir.join(format!("{safe_name}.part"));
 
+    let fallback_total = (info.asset_size > 0).then_some(info.asset_size);
+    on_progress(UpdateProgress {
+        stage: format!("Connecting to download v{}…", info.version),
+        downloaded: 0,
+        total: fallback_total,
+        fraction: fallback_total.map(|_| 0.02),
+    });
+
     let agent = http_agent(180);
     let mut resp = agent
         .get(&info.asset_url)
         .call()
         .with_context(|| format!("Failed to download {}", info.asset_name))?;
 
+    let total_bytes = resp
+        .headers()
+        .get("content-length")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or(fallback_total);
+
     let result = (|| -> Result<()> {
         let mut file = fs::File::create(&temp)?;
         let mut reader = resp.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
-        let written = std::io::copy(&mut reader, &mut file)?;
-        ensure!(
-            written <= MAX_UPDATE_BYTES,
-            "Update package exceeded maximum allowed size."
-        );
+        let mut buf = [0u8; 32 * 1024];
+        let mut written: u64 = 0;
+        let mut last_emit = std::time::Instant::now();
+        on_progress(UpdateProgress {
+            stage: format!("Downloading v{}…", info.version),
+            downloaded: 0,
+            total: total_bytes,
+            fraction: total_bytes.map(|_| 0.0),
+        });
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            written += n as u64;
+            ensure!(
+                written <= MAX_UPDATE_BYTES,
+                "Update package exceeded maximum allowed size."
+            );
+            if last_emit.elapsed() >= Duration::from_millis(45) {
+                let frac = total_bytes.map(|t| (written as f32 / t as f32).clamp(0.0, 1.0) * 0.88);
+                on_progress(UpdateProgress {
+                    stage: format!("Downloading v{}…", info.version),
+                    downloaded: written,
+                    total: total_bytes,
+                    fraction: frac,
+                });
+                last_emit = std::time::Instant::now();
+            }
+        }
         ensure!(written > 0, "Downloaded update file was empty.");
+        on_progress(UpdateProgress {
+            stage: format!("Downloaded v{}", info.version),
+            downloaded: written,
+            total: total_bytes.or(Some(written)),
+            fraction: Some(0.90),
+        });
         file.flush()?;
         file.sync_all()?;
         drop(file);
@@ -192,19 +251,26 @@ fn download_asset(info: &UpdateInfo) -> Result<PathBuf> {
 
 /// Downloads and applies an update according to the host platform's native conventions.
 pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome> {
+    download_and_install_with_progress(info, |_| {})
+}
+
+pub fn download_and_install_with_progress(
+    info: &UpdateInfo,
+    on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallOutcome> {
     #[cfg(target_os = "windows")]
     {
-        install_windows(info)
+        install_windows(info, on_progress)
     }
 
     #[cfg(target_os = "macos")]
     {
-        install_macos(info)
+        install_macos(info, on_progress)
     }
 
     #[cfg(target_os = "android")]
     {
-        install_android(info)
+        install_android(info, on_progress)
     }
 
     #[cfg(all(
@@ -213,15 +279,24 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome> {
         not(target_os = "android")
     ))]
     {
-        install_linux(info)
+        install_linux(info, on_progress)
     }
 }
 
 #[cfg(target_os = "windows")]
-fn install_windows(info: &UpdateInfo) -> Result<InstallOutcome> {
+fn install_windows(
+    info: &UpdateInfo,
+    mut on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallOutcome> {
     use std::process::{Command, Stdio};
 
-    let file = download_asset(info)?;
+    let file = download_asset(info, &mut on_progress)?;
+    on_progress(UpdateProgress {
+        stage: format!("Launching v{} installer…", info.version),
+        downloaded: info.asset_size,
+        total: (info.asset_size > 0).then_some(info.asset_size),
+        fraction: Some(0.96),
+    });
     let lower = file.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".exe") {
         Command::new(&file)
@@ -250,10 +325,19 @@ fn install_windows(info: &UpdateInfo) -> Result<InstallOutcome> {
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos(info: &UpdateInfo) -> Result<InstallOutcome> {
+fn install_macos(
+    info: &UpdateInfo,
+    mut on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallOutcome> {
     use std::process::{Command, Stdio};
 
-    let dmg = download_asset(info)?;
+    let dmg = download_asset(info, &mut on_progress)?;
+    on_progress(UpdateProgress {
+        stage: format!("Installing v{}…", info.version),
+        downloaded: info.asset_size,
+        total: (info.asset_size > 0).then_some(info.asset_size),
+        fraction: Some(0.95),
+    });
 
     // Detect if we're running from a `.app` bundle (e.g., `/Applications/RustZone.app/Contents/MacOS/rustzone`).
     let app_bundle = std::env::current_exe().ok().and_then(|exe| {
@@ -339,8 +423,17 @@ fn install_macos(info: &UpdateInfo) -> Result<InstallOutcome> {
 }
 
 #[cfg(target_os = "android")]
-fn install_android(info: &UpdateInfo) -> Result<InstallOutcome> {
-    let apk = download_asset(info)?;
+fn install_android(
+    info: &UpdateInfo,
+    mut on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallOutcome> {
+    let apk = download_asset(info, &mut on_progress)?;
+    on_progress(UpdateProgress {
+        stage: "Opening Android installer…".into(),
+        downloaded: info.asset_size,
+        total: (info.asset_size > 0).then_some(info.asset_size),
+        fraction: Some(1.0),
+    });
     crate::platform::open_target(&apk)
         .context("Failed to launch Android package installer for downloaded APK")?;
     Ok(InstallOutcome::ManualAction(format!(
@@ -354,7 +447,10 @@ fn install_android(info: &UpdateInfo) -> Result<InstallOutcome> {
     not(target_os = "macos"),
     not(target_os = "android")
 ))]
-fn install_linux(info: &UpdateInfo) -> Result<InstallOutcome> {
+fn install_linux(
+    info: &UpdateInfo,
+    mut on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallOutcome> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 
@@ -378,7 +474,13 @@ fn install_linux(info: &UpdateInfo) -> Result<InstallOutcome> {
         )));
     }
 
-    let tarball = download_asset(info)?;
+    let tarball = download_asset(info, &mut on_progress)?;
+    on_progress(UpdateProgress {
+        stage: format!("Extracting v{}…", info.version),
+        downloaded: info.asset_size,
+        total: (info.asset_size > 0).then_some(info.asset_size),
+        fraction: Some(0.93),
+    });
     let extract_dir = crate::platform::cache_dir()
         .join("updates")
         .join(format!("extract-{}", info.version));
@@ -396,6 +498,13 @@ fn install_linux(info: &UpdateInfo) -> Result<InstallOutcome> {
         .status()
         .context("Failed to run tar to extract update")?;
     ensure!(status.success(), "tar failed to extract update archive");
+
+    on_progress(UpdateProgress {
+        stage: format!("Installing v{}…", info.version),
+        downloaded: info.asset_size,
+        total: (info.asset_size > 0).then_some(info.asset_size),
+        fraction: Some(0.98),
+    });
 
     let new_bin = find_extracted_binary(&extract_dir)
         .context("Update archive did not contain the rustzone binary")?;

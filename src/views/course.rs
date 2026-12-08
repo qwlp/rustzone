@@ -547,6 +547,8 @@ impl RustZone {
                         .unwrap_or("Course files")
                         .to_owned();
 
+                    let topic_copy = Arc::clone(&r.topic);
+                    let is_file = r.topic.file();
                     let pin_btn = icon_button(
                         format!("file-pin/{tid}"),
                         if is_pinned { "star_filled" } else { "star" },
@@ -557,6 +559,18 @@ impl RustZone {
                         .on_press(move |s: &mut RustZone| {
                             s.open_note_editor(course_id, tid, title_note.clone());
                         });
+                    let copy_btn = if is_file {
+                        icon_button(
+                            format!("file-copy/{tid}"),
+                            "copy",
+                            "Copy file to clipboard (y)",
+                        )
+                        .on_press(move |s: &mut RustZone| {
+                            s.yank_topic_file(Arc::clone(&topic_copy));
+                        })
+                    } else {
+                        el()
+                    };
                     let dl_btn = icon_button(
                         format!("file-dl/{tid}"),
                         if is_cached { "folder_open" } else { "download" },
@@ -651,6 +665,7 @@ impl RustZone {
                                     .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
                                     .child(pin_btn)
                                     .child(note_btn)
+                                    .child(copy_btn)
                                     .child(dl_btn),
                             ),
                     );
@@ -687,10 +702,24 @@ impl RustZone {
                     .unwrap_or("")
                     .to_owned();
 
+                let topic_copy = Arc::clone(&r.topic);
+                let is_file = r.topic.file();
                 let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes")
                     .on_press(move |s: &mut RustZone| {
                         s.open_note_editor(course_id, tid, title_note.clone());
                     });
+                let copy_btn = if is_file {
+                    icon_button(
+                        format!("file-copy/{tid}"),
+                        "copy",
+                        "Copy file to clipboard (y)",
+                    )
+                    .on_press(move |s: &mut RustZone| {
+                        s.yank_topic_file(Arc::clone(&topic_copy));
+                    })
+                } else {
+                    el()
+                };
                 let dl_btn = icon_button(
                     format!("file-dl/{tid}"),
                     if is_cached { "folder_open" } else { "download" },
@@ -763,6 +792,7 @@ impl RustZone {
                                 el()
                             })
                             .child(note_btn)
+                            .child(copy_btn)
                             .child(dl_btn),
                     );
                 if ix > 0 {
@@ -822,6 +852,8 @@ impl RustZone {
                     let is_cached = r.is_cached;
                     let is_pinned = self.state.is_topic_pinned(course_id, tid);
 
+                    let topic_copy = Arc::clone(&r.topic);
+                    let is_file = r.topic.file();
                     let pin_btn = icon_button(
                         format!("file-pin/{tid}"),
                         if is_pinned { "star_filled" } else { "star" },
@@ -832,6 +864,18 @@ impl RustZone {
                         .on_press(move |s: &mut RustZone| {
                             s.open_note_editor(course_id, tid, title_note.clone());
                         });
+                    let copy_btn = if is_file {
+                        icon_button(
+                            format!("file-copy/{tid}"),
+                            "copy",
+                            "Copy file to clipboard (y)",
+                        )
+                        .on_press(move |s: &mut RustZone| {
+                            s.yank_topic_file(Arc::clone(&topic_copy));
+                        })
+                    } else {
+                        el()
+                    };
                     let dl_btn = icon_button(
                         format!("file-dl/{tid}"),
                         if is_cached { "folder_open" } else { "download" },
@@ -906,6 +950,7 @@ impl RustZone {
                                 })
                                 .child(pin_btn)
                                 .child(note_btn)
+                                .child(copy_btn)
                                 .child(dl_btn),
                         );
                     if ix > 0 {
@@ -930,7 +975,7 @@ impl RustZone {
                         .w_full()
                         .px(if is_mobile { 14.0 } else { 24.0 })
                         .pt(if is_mobile { 10.0 } else { 18.0 })
-                        .pb(if is_mobile { 104.0 } else { 18.0 })
+                        .pb(104.0)
                         .gap(14.0)
                         .child(controls)
                         .child(body),
@@ -1622,7 +1667,8 @@ impl RustZone {
             let mut split = row()
                 .w_full()
                 .px(28.0)
-                .py(20.0)
+                .pt(20.0)
+                .pb(104.0)
                 .items_start()
                 .gap(24.0)
                 .child(feed);
@@ -1729,7 +1775,8 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(if is_mobile { 14.0 } else { 24.0 })
-                        .py(if is_mobile { 16.0 } else { 20.0 })
+                        .pt(if is_mobile { 16.0 } else { 20.0 })
+                        .pb(104.0)
                         .child(list),
                 ),
         )
@@ -1904,7 +1951,8 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(if is_mobile { 14.0 } else { 24.0 })
-                        .py(if is_mobile { 16.0 } else { 20.0 })
+                        .pt(if is_mobile { 16.0 } else { 20.0 })
+                        .pb(104.0)
                         .child(list),
                 ),
         )

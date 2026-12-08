@@ -80,6 +80,78 @@ impl PdfPageLayout {
             .iter()
             .find(|l| nx >= l.x0 && nx <= l.x1 && ny >= l.y0 && ny <= l.y1)
     }
+
+    /// Returns true if two words sit on the same visual horizontal line.
+    fn same_line(a: &PdfWord, b: &PdfWord) -> bool {
+        let a_h = (a.y1 - a.y0).max(0.008);
+        let b_h = (b.y1 - b.y0).max(0.008);
+        let tol = a_h.max(b_h) * 0.65;
+        let a_cy = (a.y0 + a.y1) * 0.5;
+        let b_cy = (b.y0 + b.y1) * 0.5;
+        (a_cy - b_cy).abs() <= tol
+    }
+
+    /// Returns the inclusive `(start, end)` word index range for the visual line containing `word_ix`.
+    pub fn line_range(&self, word_ix: usize) -> Option<(usize, usize)> {
+        let anchor = self.words.get(word_ix)?;
+        let mut start = word_ix;
+        while start > 0 && Self::same_line(&self.words[start - 1], anchor) {
+            start -= 1;
+        }
+        let mut end = word_ix;
+        while end + 1 < self.words.len() && Self::same_line(&self.words[end + 1], anchor) {
+            end += 1;
+        }
+        Some((start, end))
+    }
+
+    /// Merges selected words `[start..=end]` into one normalized `[x0, y0, x1, y1]` rect per line
+    /// so rendering selection highlights stays fast even for large selections.
+    pub fn selection_rects(&self, start: usize, end: usize) -> Vec<[f32; 4]> {
+        if self.words.is_empty() || start > end || start >= self.words.len() {
+            return Vec::new();
+        }
+        let end = end.min(self.words.len() - 1);
+        let mut rects: Vec<[f32; 4]> = Vec::new();
+        let mut cur_word = &self.words[start];
+        let mut cur = [cur_word.x0, cur_word.y0, cur_word.x1, cur_word.y1];
+        for w in &self.words[start + 1..=end] {
+            if Self::same_line(cur_word, w) && w.x0 >= cur[0] - 0.02 {
+                cur[0] = cur[0].min(w.x0);
+                cur[1] = cur[1].min(w.y0);
+                cur[2] = cur[2].max(w.x1);
+                cur[3] = cur[3].max(w.y1);
+            } else {
+                rects.push(cur);
+                cur = [w.x0, w.y0, w.x1, w.y1];
+            }
+            cur_word = w;
+        }
+        rects.push(cur);
+        rects
+    }
+
+    /// Extracts clean text for the inclusive word range `[start..=end]`, preserving line breaks.
+    pub fn extract_text(&self, start: usize, end: usize) -> String {
+        if self.words.is_empty() || start > end || start >= self.words.len() {
+            return String::new();
+        }
+        let end = end.min(self.words.len() - 1);
+        let mut out = String::new();
+        let mut prev: Option<&PdfWord> = None;
+        for w in &self.words[start..=end] {
+            if let Some(p) = prev {
+                if Self::same_line(p, w) {
+                    out.push(' ');
+                } else {
+                    out.push('\n');
+                }
+            }
+            out.push_str(&w.text);
+            prev = Some(w);
+        }
+        out
+    }
 }
 
 pub fn is_previewable(kind: &str) -> bool {
@@ -477,6 +549,9 @@ mod tests {
         assert_eq!(layout.hit_word_exact(0.80, 0.80), None);
         assert_eq!(layout.hit_word(0.15, 0.12), Some(0));
         assert_eq!(layout.hit_word(0.35, 0.12), Some(1));
+        assert_eq!(layout.line_range(0), Some((0, 1)));
+        assert_eq!(layout.selection_rects(0, 1), vec![[0.10, 0.10, 0.45, 0.15]]);
+        assert_eq!(layout.extract_text(0, 1), "Hello World");
         assert_eq!(
             layout.hit_link(0.2, 0.22).map(|l| l.uri.as_str()),
             Some("https://example.com")

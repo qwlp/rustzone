@@ -25,10 +25,10 @@ fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El
             .py(16.0)
             .center()
             .fill(dimmer),
-        8.0,
+        10.0,
     )
     .transition(motion::backdrop_transition())
-    .transition_motion(motion::SNAPPY, motion::SNAPPY)
+    .transition_motion(motion::SMOOTH, motion::SNAPPY)
     .modal(true, dismiss)
     .child(card)
 }
@@ -989,7 +989,7 @@ impl RustZone {
                                     button_icon("settings/check-updates", "refresh", label)
                                         .on_press(|s: &mut RustZone| s.check_for_updates(true))
                                 };
-                                if is_mobile {
+                                let header = if is_mobile {
                                     col()
                                         .w_full()
                                         .gap(10.0)
@@ -1003,6 +1003,37 @@ impl RustZone {
                                         .gap(10.0)
                                         .child(update_info)
                                         .child(update_btn)
+                                };
+                                if self.update_installing {
+                                    let prog = self.update_progress.as_ref();
+                                    let label = prog
+                                        .map(|pr| pr.stage.as_str())
+                                        .unwrap_or("Installing update…");
+                                    let detail = prog.and_then(|pr| match pr.total {
+                                        Some(t) if pr.downloaded > 0 => Some(format!(
+                                            "{} / {}",
+                                            cache::format_bytes(pr.downloaded),
+                                            cache::format_bytes(t)
+                                        )),
+                                        _ if pr.downloaded > 0 => {
+                                            Some(cache::format_bytes(pr.downloaded))
+                                        }
+                                        _ => None,
+                                    });
+                                    let frac = prog.and_then(|pr| pr.fraction);
+                                    col()
+                                        .w_full()
+                                        .gap(10.0)
+                                        .child(header)
+                                        .child(crate::ui::progress_card(
+                                            "settings/update-progress",
+                                            label,
+                                            detail.as_deref(),
+                                            frac,
+                                            true,
+                                        ))
+                                } else {
+                                    header
                                 }
                             })
                             .child(

@@ -1,17 +1,20 @@
 //! Course Content browser: module sidebar, topic list, and live inline preview pane.
 use crate::{
-    AppMsg, ContentPreview, RustZone,
+    AppMsg, ContentPreview, LoadProgress, RustZone,
     api::{Module, Toc, Topic},
     cache, motion, office, platform, preview,
     theme::palette,
     ui::{
-        button_accent, caption, divider_color, divider_subtle, font_ui, h_divider,
-        icon, icon_button, pill, r_md, r_sm, rgb, scroll_spec, tint,
+        breakable_name, button, button_accent, caption, divider_color, divider_subtle, font_ui,
+        h_divider, icon, icon_button, pill, progress_card, r_md, r_sm, rgb, scroll_spec, tint,
     },
     views::topic_icon_and_color,
 };
-use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text};
-use std::sync::Arc;
+use rune::{Color, Cursor, El, ScrollPos, SurfaceFit, col, el, row, text};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone)]
 pub enum Entry {
@@ -82,27 +85,118 @@ impl RustZone {
         }
         let rev = cache::topic_revision(&topic);
         let existing = self.downloads.get_existing(tid, &rev);
-        let Some(local_path) = existing else {
+        if existing.is_none() && (!topic.file() || self.client.is_none()) {
             return;
-        };
+        }
         self.content_preview_pending.insert(tid);
+        self.content_preview_progress.insert(
+            tid,
+            LoadProgress {
+                label: if existing.is_some() {
+                    format!("Preparing {} preview…", kind)
+                } else {
+                    format!("Downloading {}…", kind)
+                },
+                detail: None,
+                fraction: Some(0.05),
+            },
+        );
+        let client = self.client.clone();
         let cache_limit = self.state.preview_cache_limit_mb;
         let gen_counter = Arc::clone(&self.content_preview_gen);
-        let my_gen = gen_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let my_gen = gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
         self.spawn_bg(move |tx, waker| {
-            let mut stream_rest: Option<(std::path::PathBuf, Vec<f32>, usize)> = None;
+            let send = |msg: AppMsg| {
+                let _ = tx.send_blocking(msg);
+                if let Some(w) = &waker {
+                    w();
+                }
+            };
+            let send_prog = |label: String, detail: Option<String>, fraction: Option<f32>| {
+                send(AppMsg::ContentPreviewProgress {
+                    topic_id: tid,
+                    progress: LoadProgress {
+                        label,
+                        detail,
+                        fraction,
+                    },
+                });
+            };
+
+            let local_path = match existing {
+                Some(p) => {
+                    send_prog(format!("Reading cached {}…", kind), None, Some(0.55));
+                    p
+                }
+                None => {
+                    let Some(c) = client else {
+                        send(AppMsg::ContentPreviewReady {
+                            topic_id: tid,
+                            preview: ContentPreview::Error("Offline and not cached locally".into()),
+                        });
+                        return;
+                    };
+                    let k = kind.clone();
+                    match c.download_with_progress(&topic, |dl, total| {
+                        let detail = match total {
+                            Some(t) => Some(format!(
+                                "{} / {}",
+                                cache::format_bytes(dl),
+                                cache::format_bytes(t)
+                            )),
+                            None if dl > 0 => Some(cache::format_bytes(dl)),
+                            None => None,
+                        };
+                        let frac = total
+                            .filter(|&t| t > 0)
+                            .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
+                        send_prog(format!("Downloading {k}…"), detail, frac);
+                    }) {
+                        Ok(p) => {
+                            send(AppMsg::ContentPreviewCached {
+                                topic_id: tid,
+                                rev: rev.clone(),
+                                path: p.clone(),
+                            });
+                            p
+                        }
+                        Err(e) => {
+                            send(AppMsg::ContentPreviewReady {
+                                topic_id: tid,
+                                preview: ContentPreview::Error(e.to_string()),
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+
             let result = if office::is_native_office(&kind) {
+                send_prog(format!("Parsing {} spreadsheet…", kind), None, Some(0.85));
                 match office::parse_office_file(&local_path, tid, &rev, &kind) {
                     Ok(wb) => ContentPreview::Workbook(wb),
                     Err(e) => ContentPreview::Error(e.to_string()),
                 }
             } else {
+                if kind != "PDF" {
+                    send_prog(
+                        format!("Converting {} to PDF…", kind),
+                        Some("Preparing document layout".into()),
+                        Some(0.75),
+                    );
+                } else {
+                    send_prog("Preparing PDF…".into(), None, Some(0.75));
+                }
                 match preview::ensure_pdf_path(&local_path, tid, &rev, &kind, cache_limit) {
                     Ok(pdf_path) => match preview::inspect_pdf_aspects(&pdf_path) {
                         Ok((total, aspects)) => {
                             let mut pages = Vec::new();
-                            let initial_end = total.min(2);
-                            let preview_cap = total.min(12);
+                            let initial_end = total.min(3);
+                            send_prog(
+                                format!("Rendering first {} pages…", initial_end.max(1)),
+                                Some(format!("0 / {initial_end} pages")),
+                                Some(0.80),
+                            );
                             // Render at exact 2x display width (344 * 2 = 688) for crisp HiDPI text
                             // without 3:1 bilinear stroke drop-out.
                             let _ = preview::stream_pdf_pages(
@@ -111,25 +205,29 @@ impl RustZone {
                                 initial_end,
                                 688.0,
                                 |ix, px| {
-                                    if gen_counter.load(std::sync::atomic::Ordering::Relaxed)
-                                        != my_gen
-                                    {
+                                    if gen_counter.load(Ordering::Relaxed) != my_gen {
                                         return false;
                                     }
                                     let aspect = aspects.get(ix).copied().unwrap_or(1.414);
                                     pages.push((px, aspect));
+                                    let done_n = pages.len();
+                                    let frac = 0.80
+                                        + 0.18
+                                            * (done_n as f32 / initial_end.max(1) as f32);
+                                    send_prog(
+                                        format!("Rendering preview…"),
+                                        Some(format!("{done_n} / {initial_end} pages")),
+                                        Some(frac),
+                                    );
                                     true
                                 },
                             );
-                            let has_more = initial_end < preview_cap;
-                            if has_more {
-                                stream_rest = Some((pdf_path.clone(), aspects, preview_cap));
-                            }
                             ContentPreview::Pdf {
                                 pdf_path,
                                 pages,
+                                aspects,
                                 total,
-                                loading_more: has_more,
+                                loading_more: false,
                             }
                         }
                         Err(e) => ContentPreview::Error(e.to_string()),
@@ -137,42 +235,51 @@ impl RustZone {
                     Err(e) => ContentPreview::Error(e.to_string()),
                 }
             };
-            let _ = tx.send_blocking(AppMsg::ContentPreviewReady {
+            send(AppMsg::ContentPreviewReady {
                 topic_id: tid,
                 preview: result,
             });
+        });
+    }
+
+    pub fn load_more_content_preview_pages(&mut self, topic_id: u64) {
+        let Some(ContentPreview::Pdf {
+            pdf_path,
+            pages,
+            aspects,
+            total,
+            loading_more,
+        }) = self.content_previews.get_mut(&topic_id)
+        else {
+            return;
+        };
+        if *loading_more || pages.len() >= *total {
+            return;
+        }
+        *loading_more = true;
+        let start = pages.len();
+        let end = (start + 4).min(*total);
+        let pdf_path = pdf_path.clone();
+        let aspects = aspects.clone();
+        let gen_counter = Arc::clone(&self.content_preview_gen);
+        let my_gen = gen_counter.load(Ordering::Relaxed);
+        self.spawn_bg(move |tx, waker| {
+            let mut batch = Vec::with_capacity(end.saturating_sub(start));
+            let _ = preview::stream_pdf_pages(&pdf_path, start, end, 688.0, |ix, px| {
+                if gen_counter.load(Ordering::Relaxed) != my_gen {
+                    return false;
+                }
+                let aspect = aspects.get(ix).copied().unwrap_or(1.414);
+                batch.push((px, aspect));
+                true
+            });
+            let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
+                topic_id,
+                pages: batch,
+                done: true,
+            });
             if let Some(w) = &waker {
                 w();
-            }
-
-            // Stream up to 12 pages for the inline inspector pane, cancelling on topic switch.
-            if let Some((pdf_path, aspects, cap)) = stream_rest {
-                let mut batch = Vec::new();
-                let _ = preview::stream_pdf_pages(&pdf_path, 2, cap, 688.0, |ix, px| {
-                    if gen_counter.load(std::sync::atomic::Ordering::Relaxed) != my_gen {
-                        return false;
-                    }
-                    let aspect = aspects.get(ix).copied().unwrap_or(1.414);
-                    batch.push((px, aspect));
-                    if batch.len() >= 3 {
-                        let send_batch = std::mem::take(&mut batch);
-                        let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
-                            topic_id: tid,
-                            pages: send_batch,
-                        });
-                        if let Some(w) = &waker {
-                            w();
-                        }
-                    }
-                    true
-                });
-                let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
-                    topic_id: tid,
-                    pages: batch,
-                });
-                if let Some(w) = &waker {
-                    w();
-                }
             }
         });
     }
@@ -304,7 +411,9 @@ impl RustZone {
         let entries = entries_for(toc, self.module, self.query());
         let mut list_col = col()
             .w_full()
-            .padding(if is_mobile { 12.0 } else { 16.0 })
+            .px(if is_mobile { 12.0 } else { 16.0 })
+            .pt(if is_mobile { 12.0 } else { 16.0 })
+            .pb(104.0)
             .gap(6.0);
 
         if let Some(mid) = self.module
@@ -603,6 +712,7 @@ impl RustZone {
                                 .gap(10.0)
                                 .child(
                                     el().size(36.0, 36.0)
+                                        .shrink_by(0.0)
                                         .radius(r_md())
                                         .continuous_corners()
                                         .fill(tint(p.accent, 0x24))
@@ -610,7 +720,7 @@ impl RustZone {
                                         .child(icon("folder", 18.0, rgb(p.accent))),
                                 )
                                 .child(
-                                    text(m.title.as_str())
+                                    text(breakable_name(m.title.as_str()))
                                         .font(font_ui(15.0, 700.0))
                                         .color(rgb(p.foreground))
                                         .grow(1.0)
@@ -698,7 +808,9 @@ impl RustZone {
 
                 let mut inner = col()
                     .w_full()
-                    .padding(18.0)
+                    .px(18.0)
+                    .pt(18.0)
+                    .pb(104.0)
                     .gap(14.0)
                     .child(
                         row()
@@ -707,6 +819,7 @@ impl RustZone {
                             .gap(10.0)
                             .child(
                                 el().size(34.0, 34.0)
+                                    .shrink_by(0.0)
                                     .radius(r_md())
                                     .continuous_corners()
                                     .fill(tint(color, 0x24))
@@ -720,13 +833,13 @@ impl RustZone {
                                     .items_start()
                                     .gap(5.0)
                                     .child(
-                                        text(topic.title.as_str())
+                                        text(breakable_name(topic.title.as_str()))
                                             .w_full()
                                             .font(font_ui(13.5, 600.0))
                                             .color(rgb(p.foreground))
                                             .wrap(),
                                     )
-                                    .child(pill(kind, color)),
+                                    .child(pill(kind.clone(), color)),
                             ),
                     )
                     .child(actions)
@@ -752,24 +865,36 @@ impl RustZone {
                 }
 
                 // Inline PDF / Workbook preview if available
+                let mut scroll_load_threshold: Option<f32> = None;
                 if let Some(prev) = self.content_previews.get(&tid) {
                     match prev {
-                        ContentPreview::Pdf { pages, total, .. } => {
+                        ContentPreview::Pdf {
+                            pages,
+                            total,
+                            loading_more,
+                            ..
+                        } => {
                             let mut pages_col = col().w_full().gap(10.0).child(
                                 row()
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .child(caption(format!("{}/{} pages", pages.len(), total)))
-                                    .child(if pages.len() < *total {
-                                        caption("Loading…")
+                                    .child(caption(format!(
+                                        "Showing {} of {} pages",
+                                        pages.len(),
+                                        total
+                                    )))
+                                    .child(if *loading_more {
+                                        caption("Loading more…")
                                     } else {
                                         el()
                                     }),
                             );
+                            let mut pages_total_h = 180.0_f32;
                             for (ix, (px, aspect)) in pages.iter().enumerate() {
                                 let w = 344.0;
                                 let h = (w * aspect).clamp(160.0, 620.0);
+                                pages_total_h += h + 10.0;
                                 let open_t = Arc::clone(&topic_open_page);
                                 pages_col = pages_col.child(
                                     el().key(format!("inline-pdf/{tid}/{ix}"))
@@ -783,6 +908,47 @@ impl RustZone {
                                             s.open_topic(Arc::clone(&open_t))
                                         }),
                                 );
+                            }
+                            if pages.len() < *total {
+                                if *loading_more {
+                                    let detail = format!("{} of {} pages loaded", pages.len(), total);
+                                    let frac = pages.len() as f32 / (*total).max(1) as f32;
+                                    pages_col = pages_col.child(progress_card(
+                                        format!("inline-pdf-more/{tid}"),
+                                        "Loading more pages…",
+                                        Some(&detail),
+                                        Some(frac),
+                                        true,
+                                    ));
+                                } else {
+                                    scroll_load_threshold = Some((pages_total_h - 280.0).max(120.0));
+                                    let remaining = total.saturating_sub(pages.len());
+                                    pages_col = pages_col.child(
+                                        row()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(8.0)
+                                            .px(10.0)
+                                            .py(8.0)
+                                            .radius(r_sm())
+                                            .fill(tint(p.foreground, 0x06))
+                                            .border(1.0, divider_subtle())
+                                            .child(caption(format!(
+                                                "Scroll to load {remaining} more {}",
+                                                if remaining == 1 { "page" } else { "pages" }
+                                            )))
+                                            .child(
+                                                button(
+                                                    format!("inline-pdf-load/{tid}"),
+                                                    "Load more",
+                                                )
+                                                .on_press(move |s: &mut RustZone| {
+                                                    s.load_more_content_preview_pages(tid);
+                                                }),
+                                            ),
+                                    );
+                                }
                             }
                             inner = inner.child(pages_col);
                         }
@@ -807,19 +973,52 @@ impl RustZone {
                             inner = inner.child(caption(format!("Preview error: {e}")));
                         }
                     }
+                } else if self.content_preview_pending.contains(&tid) {
+                    let prog = self.content_preview_progress.get(&tid);
+                    let label = prog
+                        .map(|pr| pr.label.as_str())
+                        .unwrap_or("Preparing preview…");
+                    let detail = prog.and_then(|pr| pr.detail.as_deref());
+                    let frac = prog.and_then(|pr| pr.fraction);
+                    inner = inner.child(progress_card(
+                        format!("inspector-prog/{tid}"),
+                        label,
+                        detail,
+                        frac,
+                        true,
+                    ));
+                } else if preview::is_previewable(&kind) || office::is_native_office(&kind) {
+                    inner = inner.child(caption(if self.client.is_none() {
+                        "Offline — not cached locally."
+                    } else {
+                        "Click Open to view full content."
+                    }));
                 } else {
                     inner = inner.child(caption("Click Open to view full content."));
                 }
 
-                pane = pane.child(
-                    col()
-                        .key("scroll/content-preview")
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(scroll_spec())
-                        .child(inner),
-                );
+                let mut scroll_col = col()
+                    .key("scroll/content-preview")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(scroll_spec());
+                if let Some(threshold_y) = scroll_load_threshold {
+                    let tx_msg = self.tx_msg.clone();
+                    let waker = self.waker.clone();
+                    let fired = Arc::new(AtomicBool::new(false));
+                    scroll_col = scroll_col.on_scroll_offset(move |pos: ScrollPos| {
+                        let visible_bottom = pos.offset[1] + pos.viewport[1];
+                        if visible_bottom >= threshold_y && !fired.swap(true, Ordering::Relaxed) {
+                            let _ = tx_msg
+                                .try_send(AppMsg::ContentPreviewLoadMore { topic_id: tid });
+                            if let Some(w) = &waker {
+                                w();
+                            }
+                        }
+                    });
+                }
+                pane = pane.child(scroll_col.child(inner));
             }
         }
         pane

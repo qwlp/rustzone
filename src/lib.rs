@@ -133,16 +133,62 @@ pub struct AssignmentView {
     pub show_submission_form: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct LoadProgress {
+    pub label: String,
+    pub detail: Option<String>,
+    pub fraction: Option<f32>,
+}
+
 pub enum ContentPreview {
     Text(String),
     Pdf {
         pdf_path: PathBuf,
         pages: Vec<(Pixels, f32)>,
+        aspects: Vec<f32>,
         total: usize,
         loading_more: bool,
     },
     Workbook(office::NativeOfficeDoc),
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdfSelection {
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+    pub dragging: bool,
+}
+
+impl PdfSelection {
+    pub fn ordered(self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn page_range(self, page_ix: usize, word_count: usize) -> Option<(usize, usize)> {
+        if word_count == 0 {
+            return None;
+        }
+        let ((sp, sw), (ep, ew)) = self.ordered();
+        if page_ix < sp || page_ix > ep {
+            return None;
+        }
+        let start = if page_ix == sp {
+            sw.min(word_count - 1)
+        } else {
+            0
+        };
+        let end = if page_ix == ep {
+            ew.min(word_count - 1)
+        } else {
+            word_count - 1
+        };
+        (start <= end).then_some((start, end))
+    }
 }
 
 pub struct DocPreview {
@@ -163,6 +209,8 @@ pub struct DocPreview {
     pub scroll_pos: Arc<Mutex<([f32; 2], [f32; 2])>>,
     pub page_texts: Vec<String>,
     pub page_layouts: Vec<preview::PdfPageLayout>,
+    pub selection: Option<PdfSelection>,
+    pub drag_anchor: Option<(usize, usize)>,
     pub zoom: f32,
     pub zoom_target: f32,
     pub zoom_anchor: Option<(f32, f32)>,
@@ -173,6 +221,7 @@ pub struct DocPreview {
     pub match_index: usize,
     pub loading: bool,
     pub loading_more: bool,
+    pub progress: Option<LoadProgress>,
     pub error: Option<String>,
 }
 
@@ -221,6 +270,10 @@ pub enum AppMsg {
         url: String,
         path: PathBuf,
     },
+    DocPreviewProgress {
+        nav: u64,
+        progress: LoadProgress,
+    },
     DocPreviewReady {
         nav: u64,
         local_path: PathBuf,
@@ -246,13 +299,26 @@ pub enum AppMsg {
         start: usize,
         end: usize,
     },
+    ContentPreviewProgress {
+        topic_id: u64,
+        progress: LoadProgress,
+    },
+    ContentPreviewCached {
+        topic_id: u64,
+        rev: String,
+        path: PathBuf,
+    },
     ContentPreviewReady {
         topic_id: u64,
         preview: ContentPreview,
     },
+    ContentPreviewLoadMore {
+        topic_id: u64,
+    },
     ContentPreviewMorePages {
         topic_id: u64,
         pages: Vec<(Pixels, f32)>,
+        done: bool,
     },
     AssignmentLoaded {
         nav: u64,
@@ -313,6 +379,7 @@ pub enum AppMsg {
         manual: bool,
         result: Result<updater::UpdateCheckResult, String>,
     },
+    UpdateProgress(updater::UpdateProgress),
     UpdateInstallFinished(Result<updater::InstallOutcome, String>),
     SettingsInfoLoaded {
         themes: Vec<theme::ThemeEntry>,
@@ -343,6 +410,7 @@ pub struct RustZone {
     pub pull_refresh_armed: Arc<std::sync::atomic::AtomicBool>,
     pub image_cache: Option<ImageCache>,
     pub decoded_images: HashMap<PathBuf, Image>,
+    pub pending_image_decodes: HashSet<PathBuf>,
 
     pub cookie_file: PathBuf,
     pub client: Option<Client>,
@@ -391,6 +459,7 @@ pub struct RustZone {
     pub content_preview_zoom: f32,
     pub content_previews: HashMap<u64, ContentPreview>,
     pub content_preview_pending: HashSet<u64>,
+    pub content_preview_progress: HashMap<u64, LoadProgress>,
     pub content_preview_gen: Arc<AtomicU64>,
     pub resource_filter: Option<String>,
     pub resource_filters_open: bool,
@@ -446,6 +515,7 @@ pub struct RustZone {
     pub update_dismissed: bool,
     pub update_checking: bool,
     pub update_installing: bool,
+    pub update_progress: Option<updater::UpdateProgress>,
     pub update_status: Option<String>,
     last_theme_poll: f64,
     theme_stamp: theme::ThemeStamp,
@@ -482,6 +552,7 @@ impl RustZone {
             pull_refresh_armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_cache: None,
             decoded_images: HashMap::new(),
+            pending_image_decodes: HashSet::new(),
             cookie_file: options.cookie,
             client: None,
             courses: Vec::new(),
@@ -526,6 +597,7 @@ impl RustZone {
             content_preview_zoom: 1.0,
             content_previews: HashMap::new(),
             content_preview_pending: HashSet::new(),
+            content_preview_progress: HashMap::new(),
             content_preview_gen: Arc::new(AtomicU64::new(1)),
             resource_filter: None,
             resource_filters_open: false,
@@ -577,6 +649,7 @@ impl RustZone {
             update_dismissed: false,
             update_checking: false,
             update_installing: false,
+            update_progress: None,
             update_status: None,
             last_theme_poll: 0.0,
             theme_stamp: theme::ThemeStamp::current(&theme::theme_source_path()),
@@ -662,6 +735,9 @@ impl RustZone {
                 self.decoded_images.remove(&evict);
             }
             let img = cache.file(&path, max_logical, 2.0);
+            if !img.is_ready() {
+                self.pending_image_decodes.insert(path.clone());
+            }
             self.decoded_images.insert(path, img);
         }
     }
@@ -772,10 +848,21 @@ impl RustZone {
             return;
         }
         self.update_installing = true;
+        self.update_progress = Some(updater::UpdateProgress {
+            stage: format!("Preparing v{}…", info.version),
+            downloaded: 0,
+            total: (info.asset_size > 0).then_some(info.asset_size),
+            fraction: Some(0.02),
+        });
         self.update_status = Some(format!("Downloading RustZone v{}…", info.version));
-        self.status_message = Some(format!("Downloading update v{}…", info.version));
         self.spawn_bg(move |tx, waker| {
-            let result = updater::download_and_install(&info).map_err(|e| format!("{e:#}"));
+            let result = updater::download_and_install_with_progress(&info, |progress| {
+                let _ = tx.send_blocking(AppMsg::UpdateProgress(progress));
+                if let Some(w) = &waker {
+                    w();
+                }
+            })
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(AppMsg::UpdateInstallFinished(result));
             if let Some(w) = waker {
                 w();
@@ -806,9 +893,18 @@ impl RustZone {
                         let c_clone = client.clone();
                         let list = courses.clone();
                         send(AppMsg::CoursesLoaded(client, courses));
+                        // Fetch any uncached course thumbnails first so cards populate immediately
+                        // without waiting behind per-course TOC/news/deadlines/grades requests.
+                        for course in &list {
+                            if !course.image_url.is_empty()
+                                && let Ok(path) = c_clone.image(course)
+                            {
+                                send(AppMsg::CourseImage(course.id, path));
+                            }
+                        }
                         for course in list {
                             let id = course.id;
-                            let image = c_clone.image(&course).ok();
+                            let image = None;
                             let toc = c_clone.toc(id).ok().map(|t| {
                                 cache::save_toc(id, &t);
                                 Arc::new(t)
@@ -1594,6 +1690,8 @@ impl RustZone {
             scroll_pos: Arc::new(Mutex::new(([0.0, 0.0], [1000.0, 700.0]))),
             page_texts: Vec::new(),
             page_layouts: Vec::new(),
+            selection: None,
+            drag_anchor: None,
             zoom: 1.0,
             zoom_target: 1.0,
             zoom_anchor: None,
@@ -1604,6 +1702,11 @@ impl RustZone {
             match_index: 0,
             loading: true,
             loading_more: true,
+            progress: Some(LoadProgress {
+                label: format!("Opening {}…", kind),
+                detail: None,
+                fraction: Some(0.05),
+            }),
             error: None,
         });
 
@@ -1618,13 +1721,63 @@ impl RustZone {
                     w();
                 }
             };
+            let send_prog = |label: String, detail: Option<String>, fraction: Option<f32>| {
+                send(AppMsg::DocPreviewProgress {
+                    nav,
+                    progress: LoadProgress {
+                        label,
+                        detail,
+                        fraction,
+                    },
+                });
+            };
             let local = match existing {
-                Some(p) => Ok(p),
+                Some(p) => {
+                    send_prog(format!("Reading cached {}…", kind), None, Some(0.62));
+                    Ok(p)
+                }
                 None => match client {
                     Some(c) if topic.url.starts_with("/d2l/api/le/") => {
-                        c.download_assignment_file(&topic.title, &topic.url, false)
+                        let k = kind.clone();
+                        c.download_assignment_file_with_progress(
+                            &topic.title,
+                            &topic.url,
+                            false,
+                            |dl, total| {
+                                let detail = match total {
+                                    Some(t) => Some(format!(
+                                        "{} / {}",
+                                        cache::format_bytes(dl),
+                                        cache::format_bytes(t)
+                                    )),
+                                    None if dl > 0 => Some(cache::format_bytes(dl)),
+                                    None => None,
+                                };
+                                let frac = total
+                                    .filter(|&t| t > 0)
+                                    .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
+                                send_prog(format!("Downloading {k}…"), detail, frac);
+                            },
+                        )
                     }
-                    Some(c) => c.download(&topic),
+                    Some(c) => {
+                        let k = kind.clone();
+                        c.download_with_progress(&topic, |dl, total| {
+                            let detail = match total {
+                                Some(t) => Some(format!(
+                                    "{} / {}",
+                                    cache::format_bytes(dl),
+                                    cache::format_bytes(t)
+                                )),
+                                None if dl > 0 => Some(cache::format_bytes(dl)),
+                                None => None,
+                            };
+                            let frac = total
+                                .filter(|&t| t > 0)
+                                .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
+                            send_prog(format!("Downloading {k}…"), detail, frac);
+                        })
+                    }
                     None => Err(anyhow::anyhow!("Offline and file not cached locally")),
                 },
             };
@@ -1645,6 +1798,11 @@ impl RustZone {
             };
 
             if office::is_native_office(&kind) {
+                send_prog(
+                    format!("Parsing {} spreadsheet…", kind),
+                    None,
+                    Some(0.85),
+                );
                 match office::parse_office_file(&local_path, topic.topic_id, &rev, &kind) {
                     Ok(doc) => {
                         send(AppMsg::DocPreviewReady {
@@ -1672,6 +1830,15 @@ impl RustZone {
                 return;
             }
 
+            if kind != "PDF" {
+                send_prog(
+                    format!("Converting {} to PDF…", kind),
+                    Some("Preparing document layout".into()),
+                    Some(0.76),
+                );
+            } else {
+                send_prog("Preparing PDF…".into(), None, Some(0.78));
+            }
             let pdf_path = match preview::ensure_pdf_path(
                 &local_path,
                 topic.topic_id,
@@ -1694,6 +1861,7 @@ impl RustZone {
                 }
             };
 
+            send_prog("Inspecting pages…".into(), None, Some(0.90));
             let (total_pages, layouts) = match preview::inspect_pdf_layouts(&pdf_path) {
                 Ok(res) => res,
                 Err(e) => {
@@ -1992,6 +2160,58 @@ impl RustZone {
             prev.active_render_gen.store(0, Ordering::Relaxed);
         }
         self.doc_preview = None;
+    }
+
+    pub fn preview_selected_text(&self) -> Option<String> {
+        let prev = self.doc_preview.as_ref()?;
+        let sel = prev.selection?;
+        let ((sp, _), (ep, _)) = sel.ordered();
+        let mut parts = Vec::new();
+        for page_ix in sp..=ep {
+            let Some(layout) = prev.page_layouts.get(page_ix) else {
+                continue;
+            };
+            if let Some((start, end)) = sel.page_range(page_ix, layout.words.len()) {
+                let txt = layout.extract_text(start, end);
+                if !txt.is_empty() {
+                    parts.push(txt);
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
+    pub fn select_all_preview_text(&mut self) -> bool {
+        let Some(prev) = &mut self.doc_preview else {
+            return false;
+        };
+        let first = prev
+            .page_layouts
+            .iter()
+            .enumerate()
+            .find(|(_, l)| !l.words.is_empty())
+            .map(|(p, _)| (p, 0));
+        let last = prev
+            .page_layouts
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, l)| !l.words.is_empty())
+            .map(|(p, l)| (p, l.words.len() - 1));
+        if let (Some(anchor), Some(focus)) = (first, last) {
+            prev.selection = Some(PdfSelection {
+                anchor,
+                focus,
+                dragging: false,
+            });
+            true
+        } else {
+            false
+        }
     }
 
     pub fn yank_file_to_clipboard(&mut self, path: &std::path::Path, label: &str) {
@@ -2707,6 +2927,19 @@ impl RustZone {
             changed = true;
         }
 
+        // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
+        if !self.pending_image_decodes.is_empty() {
+            let before = self.pending_image_decodes.len();
+            self.pending_image_decodes.retain(|p| {
+                self.decoded_images
+                    .get(p)
+                    .is_some_and(|img| !img.is_ready())
+            });
+            if self.pending_image_decodes.len() != before {
+                changed = true;
+            }
+        }
+
         // Auto-dismiss toast after 4.0 seconds
         if let Some((_, at)) = &self.toast
             && at.elapsed() >= Duration::from_secs(4)
@@ -2985,6 +3218,13 @@ impl RustZone {
                     self.page_images.insert(url, path.clone());
                     self.ensure_image_loaded(path);
                 }
+                AppMsg::DocPreviewProgress { nav, progress } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.progress = Some(progress);
+                    }
+                }
                 AppMsg::DocPreviewReady {
                     nav,
                     local_path,
@@ -3017,6 +3257,7 @@ impl RustZone {
                         prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
                         prev.page_layouts = layouts;
                         prev.loading = false;
+                        prev.progress = None;
                         if prev.pdf_path.is_none() || total_pages == 0 || error.is_some() {
                             prev.loading_more = false;
                         }
@@ -3080,8 +3321,20 @@ impl RustZone {
                         self.ensure_preview_pages();
                     }
                 }
+                AppMsg::ContentPreviewProgress { topic_id, progress } => {
+                    self.content_preview_progress.insert(topic_id, progress);
+                }
+                AppMsg::ContentPreviewCached {
+                    topic_id,
+                    rev,
+                    path,
+                } => {
+                    self.downloads.record(topic_id, path, rev);
+                    self.cached_topics.insert(topic_id);
+                }
                 AppMsg::ContentPreviewReady { topic_id, preview } => {
                     self.content_preview_pending.remove(&topic_id);
+                    self.content_preview_progress.remove(&topic_id);
                     if self.content_previews.len() >= 6
                         && let Some(evict) = self
                             .content_previews
@@ -3093,7 +3346,14 @@ impl RustZone {
                     }
                     self.content_previews.insert(topic_id, preview);
                 }
-                AppMsg::ContentPreviewMorePages { topic_id, pages } => {
+                AppMsg::ContentPreviewLoadMore { topic_id } => {
+                    self.load_more_content_preview_pages(topic_id);
+                }
+                AppMsg::ContentPreviewMorePages {
+                    topic_id,
+                    pages,
+                    done,
+                } => {
                     if let Some(ContentPreview::Pdf {
                         pages: existing,
                         loading_more,
@@ -3101,7 +3361,9 @@ impl RustZone {
                     }) = self.content_previews.get_mut(&topic_id)
                     {
                         existing.extend(pages);
-                        *loading_more = false;
+                        if done {
+                            *loading_more = false;
+                        }
                     }
                 }
                 AppMsg::AssignmentLoaded { nav, result } => {
@@ -3364,8 +3626,24 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::UpdateProgress(progress) => {
+                    let detail = match progress.total {
+                        Some(t) if progress.downloaded > 0 => format!(
+                            " ({} / {})",
+                            cache::format_bytes(progress.downloaded),
+                            cache::format_bytes(t)
+                        ),
+                        _ if progress.downloaded > 0 => {
+                            format!(" ({})", cache::format_bytes(progress.downloaded))
+                        }
+                        _ => String::new(),
+                    };
+                    self.update_status = Some(format!("{}{}", progress.stage, detail));
+                    self.update_progress = Some(progress);
+                }
                 AppMsg::UpdateInstallFinished(result) => {
                     self.update_installing = false;
+                    self.update_progress = None;
                     self.status_message = None;
                     match result {
                         Ok(updater::InstallOutcome::Restarting(msg)) => {
@@ -3469,6 +3747,26 @@ impl RustZone {
             }
         }
 
+        // Copy / Select-All for rendered PDF preview
+        if event.is_command('c')
+            && self.doc_preview.is_some()
+            && !self.palette_open
+            && !tx.text_focused()
+            && let Some(selected) = self.preview_selected_text()
+        {
+            tx.copy(selected);
+            self.push_toast("Copied to clipboard");
+            return true;
+        }
+        if event.is_command('a')
+            && self.doc_preview.as_ref().is_some_and(|p| !p.text_mode && p.office.is_none())
+            && !self.palette_open
+            && !tx.text_focused()
+            && self.select_all_preview_text()
+        {
+            return true;
+        }
+
         if event.is_command('k') {
             self.palette_open = !self.palette_open;
             if self.palette_open {
@@ -3552,7 +3850,11 @@ impl RustZone {
                 tx.blur();
                 return true;
             }
-            if self.doc_preview.is_some() {
+            if let Some(prev) = &mut self.doc_preview {
+                if prev.selection.take().is_some() {
+                    prev.drag_anchor = None;
+                    return true;
+                }
                 self.close_doc_preview();
                 return true;
             }
@@ -4221,50 +4523,12 @@ impl RustZone {
             )
         };
 
-        let desktop_course_tabs = if !is_mobile
+        let desktop_course_actions = if !is_mobile
             && !has_subview
             && self.view == View::Course
             && let Some(course) = &self.course
         {
             let course_id = course.id;
-            let course_tab_pill = |key: &str, label: &str, ic: &str, tab: CourseTab| {
-                let active = self.course_tab == tab;
-                let fg = if active {
-                    contrast_text(p.accent)
-                } else {
-                    rgb(p.muted)
-                };
-                motion::interactive(
-                    row()
-                        .key(key)
-                        .px(10.0)
-                        .py(5.5)
-                        .items_center()
-                        .gap(6.0)
-                        .radius(r_md())
-                        .continuous_corners()
-                        .fill(if active {
-                            rgb(p.accent)
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover_fill(if active {
-                            rgb(p.accent)
-                        } else {
-                            tint(p.foreground, 0x0d)
-                        })
-                        .motion(motion::SNAPPY)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| s.set_course_tab(tab))
-                        .child(icon(ic, 13.5, fg))
-                        .child(
-                            text(label)
-                                .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
-                                .color(fg),
-                        ),
-                )
-            };
-
             let sync_btn = if let Some(sync) = &self.course_sync
                 && sync.course_id == course_id
             {
@@ -4306,43 +4570,7 @@ impl RustZone {
                     .on_press(|s: &mut RustZone| s.start_course_offline_sync())
             };
 
-            Some((
-                row()
-                    .key("header/course-tabs")
-                    .items_center()
-                    .gap(3.0)
-                    .transition(motion::view_transition())
-                    .transition_motion(motion::SMOOTH, motion::SNAPPY)
-                    .child(course_tab_pill(
-                        "tab/activity",
-                        "Activity",
-                        "bell",
-                        CourseTab::Activity,
-                    ))
-                    .child(course_tab_pill(
-                        "tab/content",
-                        "Content",
-                        "layers",
-                        CourseTab::Content,
-                    ))
-                    .child(course_tab_pill(
-                        "tab/files",
-                        "Files",
-                        "folder",
-                        CourseTab::Files,
-                    ))
-                    .child(course_tab_pill(
-                        "tab/quizzes",
-                        "Quizzes",
-                        "clipboard-check",
-                        CourseTab::Quizzes,
-                    ))
-                    .child(course_tab_pill(
-                        "tab/grades",
-                        "Grades",
-                        "award",
-                        CourseTab::Grades,
-                    )),
+            Some(
                 row()
                     .items_center()
                     .gap(4.0)
@@ -4353,7 +4581,7 @@ impl RustZone {
                                 s.open_url(&format!("/d2l/home/{course_id}"));
                             }),
                     ),
-            ))
+            )
         } else {
             None
         };
@@ -4379,7 +4607,7 @@ impl RustZone {
                     .child(left)
                     .child(right),
             );
-        } else if let Some((course_tabs, course_actions)) = desktop_course_tabs {
+        } else if let Some(course_actions) = desktop_course_actions {
             hdr = hdr
                 .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
@@ -4392,12 +4620,12 @@ impl RustZone {
                         .items_center()
                         .justify_between()
                         .gap(12.0)
-                        .child(el().max_w(280.0).min_w(0.0).child(left))
-                        .child(course_tabs)
+                        .child(left)
                         .child(
                             row()
                                 .items_center()
                                 .gap(6.0)
+                                .shrink_by(0.0)
                                 .child(course_actions)
                                 .child(el().w(1.0).h(18.0).mx(2.0).fill(ui::divider_subtle()))
                                 .child(right),
@@ -4415,8 +4643,9 @@ impl RustZone {
                         .pr(16.0 + chrome_insets.trailing)
                         .items_center()
                         .justify_between()
+                        .gap(12.0)
                         .child(left)
-                        .child(right),
+                        .child(right.shrink_by(0.0)),
                 );
         }
         hdr
@@ -4574,7 +4803,7 @@ impl RustZone {
             )
     }
 
-    fn mobile_course_bottom_nav(
+    fn course_bottom_nav(
         &self,
         viewport_w: f32,
         viewport_h: f32,
@@ -4591,9 +4820,10 @@ impl RustZone {
         let bar_h = 62.0;
         let horiz_margin = 12.0;
         let inner_w_avail = (viewport_w - safe_left - safe_right).max(300.0);
-        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(280.0, 408.0);
+        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(280.0, 420.0);
         let bar_left = safe_left + ((inner_w_avail - bar_w) * 0.5).max(horiz_margin);
-        let bar_bottom_gap = safe_bottom.max(10.0) + 10.0;
+        let status_lift = if self.status_message.is_some() { 34.0 } else { 0.0 };
+        let bar_bottom_gap = safe_bottom.max(10.0) + 10.0 + status_lift;
         let bar_top = (viewport_h - bar_h - bar_bottom_gap).max(0.0);
 
         let pad = 5.0;
@@ -4622,6 +4852,11 @@ impl RustZone {
                     .gap(2.5)
                     .radius(pill_h * 0.5)
                     .continuous_corners()
+                    .hover_fill(if active {
+                        Color::TRANSPARENT
+                    } else {
+                        tint(p.foreground, 0x0d)
+                    })
                     .motion(motion::SNAPPY)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.set_course_tab(target))
@@ -4724,8 +4959,7 @@ impl RustZone {
             || self.reader.is_some()
             || self.assignment.is_some();
         let show_mobile_nav = is_mobile && !has_subview && self.view != View::Course && kb_inset <= 0.0;
-        let show_mobile_course_nav =
-            is_mobile && !has_subview && self.view == View::Course && kb_inset <= 0.0;
+        let show_course_nav = !has_subview && self.view == View::Course && kb_inset <= 0.0;
 
         // Main workspace body
         let safe_area = [safe_top, safe_right, safe_bottom, safe_left];
@@ -4783,12 +5017,76 @@ impl RustZone {
         {
             let release_url = info.html_url.clone();
             let installing = self.update_installing;
-            let update_label = if installing {
-                format!("Updating to v{}…", info.version)
-            } else {
-                format!("Update to v{}", info.version)
-            };
-            let banner = if is_mobile {
+            let update_prog = self.update_progress.as_ref();
+            let prog_frac = update_prog.and_then(|pr| pr.fraction);
+            let prog_stage = update_prog
+                .map(|pr| pr.stage.clone())
+                .unwrap_or_else(|| format!("Updating to v{}…", info.version));
+            let prog_bytes = update_prog.and_then(|pr| match pr.total {
+                Some(t) if pr.downloaded > 0 => Some(format!(
+                    "{} / {}",
+                    cache::format_bytes(pr.downloaded),
+                    cache::format_bytes(t)
+                )),
+                _ if pr.downloaded > 0 => Some(cache::format_bytes(pr.downloaded)),
+                _ => None,
+            });
+            let prog_pct = prog_frac.map(|f| format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32));
+
+            let banner = if installing {
+                let mut header_row = row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                icon("loader", 14.0, rgb(p.accent))
+                                    .key("update/banner-spin")
+                                    .looping(LoopSpec::rotation(0.9)),
+                            )
+                            .child(
+                                text(prog_stage)
+                                    .font(font_ui(12.5, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .truncate(),
+                            ),
+                    );
+                let mut meta = row().items_center().gap(8.0).shrink_by(0.0);
+                if let Some(bytes) = prog_bytes {
+                    meta = meta.child(ui::caption(bytes));
+                }
+                if let Some(pct) = prog_pct {
+                    meta = meta.child(
+                        el().px(7.0)
+                            .py(2.0)
+                            .radius(ui::r_pill())
+                            .continuous_corners()
+                            .fill(tint(p.accent, 0x28))
+                            .child(
+                                text(pct)
+                                    .font(ui::font_mono(11.0, 600.0))
+                                    .color(rgb(p.accent)),
+                            ),
+                    );
+                }
+                header_row = header_row.child(meta);
+                col()
+                    .key("app/update-banner")
+                    .w_full()
+                    .px(if is_mobile { 12.0 } else { 16.0 })
+                    .py(8.0)
+                    .gap(7.0)
+                    .fill(tint(p.accent, 0x1e))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], tint(p.accent, 0x44))
+                    .child(header_row)
+                    .child(ui::progress_bar("update/banner-bar", prog_frac, 6.0))
+            } else if is_mobile {
                 col()
                     .key("app/update-banner")
                     .w_full()
@@ -4833,7 +5131,10 @@ impl RustZone {
                             .items_center()
                             .gap(8.0)
                             .child(
-                                ui::button_accent("update/install", update_label)
+                                ui::button_accent(
+                                    "update/install",
+                                    format!("Update to v{}", info.version),
+                                )
                                     .grow(1.0)
                                     .justify_center()
                                     .on_press(|s: &mut RustZone| s.install_available_update()),
@@ -4880,7 +5181,10 @@ impl RustZone {
                             .items_center()
                             .gap(6.0)
                             .child(
-                                ui::button_accent("update/install", update_label)
+                                ui::button_accent(
+                                    "update/install",
+                                    format!("Update to v{}", info.version),
+                                )
                                     .on_press(|s: &mut RustZone| s.install_available_update()),
                             )
                             .child(
@@ -4903,7 +5207,7 @@ impl RustZone {
         }
 
         let body_bottom_pad =
-            if show_mobile_nav || show_mobile_course_nav || self.status_message.is_some() {
+            if show_mobile_nav || show_course_nav || self.status_message.is_some() {
                 0.0
             } else {
                 bottom_inset
@@ -4955,8 +5259,8 @@ impl RustZone {
                 safe_left,
                 safe_right,
             ));
-        } else if show_mobile_course_nav && viewport_h > 0.0 {
-            shell = shell.child(self.mobile_course_bottom_nav(
+        } else if show_course_nav && viewport_h > 0.0 {
+            shell = shell.child(self.course_bottom_nav(
                 viewport_w,
                 viewport_h,
                 safe_bottom,
@@ -4964,42 +5268,33 @@ impl RustZone {
                 safe_right,
             ));
         }
-        let has_modal = self.palette_open
-            || self.settings_modal
-            || self.cookie_modal
-            || self.note_editor.is_some()
-            || self.help_open
-            || self.onboarding_open;
-
-        if has_modal {
-            let mut modal_layer = el()
-                .key("app/modal-layer")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .pt(safe_top)
-                .pr(safe_right)
-                .pb(bottom_inset)
-                .pl(safe_left);
-            if self.palette_open {
-                modal_layer = modal_layer.child(self.palette_modal());
-            }
-            if self.settings_modal {
-                modal_layer = modal_layer.child(self.settings_modal(is_mobile));
-            }
-            if self.cookie_modal {
-                modal_layer = modal_layer.child(self.cookie_modal(is_mobile));
-            }
-            if self.note_editor.is_some() {
-                modal_layer = modal_layer.child(self.note_modal());
-            }
-            if self.help_open {
-                modal_layer = modal_layer.child(self.help_modal());
-            }
-            if self.onboarding_open {
-                modal_layer = modal_layer.child(self.onboarding_modal());
-            }
-            shell = shell.child(modal_layer);
+        // Mount modals directly on `shell` (no fading wrapper ancestor) so each modal's
+        // `backdrop_blur` blurs the live app content from frame 1 instead of being isolated
+        // behind a parent opacity transition.
+        let safe_pad = |modal: El| {
+            modal
+                .pt(safe_top + 16.0)
+                .pr(safe_right + 16.0)
+                .pb(bottom_inset + 16.0)
+                .pl(safe_left + 16.0)
+        };
+        if self.palette_open {
+            shell = shell.child(safe_pad(self.palette_modal()));
+        }
+        if self.settings_modal {
+            shell = shell.child(safe_pad(self.settings_modal(is_mobile)));
+        }
+        if self.cookie_modal {
+            shell = shell.child(safe_pad(self.cookie_modal(is_mobile)));
+        }
+        if self.note_editor.is_some() {
+            shell = shell.child(safe_pad(self.note_modal()));
+        }
+        if self.help_open {
+            shell = shell.child(safe_pad(self.help_modal()));
+        }
+        if self.onboarding_open {
+            shell = shell.child(safe_pad(self.onboarding_modal()));
         }
         if let Some(lightbox) = self.image_lightbox() {
             shell = shell.child(lightbox);
@@ -5007,7 +5302,14 @@ impl RustZone {
 
         // Toast notification (bottom-center floating pill with spring pop)
         if let Some((msg, _)) = &self.toast {
-            let toast_bottom = bottom_inset + if show_mobile_nav { 72.0 } else { 24.0 };
+            let toast_bottom = bottom_inset
+                + if show_mobile_nav || show_course_nav {
+                    88.0
+                } else if self.doc_preview.is_some() {
+                    76.0
+                } else {
+                    24.0
+                };
             shell = shell.child(
                 row()
                     .key("app/toast-wrap")

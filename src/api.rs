@@ -1799,6 +1799,14 @@ impl Client {
     }
 
     pub fn download(&self, topic: &Topic) -> Result<PathBuf> {
+        self.download_with_progress(topic, |_, _| {})
+    }
+
+    pub fn download_with_progress(
+        &self,
+        topic: &Topic,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf> {
         ensure!(topic.file(), "This resource should open in your browser.");
         let dir = self.cache.join("resources");
         private_dir(&dir)?;
@@ -1806,21 +1814,35 @@ impl Client {
             .context("Could not determine cache path for resource")?;
         let has_revision = !crate::cache::topic_revision(topic).is_empty();
         if has_revision && target.is_file() {
+            if let Ok(meta) = fs::metadata(&target) {
+                on_progress(meta.len(), Some(meta.len()));
+            }
             return Ok(target);
         }
-        self.download_to(topic, &target, 0o600)?;
+        self.download_to_with_progress(topic, &target, 0o600, on_progress)?;
         Ok(target)
     }
 
     /// Downloads a topic atomically to a user-facing destination path (e.g.
     /// `~/Downloads/LearningZone/<Course>/<Module>/<filename>`).
     pub fn download_to(&self, topic: &Topic, target: &Path, mode: u32) -> Result<()> {
+        self.download_to_with_progress(topic, target, mode, |_, _| {})
+    }
+
+    pub fn download_to_with_progress(
+        &self,
+        topic: &Topic,
+        target: &Path,
+        mode: u32,
+        on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<()> {
         ensure!(topic.file(), "This resource should open in your browser.");
-        self.download_url_to(
+        self.download_url_to_with_progress(
             &topic.url,
             target,
             mode,
             matches!(topic.kind().as_str(), "HTML" | "HTM"),
+            on_progress,
         )
     }
 
@@ -1850,6 +1872,16 @@ impl Client {
         url: &str,
         to_downloads: bool,
     ) -> Result<PathBuf> {
+        self.download_assignment_file_with_progress(name, url, to_downloads, |_, _| {})
+    }
+
+    pub fn download_assignment_file_with_progress(
+        &self,
+        name: &str,
+        url: &str,
+        to_downloads: bool,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf> {
         ensure!(
             (url.starts_with("/d2l/api/le/")
                 && (url.contains("/feedback/") || url.contains("/submissions/")))
@@ -1861,7 +1893,7 @@ impl Client {
             let dir = crate::cache::downloads_dir();
             fs::create_dir_all(&dir)?;
             let target = dir.join(&clean_name);
-            self.download_url_to(url, &target, 0o644, false)?;
+            self.download_url_to_with_progress(url, &target, 0o644, false, on_progress)?;
             Ok(target)
         } else {
             use std::hash::{Hash, Hasher};
@@ -1870,19 +1902,24 @@ impl Client {
             let dir = self.cache.join("feedback").join(hash.finish().to_string());
             private_dir(&dir)?;
             let target = dir.join(&clean_name);
-            if !target.is_file() {
-                self.download_url_to(url, &target, 0o600, false)?;
+            if target.is_file() {
+                if let Ok(meta) = fs::metadata(&target) {
+                    on_progress(meta.len(), Some(meta.len()));
+                }
+            } else {
+                self.download_url_to_with_progress(url, &target, 0o600, false, on_progress)?;
             }
             Ok(target)
         }
     }
 
-    fn download_url_to(
+    fn download_url_to_with_progress(
         &self,
         source: &str,
         target: &Path,
         mode: u32,
         allow_html: bool,
+        mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
         let url = Url::parse(BASE)?.join(source)?;
         if let Some(parent) = target.parent() {
@@ -1898,17 +1935,39 @@ impl Client {
             !is_html || allow_html,
             "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
         );
+        let total_bytes = response
+            .headers()
+            .get("content-length")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        on_progress(0, total_bytes);
         let temp = target.with_extension("part");
         let result = (|| -> Result<()> {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             let mut file = open_with_mode(&mut opts, mode).open(&temp)?;
             let mut reader = response.body_mut().as_reader().take(512 * 1024 * 1024 + 1);
-            let size = std::io::copy(&mut reader, &mut file)?;
-            ensure!(
-                size <= 512 * 1024 * 1024,
-                "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
-            );
+            let mut buf = [0u8; 32 * 1024];
+            let mut downloaded: u64 = 0;
+            let mut last_emit = std::time::Instant::now();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n])?;
+                downloaded += n as u64;
+                ensure!(
+                    downloaded <= 512 * 1024 * 1024,
+                    "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
+                );
+                if last_emit.elapsed() >= std::time::Duration::from_millis(45) {
+                    on_progress(downloaded, total_bytes);
+                    last_emit = std::time::Instant::now();
+                }
+            }
+            on_progress(downloaded, total_bytes.or(Some(downloaded)));
             file.sync_all()?;
             drop(file);
             fs::rename(&temp, target)?;

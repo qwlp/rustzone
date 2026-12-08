@@ -393,6 +393,152 @@ pub fn loading_state(key: impl Into<String>, label: impl Into<String>) -> El {
     c
 }
 
+/// Inserts zero-width break opportunities after common filename separators so
+/// long unbroken names (e.g. `CTEC2710C_Assessment_ModuleSelectorGUI`) wrap
+/// cleanly instead of clipping horizontally.
+pub fn breakable_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 16);
+    for ch in name.chars() {
+        out.push(ch);
+        if matches!(ch, '_' | '-' | '/' | '.') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+pub fn progress_bar(key: impl Into<String>, fraction: Option<f32>, height: f32) -> El {
+    let p = palette();
+    let k = key.into();
+    let radius = height * 0.5;
+    let track = el()
+        .key(format!("{k}/track"))
+        .w_full()
+        .h(height)
+        .radius(radius)
+        .clip_rounded(radius)
+        .fill(tint(p.foreground, 0x16))
+        .border(1.0, tint(p.foreground, 0x10));
+
+    if let Some(frac) = fraction {
+        let clamped = frac.clamp(0.0, 1.0);
+        let fill_frac = if clamped <= 0.0 { 0.0 } else { clamped.max(0.04) };
+        track.child(
+            el().key(format!("{k}/fill"))
+                .h_full()
+                .w_frac(fill_frac)
+                .radius(radius)
+                .fill(rgb(p.accent))
+                .motion(motion::SMOOTH),
+        )
+    } else {
+        track.child(
+            el().key(format!("{k}/indeterminate"))
+                .h_full()
+                .w(120.0)
+                .radius(radius)
+                .fill(tint(p.accent, 0xcc))
+                .looping(rune::LoopSpec::slide(1.3, [-120.0, 0.0], [340.0, 0.0])),
+        )
+    }
+}
+
+pub fn progress_card(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    detail: Option<&str>,
+    fraction: Option<f32>,
+    compact: bool,
+) -> El {
+    let p = palette();
+    let k = key.into();
+    let label = label.into();
+    let pct_text = fraction.map(|f| format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32));
+
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    icon("loader", if compact { 14.0 } else { 16.0 }, rgb(p.accent))
+                        .key(format!("{k}/spin"))
+                        .looping(rune::LoopSpec::rotation(0.9)),
+                )
+                .child(
+                    text(label)
+                        .font(font_ui(if compact { 12.0 } else { 13.0 }, 600.0))
+                        .color(rgb(p.foreground))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
+
+    if let Some(pct) = pct_text {
+        header = header.child(
+            el().px(7.0)
+                .py(2.0)
+                .radius(r_pill())
+                .continuous_corners()
+                .fill(tint(p.accent, 0x20))
+                .shrink_by(0.0)
+                .child(
+                    text(pct)
+                        .font(font_mono(if compact { 10.5 } else { 11.0 }, 600.0))
+                        .color(rgb(p.accent)),
+                ),
+        );
+    }
+
+    let mut card = rune::col()
+        .key(format!("{k}/card"))
+        .w_full()
+        .padding(if compact { 12.0 } else { 18.0 })
+        .gap(if compact { 8.0 } else { 10.0 })
+        .radius(if compact { r_sm() } else { r_md() })
+        .continuous_corners()
+        .fill(if compact {
+            tint(p.foreground, 0x06)
+        } else {
+            rgb(p.panel)
+        })
+        .border(1.0, divider_subtle())
+        .child(header)
+        .child(progress_bar(
+            format!("{k}/bar"),
+            fraction,
+            if compact { 6.0 } else { 7.0 },
+        ));
+
+    if let Some(d) = detail
+        && !d.is_empty()
+    {
+        card = card.child(
+            text(d)
+                .font(font_ui(if compact { 11.0 } else { 11.5 }, 400.0))
+                .color(rgb(p.muted)),
+        );
+    }
+
+    if compact {
+        card
+    } else {
+        rune::col()
+            .w_full()
+            .grow(1.0)
+            .center()
+            .px(24.0)
+            .child(card.max_w(340.0).shadow(8.0, 24.0, tint(0x000000, 0x24)))
+    }
+}
+
 pub fn label_icon(icon_name: &str, label: impl Into<String>) -> El {
     let p = palette();
     row()

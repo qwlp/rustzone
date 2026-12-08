@@ -1,6 +1,6 @@
 //! Document previewer for PDF, Word, PowerPoint (via MuPDF -> Rune `Pixels`), and native Excel/ODS workbooks.
 use crate::{
-    RustZone, motion, office, platform,
+    PdfSelection, RustZone, motion, office, platform,
     theme::palette,
     ui::{
         button, button_icon, caption, contrast_text, divider_color, divider_subtle, font_mono,
@@ -8,7 +8,10 @@ use crate::{
         r_pill, r_sm, rgb, scroll_spec, tint,
     },
 };
-use rune::{Cursor, El, MagnifyEvent, ScrollPos, SurfaceFit, Tx, WheelEvent, col, el, row, text};
+use rune::{
+    Cursor, Drag, El, MagnifyEvent, Phase, ScrollPos, SurfaceFit, Tx, WheelEvent, col, el, row,
+    text,
+};
 use std::sync::Arc;
 
 impl RustZone {
@@ -287,7 +290,14 @@ impl RustZone {
         };
 
         let body = if prev.loading {
-            crate::ui::loading_state("spinner/preview", "Preparing preview…")
+            let label = prev
+                .progress
+                .as_ref()
+                .map(|pr| pr.label.as_str())
+                .unwrap_or("Preparing preview…");
+            let detail = prev.progress.as_ref().and_then(|pr| pr.detail.as_deref());
+            let fraction = prev.progress.as_ref().and_then(|pr| pr.fraction);
+            crate::ui::progress_card("spinner/preview", label, detail, fraction, false)
         } else if let Some(err) = &prev.error {
             col()
                 .w_full()
@@ -386,6 +396,24 @@ impl RustZone {
                     if ix > 0 {
                         pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], page_sep);
                     }
+                    if let Some(sel) = prev.selection
+                        && let Some(layout) = prev.page_layouts.get(ix)
+                        && let Some((start, end)) = sel.page_range(ix, layout.words.len())
+                    {
+                        let hl = tint(p.accent, 0x48);
+                        for [x0, y0, x1, y1] in layout.selection_rects(start, end) {
+                            let rx = (x0 * page_w - 2.0).max(0.0);
+                            let ry = (y0 * page_h - 1.5).max(0.0);
+                            let rw = ((x1 - x0) * page_w + 4.0).min(page_w - rx).max(2.0);
+                            let rh = ((y1 - y0) * page_h + 3.0).min(page_h - ry).max(4.0);
+                            pg = pg.child(
+                                el().absolute(rx, ry)
+                                    .size(rw, rh)
+                                    .radius(2.5)
+                                    .fill(hl),
+                            );
+                        }
+                    }
                     pages_col = pages_col.child(pg);
                 } else {
                     let mut pg = el()
@@ -399,6 +427,151 @@ impl RustZone {
                     }
                     pages_col = pages_col.child(pg);
                 }
+            }
+
+            let page_x0 = (content_w - page_w) * 0.5;
+            let drag_bottoms = page_bottoms.clone();
+            if !is_mobile && !drag_bottoms.is_empty() {
+                pages_col = pages_col.cursor(Cursor::Text).on_drag(
+                    move |s: &mut RustZone, drag: &mut Drag, _tx: &mut Tx| {
+                        let Some(prev) = &mut s.doc_preview else {
+                            return;
+                        };
+                        let total = drag_bottoms.len();
+                        let max_y = drag_bottoms[total - 1];
+                        let map_point = |x: f32, y: f32| -> Option<(usize, f32, f32)> {
+                            if total == 0 {
+                                return None;
+                            }
+                            let cy = y.clamp(0.0, (max_y - 0.5).max(0.0));
+                            let page_ix =
+                                drag_bottoms.partition_point(|&b| b <= cy).min(total - 1);
+                            let page_top = if page_ix == 0 {
+                                0.0
+                            } else {
+                                drag_bottoms[page_ix - 1]
+                            };
+                            let page_h = (drag_bottoms[page_ix] - page_top).max(1.0);
+                            let nx = ((x - page_x0) / page_w).clamp(0.0, 1.0);
+                            let ny = ((cy - page_top) / page_h).clamp(0.0, 1.0);
+                            Some((page_ix, nx, ny))
+                        };
+
+                        match drag.phase {
+                            Phase::Down => {
+                                let in_page = drag.x >= page_x0
+                                    && drag.x <= page_x0 + page_w
+                                    && drag.y >= 0.0
+                                    && drag.y <= max_y;
+                                prev.drag_anchor = None;
+                                if !in_page {
+                                    prev.selection = None;
+                                    return;
+                                }
+                                let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y) else {
+                                    prev.selection = None;
+                                    return;
+                                };
+                                let Some(layout) = prev.page_layouts.get(page_ix) else {
+                                    prev.selection = None;
+                                    return;
+                                };
+                                if drag.clicks >= 3 {
+                                    if let Some(w) = layout.hit_word(nx, ny)
+                                        && let Some((ls, le)) = layout.line_range(w)
+                                    {
+                                        prev.selection = Some(PdfSelection {
+                                            anchor: (page_ix, ls),
+                                            focus: (page_ix, le),
+                                            dragging: false,
+                                        });
+                                    } else {
+                                        prev.selection = None;
+                                    }
+                                } else if drag.clicks == 2 {
+                                    if let Some(w) = layout.hit_word_exact(nx, ny) {
+                                        prev.selection = Some(PdfSelection {
+                                            anchor: (page_ix, w),
+                                            focus: (page_ix, w),
+                                            dragging: false,
+                                        });
+                                    } else {
+                                        prev.selection = None;
+                                    }
+                                } else {
+                                    // Single click immediately clears existing selection; dragging
+                                    // past 3px activates a new selection from drag_anchor.
+                                    prev.selection = None;
+                                    if let Some(w) = layout.hit_word(nx, ny) {
+                                        prev.drag_anchor = Some((page_ix, w));
+                                    }
+                                }
+                            }
+                            Phase::Move => {
+                                if drag.clicks >= 2 {
+                                    return;
+                                }
+                                let moved = drag.dx.hypot(drag.dy);
+                                let anchor = match prev.drag_anchor {
+                                    Some(a) => a,
+                                    None => return,
+                                };
+                                if prev.selection.is_none() && moved < 3.0 {
+                                    return;
+                                }
+                                let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y) else {
+                                    return;
+                                };
+                                let Some(layout) = prev.page_layouts.get(page_ix) else {
+                                    return;
+                                };
+                                let Some(w) = layout.hit_word(nx, ny) else {
+                                    return;
+                                };
+                                let next = PdfSelection {
+                                    anchor,
+                                    focus: (page_ix, w),
+                                    dragging: true,
+                                };
+                                if prev.selection != Some(next) {
+                                    prev.selection = Some(next);
+                                }
+                            }
+                            Phase::Up => {
+                                if drag.cancelled() {
+                                    prev.selection = None;
+                                    prev.drag_anchor = None;
+                                    return;
+                                }
+                                let moved = drag.dx.hypot(drag.dy);
+                                if drag.clicks == 1 && moved < 3.0 {
+                                    prev.selection = None;
+                                    prev.drag_anchor = None;
+                                    // If user clicked a hyperlink on the PDF page, open it
+                                    if drag.x >= page_x0
+                                        && drag.x <= page_x0 + page_w
+                                        && drag.y >= 0.0
+                                        && drag.y <= max_y
+                                        && let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y)
+                                        && let Some(uri) = prev
+                                            .page_layouts
+                                            .get(page_ix)
+                                            .and_then(|l| l.hit_link(nx, ny))
+                                            .map(|l| l.uri.clone())
+                                        && !uri.is_empty()
+                                    {
+                                        let _ = platform::open_target(&uri);
+                                    }
+                                    return;
+                                }
+                                prev.drag_anchor = None;
+                                if let Some(sel) = &mut prev.selection {
+                                    sel.dragging = false;
+                                }
+                            }
+                        }
+                    },
+                );
             }
 
             let total_pages = prev.total_pages;

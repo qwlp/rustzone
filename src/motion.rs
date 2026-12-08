@@ -28,9 +28,11 @@ pub fn view_transition() -> Transition {
     Transition::opacity().combined(Transition::offset(0.0, 10.0))
 }
 
-/// Crisp scale + fade for modals and command palette.
+/// Crisp scale + rise + fade for modals and command palette.
 pub fn modal_transition() -> Transition {
-    Transition::opacity().combined(Transition::scale(0.95))
+    Transition::opacity()
+        .combined(Transition::scale(0.96))
+        .combined(Transition::offset(0.0, 12.0))
 }
 
 /// Backdrop dimmer fade.
