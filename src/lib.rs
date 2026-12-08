@@ -201,8 +201,12 @@ pub struct DocPreview {
     pub text_mode: bool,
     pub page_images: HashMap<usize, Pixels>,
     pub fresh_pages: HashSet<usize>,
+    pub in_flight_pages: HashSet<usize>,
+    pub failed_attempts: HashMap<usize, u8>,
+    pub failed_pages: HashSet<usize>,
     pub loaded_pages: usize,
     pub total_pages: usize,
+    pub visible_range: (usize, usize),
     pub desired_range: (usize, usize),
     pub last_scroll_window: Arc<Mutex<(usize, usize)>>,
     pub page_label: LiveText,
@@ -216,6 +220,7 @@ pub struct DocPreview {
     pub zoom_anchor: Option<(f32, f32)>,
     pub zoom_last_tick: Option<f64>,
     pub rendered_zoom: f32,
+    pub zoom_gen: u64,
     pub render_gen: u64,
     pub active_render_gen: Arc<AtomicU64>,
     pub match_index: usize,
@@ -223,6 +228,48 @@ pub struct DocPreview {
     pub loading_more: bool,
     pub progress: Option<LoadProgress>,
     pub error: Option<String>,
+}
+
+impl DocPreview {
+    /// Computes cumulative page bottoms for the current `zoom` and viewport width.
+    pub fn compute_page_bottoms(&self, viewport_w: f32) -> Vec<f32> {
+        let base_w = viewport_w.max(240.0);
+        let page_w = (base_w * self.zoom).max(160.0);
+        let mut bottoms = Vec::with_capacity(self.total_pages);
+        let mut y = 0.0f32;
+        for ix in 0..self.total_pages {
+            let aspect = self.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
+            let h = (page_w * aspect).max(160.0);
+            y += h;
+            bottoms.push(y);
+        }
+        bottoms
+    }
+
+    /// Recomputes `visible_range`, `desired_range`, `last_scroll_window`, and `page_label`
+    /// from the current `scroll_pos` and `zoom`.
+    pub fn sync_ranges_from_scroll(&mut self) {
+        if self.total_pages == 0 {
+            return;
+        }
+        let Ok(guard) = self.scroll_pos.lock() else {
+            return;
+        };
+        let (offset, viewport) = *guard;
+        drop(guard);
+        let bottoms = self.compute_page_bottoms(viewport[0]);
+        let ((vis_s, vis_e), (des_s, des_e)) =
+            preview::compute_visible_and_desired_range(offset[1], viewport[1], &bottoms);
+        self.visible_range = (vis_s, vis_e);
+        self.desired_range = (des_s, des_e);
+        if let Ok(mut g) = self.last_scroll_window.lock() {
+            *g = (des_s, des_e);
+        }
+        let bottom_pad = if cfg!(target_os = "android") { 64.0 } else { 0.0 };
+        let cur_ix = preview::compute_page_indicator(offset[1], viewport[1], bottom_pad, &bottoms);
+        self.page_label
+            .set(format!("{} / {}", cur_ix + 1, self.total_pages));
+    }
 }
 
 pub struct CachedCourseHydration {
@@ -283,19 +330,27 @@ pub enum AppMsg {
         layouts: Vec<preview::PdfPageLayout>,
         error: Option<String>,
     },
+    DocPreviewLayoutsReady {
+        nav: u64,
+        layouts: Vec<preview::PdfPageLayout>,
+    },
     DocPreviewPage {
         nav: u64,
-        render_gen: u64,
+        zoom_gen: u64,
         page_ix: usize,
         pixels: Pixels,
+        aspect: f32,
     },
     DocPreviewBatchDone {
         nav: u64,
         render_gen: u64,
+        requested_pages: Vec<usize>,
         rendered_zoom: f32,
     },
     DocPreviewEnsurePages {
         nav: u64,
+        vis_start: usize,
+        vis_end: usize,
         start: usize,
         end: usize,
     },
@@ -1661,6 +1716,8 @@ impl RustZone {
         }
         self.navigation += 1;
         let nav = self.navigation;
+        // Stop any competing inline content preview renders so PdfRenderer / CPU aren't contended.
+        self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
         if let Some(course) = &self.course {
             self.state.record_recent(cache::RecentTopic {
                 course_id: course.id,
@@ -1682,8 +1739,12 @@ impl RustZone {
             text_mode: false,
             page_images: HashMap::new(),
             fresh_pages: HashSet::new(),
+            in_flight_pages: (0..preview::INITIAL_RENDER_PAGES).collect(),
+            failed_attempts: HashMap::new(),
+            failed_pages: HashSet::new(),
             loaded_pages: 0,
             total_pages: 0,
+            visible_range: (0, preview::INITIAL_RENDER_PAGES),
             desired_range: (0, preview::INITIAL_RENDER_PAGES),
             last_scroll_window: Arc::new(Mutex::new((0, preview::INITIAL_RENDER_PAGES))),
             page_label: LiveText::new(""),
@@ -1697,6 +1758,7 @@ impl RustZone {
             zoom_anchor: None,
             zoom_last_tick: None,
             rendered_zoom: 1.0,
+            zoom_gen: 1,
             render_gen: 1,
             active_render_gen: Arc::clone(&active_render_gen),
             match_index: 0,
@@ -1862,7 +1924,9 @@ impl RustZone {
             };
 
             send_prog("Inspecting pages…".into(), None, Some(0.90));
-            let (total_pages, layouts) = match preview::inspect_pdf_layouts(&pdf_path) {
+            // Fast aspect-only pass first so the document opens immediately without blocking on
+            // full text/link extraction across all pages.
+            let (total_pages, aspects) = match preview::inspect_pdf_aspects(&pdf_path) {
                 Ok(res) => res,
                 Err(e) => {
                     send(AppMsg::DocPreviewReady {
@@ -1877,6 +1941,14 @@ impl RustZone {
                     return;
                 }
             };
+            let layouts: Vec<preview::PdfPageLayout> = aspects
+                .into_iter()
+                .map(|aspect| preview::PdfPageLayout {
+                    aspect,
+                    words: Vec::new(),
+                    links: Vec::new(),
+                })
+                .collect();
 
             send(AppMsg::DocPreviewReady {
                 nav,
@@ -1889,15 +1961,22 @@ impl RustZone {
             });
 
             let initial_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
-            let _ = preview::stream_pdf_pages(&pdf_path, 0, initial_end, 2400.0, |ix, px| {
+            let initial_pages: Vec<usize> = (0..initial_end).collect();
+            let initial_w = if cfg!(target_os = "android") {
+                preview::preview_target_width_px(420.0, 1.0)
+            } else {
+                preview::preview_target_width_px(1080.0, 1.0)
+            };
+            let _ = preview::stream_pdf_page_indices(&pdf_path, &initial_pages, initial_w, |ix, px, aspect| {
                 if active_render_gen.load(Ordering::Relaxed) != 1 {
                     return false;
                 }
                 send(AppMsg::DocPreviewPage {
                     nav,
-                    render_gen: 1,
+                    zoom_gen: 1,
                     page_ix: ix,
                     pixels: px,
+                    aspect,
                 });
                 true
             });
@@ -1905,7 +1984,21 @@ impl RustZone {
                 send(AppMsg::DocPreviewBatchDone {
                     nav,
                     render_gen: 1,
+                    requested_pages: initial_pages,
                     rendered_zoom: 1.0,
+                });
+            }
+
+            // On desktop, extract words and clickable links in the background AFTER initial pages
+            // are already visible on screen.
+            #[cfg(not(target_os = "android"))]
+            if total_pages > 0
+                && active_render_gen.load(Ordering::Relaxed) != 0
+                && let Ok((_, full_layouts)) = preview::inspect_pdf_layouts(&pdf_path)
+            {
+                send(AppMsg::DocPreviewLayoutsReady {
+                    nav,
+                    layouts: full_layouts,
                 });
             }
         });
@@ -1916,7 +2009,7 @@ impl RustZone {
         let Some(prev) = &mut self.doc_preview else {
             return;
         };
-        if prev.loading_more || prev.total_pages == 0 {
+        if prev.total_pages == 0 {
             return;
         }
         let Some(pdf_path) = prev.pdf_path.clone() else {
@@ -1924,14 +2017,40 @@ impl RustZone {
         };
         let start = prev.desired_range.0.min(prev.total_pages);
         let end = prev.desired_range.1.min(prev.total_pages);
-        let missing: Vec<usize> = (start..end)
-            .filter(|ix| !prev.fresh_pages.contains(ix))
+        let vis_start = prev.visible_range.0.min(prev.total_pages);
+        let vis_end = prev.visible_range.1.min(prev.total_pages);
+        let mut missing: Vec<usize> = (start..end)
+            .filter(|ix| !prev.fresh_pages.contains(ix) && !prev.failed_pages.contains(ix))
             .collect();
         if missing.is_empty() {
             return;
         }
+        // Prioritize currently visible pages closest to the viewport center, then lookahead pages.
+        let vis_center = (vis_start + vis_end) / 2;
+        missing.sort_by_key(|&ix| {
+            let is_vis = ix >= vis_start && ix < vis_end;
+            (!is_vis, ix.abs_diff(vis_center))
+        });
+
+        if prev.loading_more {
+            // If all missing *visible* pages are already in flight, wait for the current batch.
+            // Otherwise the user scrolled/zoomed away: preempt the stale offscreen batch!
+            let needs_preempt = missing
+                .iter()
+                .any(|&ix| ix >= vis_start && ix < vis_end && !prev.in_flight_pages.contains(&ix));
+            if !needs_preempt {
+                return;
+            }
+            prev.render_gen += 1;
+            prev.active_render_gen
+                .store(prev.render_gen, Ordering::Relaxed);
+            prev.in_flight_pages.clear();
+        }
+
         prev.loading_more = true;
+        prev.in_flight_pages = missing.iter().copied().collect();
         let nav = self.navigation;
+        let zoom_gen = prev.zoom_gen;
         let render_gen = prev.render_gen;
         let active_gen = Arc::clone(&prev.active_render_gen);
         let zoom = prev.zoom;
@@ -1941,9 +2060,8 @@ impl RustZone {
             .ok()
             .map(|g| g.1[0])
             .filter(|&w| w > 240.0)
-            .unwrap_or(1440.0);
-        let display_w = (viewport_w * zoom).max(160.0);
-        let target_w = (display_w * 1.75).clamp(1600.0, 4096.0);
+            .unwrap_or(if cfg!(target_os = "android") { 420.0 } else { 1080.0 });
+        let target_w = preview::preview_target_width_px(viewport_w, zoom);
         self.spawn_bg(move |tx, waker| {
             let send = |m: AppMsg| {
                 let _ = tx.send_blocking(m);
@@ -1951,15 +2069,16 @@ impl RustZone {
                     w();
                 }
             };
-            let _ = preview::stream_pdf_page_indices(&pdf_path, &missing, target_w, |ix, px| {
+            let _ = preview::stream_pdf_page_indices(&pdf_path, &missing, target_w, |ix, px, aspect| {
                 if active_gen.load(Ordering::Relaxed) != render_gen {
                     return false;
                 }
                 send(AppMsg::DocPreviewPage {
                     nav,
-                    render_gen,
+                    zoom_gen,
                     page_ix: ix,
                     pixels: px,
+                    aspect,
                 });
                 true
             });
@@ -1967,6 +2086,7 @@ impl RustZone {
                 send(AppMsg::DocPreviewBatchDone {
                     nav,
                     render_gen,
+                    requested_pages: missing,
                     rendered_zoom: zoom,
                 });
             }
@@ -2107,16 +2227,24 @@ impl RustZone {
         }
 
         prev.zoom = next;
+        // Zooming out can bring additional pages into view even when the zoom delta is too small
+        // to trigger a full re-raster; always resync visible/desired ranges and page label.
+        prev.sync_ranges_from_scroll();
         if !allow_reraster {
             return;
         }
         if (next - prev.rendered_zoom).abs() < 0.16 && !prev.page_images.is_empty() {
+            self.ensure_preview_pages();
             return;
         }
+        prev.zoom_gen += 1;
         prev.render_gen += 1;
         prev.active_render_gen
             .store(prev.render_gen, Ordering::Relaxed);
         prev.fresh_pages.clear();
+        prev.in_flight_pages.clear();
+        prev.failed_attempts.clear();
+        prev.failed_pages.clear();
         prev.loading_more = false;
         self.ensure_preview_pages();
     }
@@ -2143,11 +2271,7 @@ impl RustZone {
                 y += h;
                 bottoms.push(y);
             }
-            let cur_y = offset[1] + 120.0;
-            let cur_ix = bottoms
-                .iter()
-                .position(|&b| cur_y < b)
-                .unwrap_or(prev.total_pages - 1);
+            let cur_ix = preview::compute_page_indicator(offset[1], viewport[1], 0.0, &bottoms);
             let target_ix = (cur_ix as isize + delta).clamp(0, prev.total_pages as isize - 1) as usize;
             let target_y = tops[target_ix];
             guard.0[1] = target_y;
@@ -3247,35 +3371,52 @@ impl RustZone {
                         prev.office = office;
                         prev.total_pages = total_pages;
                         let init_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
-                        prev.desired_range = (0, init_end);
-                        if let Ok(mut g) = prev.last_scroll_window.lock() {
-                            *g = (0, init_end);
-                        }
+                        prev.in_flight_pages = (0..init_end).collect();
+                        prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
+                        prev.page_layouts = layouts;
+                        prev.sync_ranges_from_scroll();
                         if total_pages > 0 {
                             prev.page_label.set(format!("1 / {total_pages}"));
                         }
-                        prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
-                        prev.page_layouts = layouts;
                         prev.loading = false;
                         prev.progress = None;
                         if prev.pdf_path.is_none() || total_pages == 0 || error.is_some() {
                             prev.loading_more = false;
+                            prev.in_flight_pages.clear();
                         }
                         prev.error = error;
                     }
                 }
+                AppMsg::DocPreviewLayoutsReady { nav, layouts } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                        && layouts.len() == prev.total_pages
+                    {
+                        prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
+                        prev.page_layouts = layouts;
+                    }
+                }
                 AppMsg::DocPreviewPage {
                     nav,
-                    render_gen,
+                    zoom_gen,
                     page_ix,
                     pixels,
+                    aspect,
                 } => {
                     if nav == self.navigation
                         && let Some(prev) = &mut self.doc_preview
-                        && prev.render_gen == render_gen
+                        && prev.zoom_gen == zoom_gen
                     {
+                        if let Some(layout) = prev.page_layouts.get_mut(page_ix)
+                            && (layout.aspect - aspect).abs() > 0.01
+                        {
+                            layout.aspect = aspect;
+                        }
                         prev.page_images.insert(page_ix, pixels);
                         prev.fresh_pages.insert(page_ix);
+                        prev.in_flight_pages.remove(&page_ix);
+                        prev.failed_attempts.remove(&page_ix);
+                        prev.failed_pages.remove(&page_ix);
                         if prev.page_images.len() > preview::MAX_CACHED_PREVIEW_PAGES {
                             let center = (prev.desired_range.0 + prev.desired_range.1) / 2;
                             if let Some(evict_ix) = prev
@@ -3299,6 +3440,7 @@ impl RustZone {
                 AppMsg::DocPreviewBatchDone {
                     nav,
                     render_gen,
+                    requested_pages,
                     rendered_zoom,
                 } => {
                     if nav == self.navigation
@@ -3306,14 +3448,34 @@ impl RustZone {
                         && prev.render_gen == render_gen
                     {
                         prev.loading_more = false;
+                        prev.in_flight_pages.clear();
                         prev.rendered_zoom = rendered_zoom;
+                        for ix in requested_pages {
+                            if !prev.fresh_pages.contains(&ix) {
+                                let attempts = prev.failed_attempts.entry(ix).or_insert(0);
+                                *attempts = attempts.saturating_add(1);
+                                if *attempts >= 2 {
+                                    prev.failed_pages.insert(ix);
+                                }
+                            }
+                        }
                         self.ensure_preview_pages();
                     }
                 }
-                AppMsg::DocPreviewEnsurePages { nav, start, end } => {
+                AppMsg::DocPreviewEnsurePages {
+                    nav,
+                    vis_start,
+                    vis_end,
+                    start,
+                    end,
+                } => {
                     if nav == self.navigation
                         && let Some(prev) = &mut self.doc_preview
                     {
+                        prev.visible_range = (
+                            vis_start.min(prev.total_pages),
+                            vis_end.min(prev.total_pages),
+                        );
                         prev.desired_range = (
                             start.min(prev.total_pages),
                             end.min(prev.total_pages),

@@ -204,7 +204,7 @@ impl RustZone {
                                 0,
                                 initial_end,
                                 688.0,
-                                |ix, px| {
+                                |ix, px, _aspect| {
                                     if gen_counter.load(Ordering::Relaxed) != my_gen {
                                         return false;
                                     }
@@ -265,7 +265,7 @@ impl RustZone {
         let my_gen = gen_counter.load(Ordering::Relaxed);
         self.spawn_bg(move |tx, waker| {
             let mut batch = Vec::with_capacity(end.saturating_sub(start));
-            let _ = preview::stream_pdf_pages(&pdf_path, start, end, 688.0, |ix, px| {
+            let _ = preview::stream_pdf_pages(&pdf_path, start, end, 688.0, |ix, px, _aspect| {
                 if gen_counter.load(Ordering::Relaxed) != my_gen {
                     return false;
                 }

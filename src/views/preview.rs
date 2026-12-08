@@ -416,12 +416,17 @@ impl RustZone {
                     }
                     pages_col = pages_col.child(pg);
                 } else {
+                    let placeholder_msg = if prev.failed_pages.contains(&ix) {
+                        format!("Could not render page {}", ix + 1)
+                    } else {
+                        format!("Rendering page {}…", ix + 1)
+                    };
                     let mut pg = el()
                         .key(format!("pdf-placeholder/{ix}"))
                         .size(page_w, page_h)
                         .fill(rgb(p.panel))
                         .center()
-                        .child(caption(format!("Rendering page {}…", ix + 1)));
+                        .child(caption(placeholder_msg));
                     if ix > 0 {
                         pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
                     }
@@ -575,6 +580,7 @@ impl RustZone {
             }
 
             let total_pages = prev.total_pages;
+            let bottom_pad = if is_mobile { safe_bottom + 64.0 } else { 0.0 };
             let page_label = prev.page_label.clone();
             let scroll_pos = Arc::clone(&prev.scroll_pos);
             let last_scroll_window = Arc::clone(&prev.last_scroll_window);
@@ -594,25 +600,20 @@ impl RustZone {
                     if total_pages == 0 {
                         return;
                     }
-                    let y = pos.offset[1] + 120.0;
-                    let ix = page_bottoms
-                        .iter()
-                        .position(|&b| y < b)
-                        .unwrap_or(total_pages - 1);
+                    let ix = crate::preview::compute_page_indicator(
+                        pos.offset[1],
+                        pos.viewport[1],
+                        bottom_pad,
+                        &page_bottoms,
+                    );
                     page_label.set(format!("{} / {total_pages}", ix + 1));
 
-                    let top_y = pos.offset[1].max(0.0);
-                    let bot_y = top_y + pos.viewport[1].max(400.0);
-                    let first_vis = page_bottoms
-                        .iter()
-                        .position(|&b| top_y < b)
-                        .unwrap_or(total_pages - 1);
-                    let last_vis = page_bottoms
-                        .iter()
-                        .position(|&b| bot_y < b)
-                        .unwrap_or(total_pages - 1);
-                    let want_start = first_vis.saturating_sub(1);
-                    let want_end = (last_vis + 3).min(total_pages);
+                    let ((vis_start, vis_end), (want_start, want_end)) =
+                        crate::preview::compute_visible_and_desired_range(
+                            pos.offset[1],
+                            pos.viewport[1],
+                            &page_bottoms,
+                        );
                     let should_notify = last_scroll_window
                         .lock()
                         .map(|mut g| {
@@ -627,6 +628,8 @@ impl RustZone {
                     if should_notify {
                         let _ = tx_msg.try_send(crate::AppMsg::DocPreviewEnsurePages {
                             nav,
+                            vis_start,
+                            vis_end,
                             start: want_start,
                             end: want_end,
                         });

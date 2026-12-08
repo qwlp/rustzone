@@ -5,16 +5,90 @@ use mupdf::{Colorspace, Document as MuDocument, Matrix, TextExtractOptions};
 use rune::Pixels;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 static DECKCRAFT_FONTS_INIT: OnceLock<()> = OnceLock::new();
+static CONVERSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
 pub const INITIAL_RENDER_PAGES: usize = 4;
 pub const PAGE_CHUNK_SIZE: usize = 4;
+#[cfg(target_os = "android")]
+pub const MAX_CACHED_PREVIEW_PAGES: usize = 16;
+#[cfg(not(target_os = "android"))]
 pub const MAX_CACHED_PREVIEW_PAGES: usize = 32;
+
+/// Computes a crisp, device-appropriate raster width in physical pixels for a PDF page.
+pub fn preview_target_width_px(viewport_w: f32, zoom: f32) -> f32 {
+    let display_w = (viewport_w.max(240.0) * zoom.max(0.25)).max(160.0);
+    if cfg!(target_os = "android") {
+        (display_w * 2.5).clamp(900.0, 1800.0)
+    } else {
+        (display_w * 1.75).clamp(1200.0, 3200.0)
+    }
+}
+
+/// Computes the 0-based active page index for the floating page indicator.
+/// Interpolates the probe point from the top of the viewport at scroll=0 to the bottom of the
+/// document at max_scroll so short landscape slides still start at `1 / N` and reach `N / N`
+/// when scrolled to the end.
+pub fn compute_page_indicator(
+    offset_y: f32,
+    viewport_h: f32,
+    bottom_pad: f32,
+    page_bottoms: &[f32],
+) -> usize {
+    let total_pages = page_bottoms.len();
+    if total_pages <= 1 {
+        return 0;
+    }
+    let doc_h = page_bottoms[total_pages - 1];
+    let total_content_h = doc_h + bottom_pad.max(0.0);
+    let max_scroll = (total_content_h - viewport_h).max(0.0);
+    if max_scroll > 1.0 && offset_y >= max_scroll - 2.0 {
+        return total_pages - 1;
+    }
+    let frac = if max_scroll > 1.0 {
+        (offset_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let visible_doc_h = (viewport_h - bottom_pad.max(0.0)).max(0.0);
+    let probe_y = (offset_y.max(0.0) + frac * visible_doc_h).min((doc_h - 0.5).max(0.0));
+    page_bottoms
+        .iter()
+        .position(|&b| probe_y < b)
+        .unwrap_or(total_pages - 1)
+}
+
+/// Returns `(visible_range, desired_range)` as half-open page index ranges `[start, end)`.
+pub fn compute_visible_and_desired_range(
+    offset_y: f32,
+    viewport_h: f32,
+    page_bottoms: &[f32],
+) -> ((usize, usize), (usize, usize)) {
+    let total_pages = page_bottoms.len();
+    if total_pages == 0 {
+        return ((0, 0), (0, 0));
+    }
+    let top_y = offset_y.max(0.0);
+    let bot_y = top_y + viewport_h.max(400.0);
+    let first_vis = page_bottoms
+        .iter()
+        .position(|&b| top_y < b)
+        .unwrap_or(total_pages - 1);
+    let last_vis = page_bottoms
+        .iter()
+        .position(|&b| bot_y < b)
+        .unwrap_or(total_pages - 1);
+    let vis_end = (last_vis + 1).min(total_pages);
+    let want_start = first_vis.saturating_sub(1);
+    let want_end = (last_vis + 3).min(total_pages);
+    ((first_vis, vis_end), (want_start, want_end))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PdfWord {
@@ -249,6 +323,21 @@ pub fn ensure_pdf_path(
         return Ok(converted_pdf);
     }
 
+    // Deduplicate concurrent conversions of the same document (e.g. inline preview + full preview).
+    let path_lock = {
+        let map = CONVERSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(converted_pdf.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    let _conv_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if converted_pdf.is_file() {
+        return Ok(converted_pdf);
+    }
+
     let pdf_bytes = {
         let bytes =
             fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
@@ -390,7 +479,7 @@ pub fn render_page_to_gpu_image(
     doc: &MuDocument,
     page_ix: usize,
     target_width_px: f32,
-) -> Result<Pixels> {
+) -> Result<(Pixels, f32)> {
     let page = doc
         .load_page(page_ix as i32)
         .map_err(|e| anyhow::anyhow!("MuPDF load_page({page_ix}) failed: {e}"))?;
@@ -406,7 +495,7 @@ pub fn render_page_to_gpu_image(
     let width = pixmap.width().max(1);
     let height = pixmap.height().max(1);
     let rgba = pixmap.samples().to_vec();
-    Ok(Pixels::from_rgba(width, height, rgba))
+    Ok((Pixels::from_rgba(width, height, rgba), (height as f32 / width as f32).clamp(0.35, 2.5)))
 }
 
 /// Opens a PDF with MuPDF and streams rendered GPU `Pixels` pages in memory.
@@ -416,7 +505,7 @@ pub fn stream_pdf_pages(
     from_page: usize,
     to_page: usize,
     target_width_px: f32,
-    on_page: impl FnMut(usize, Pixels) -> bool,
+    on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
     let indices: Vec<usize> = (from_page..to_page).collect();
     stream_pdf_page_indices(pdf_path, &indices, target_width_px, on_page)
@@ -428,7 +517,7 @@ pub fn stream_pdf_page_indices(
     pdf_path: &Path,
     page_indices: &[usize],
     target_width_px: f32,
-    mut on_page: impl FnMut(usize, Pixels) -> bool,
+    mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
     if page_indices.is_empty() {
         return Ok(());
@@ -444,8 +533,8 @@ pub fn stream_pdf_page_indices(
         if ix >= total {
             continue;
         }
-        if let Ok(img) = render_page_to_gpu_image(&doc, ix, target_width_px)
-            && !on_page(ix, img)
+        if let Ok((img, aspect)) = render_page_to_gpu_image(&doc, ix, target_width_px)
+            && !on_page(ix, img, aspect)
         {
             break;
         }
@@ -476,7 +565,7 @@ pub fn stream_pdf_pages(
     from_page: usize,
     to_page: usize,
     target_width_px: f32,
-    on_page: impl FnMut(usize, Pixels) -> bool,
+    on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
     let indices: Vec<usize> = (from_page..to_page).collect();
     stream_pdf_page_indices(pdf_path, &indices, target_width_px, on_page)
@@ -488,16 +577,23 @@ pub fn stream_pdf_page_indices(
     pdf_path: &Path,
     page_indices: &[usize],
     target_width_px: f32,
-    mut on_page: impl FnMut(usize, Pixels) -> bool,
+    mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
     if page_indices.is_empty() {
         return Ok(());
     }
     let width_px = target_width_px.round().clamp(320.0, 2048.0) as u32;
     for &ix in page_indices {
-        if let Ok((w, h, rgba)) = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px) {
+        let rendered = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px).or_else(
+            |_| {
+                let fallback_w = (width_px / 2).max(512);
+                crate::android_bridge::pdf_render_page(pdf_path, ix, fallback_w)
+            },
+        );
+        if let Ok((w, h, rgba)) = rendered {
+            let aspect = (h.max(1) as f32 / w.max(1) as f32).clamp(0.35, 2.5);
             let img = Pixels::from_rgba(w, h, rgba);
-            if !on_page(ix, img) {
+            if !on_page(ix, img, aspect) {
                 break;
             }
         }
@@ -571,5 +667,36 @@ mod tests {
 
         assert_eq!(pages, 1);
         assert!(layouts[0].plain_text().contains("RustZone"));
+    }
+
+    #[test]
+    fn page_indicator_reaches_first_and_last_page_for_short_landscape_slides() {
+        // 20 landscape slides, each 225px tall (total 4500px), viewport 750px, bottom_pad 80px
+        let bottoms: Vec<f32> = (1..=20).map(|i| i as f32 * 225.0).collect();
+        let vp_h = 750.0;
+        let pad = 80.0;
+        let max_scroll = 4500.0 + pad - vp_h; // 3830.0
+
+        assert_eq!(compute_page_indicator(0.0, vp_h, pad, &bottoms), 0);
+        assert_eq!(compute_page_indicator(max_scroll, vp_h, pad, &bottoms), 19);
+        assert_eq!(
+            compute_page_indicator(max_scroll - 1.5, vp_h, pad, &bottoms),
+            19
+        );
+        // Halfway through should be near the middle (page 10/11, index 9 or 10)
+        let mid = compute_page_indicator(max_scroll * 0.5, vp_h, pad, &bottoms);
+        assert!((9..=10).contains(&mid), "mid was {mid}");
+    }
+
+    #[test]
+    fn visible_and_desired_range_includes_last_page_when_zoomed_out() {
+        // 28 slides at 89% zoom, each 200px tall (total 5600px), viewport 800px
+        let bottoms: Vec<f32> = (1..=28).map(|i| i as f32 * 200.0).collect();
+        let ((vis_s, vis_e), (des_s, des_e)) =
+            compute_visible_and_desired_range(4800.0, 800.0, &bottoms);
+        assert_eq!(vis_s, 24);
+        assert_eq!(vis_e, 28);
+        assert_eq!(des_s, 23);
+        assert_eq!(des_e, 28);
     }
 }

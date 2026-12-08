@@ -68,11 +68,32 @@ object PdfRendererHelper {
             val renderer = openOrReuseRendererLocked(path) ?: return null
             val count = renderer.pageCount
             val aspects = FloatArray(count)
-            for (i in 0 until count) {
-                renderer.openPage(i).use { page ->
+            if (count <= 0) return aspects
+            // Opening every page in PdfRenderer parses every page's object tree and can take
+            // seconds on large lecture decks. For >6 pages, inspect page 0 (cover) and page 1
+            // (body) immediately; individual pages self-correct their aspect when rendered.
+            if (count <= 6) {
+                for (i in 0 until count) {
+                    renderer.openPage(i).use { page ->
+                        val w = page.width.coerceAtLeast(1).toFloat()
+                        val h = page.height.coerceAtLeast(1).toFloat()
+                        aspects[i] = (h / w).coerceIn(0.35f, 2.5f)
+                    }
+                }
+            } else {
+                val firstAspect = renderer.openPage(0).use { page ->
                     val w = page.width.coerceAtLeast(1).toFloat()
                     val h = page.height.coerceAtLeast(1).toFloat()
-                    aspects[i] = (h / w).coerceIn(0.35f, 2.5f)
+                    (h / w).coerceIn(0.35f, 2.5f)
+                }
+                val bodyAspect = renderer.openPage(1).use { page ->
+                    val w = page.width.coerceAtLeast(1).toFloat()
+                    val h = page.height.coerceAtLeast(1).toFloat()
+                    (h / w).coerceIn(0.35f, 2.5f)
+                }
+                aspects[0] = firstAspect
+                for (i in 1 until count) {
+                    aspects[i] = bodyAspect
                 }
             }
             aspects
