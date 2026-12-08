@@ -9,10 +9,10 @@ use crate::{
     motion,
     theme::palette,
     ui::{
-        button, button_icon, caption, contrast_text, divider_subtle, font_mono, font_ui, glass_circle_button, glass_pill_button, glass_tokens, icon, icon_button, pill,
+        button, button_icon, caption, contrast_text, divider_subtle, font_mono, font_ui, glass_circle_button, glass_pill_button, glass_tokens, icon, icon_button, icon_control, pill,
         r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
-    views::{feeds::format_compact_due, kind_icon_and_color, topic_icon_and_color},
+    views::{display_file_title, feeds::format_compact_due, kind_icon_and_color, topic_icon_and_color},
 };
 use rune::{Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::Arc;
@@ -143,6 +143,9 @@ impl RustZone {
                 "LINK" => "Link".to_owned(),
                 other => other.to_owned(),
             }
+        };
+        let display_title = |r: &crate::ResourceRow| -> String {
+            display_file_title(&r.title, &r.kind, r.topic.file())
         };
 
         let mut filters = row().items_center().gap(6.0).flex_wrap();
@@ -549,10 +552,18 @@ impl RustZone {
 
                     let topic_copy = Arc::clone(&r.topic);
                     let is_file = r.topic.file();
-                    let pin_btn = icon_button(
+                    let pin_btn = icon_control(
                         format!("file-pin/{tid}"),
-                        if is_pinned { "star_filled" } else { "star" },
                         if is_pinned { "Unpin" } else { "Pin to dashboard" },
+                        icon(
+                            if is_pinned { "star_filled" } else { "star" },
+                            15.0,
+                            if is_pinned {
+                                rgb(p.yellow)
+                            } else {
+                                rgb(p.muted)
+                            },
+                        ),
                     )
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
                     let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes")
@@ -619,7 +630,11 @@ impl RustZone {
                                         row()
                                             .items_center()
                                             .gap(5.0)
-                                            .child(pill(kind_label(&r.kind), color))
+                                            .child(if !is_file {
+                                                pill(kind_label(&r.kind), color)
+                                            } else {
+                                                el()
+                                            })
                                             .child(if is_dl {
                                                 pill("…", p.yellow)
                                             } else if is_cached {
@@ -640,7 +655,7 @@ impl RustZone {
                                     .grow(1.0)
                                     .gap(3.0)
                                     .child(
-                                        text(r.title.as_str())
+                                        text(display_title(r))
                                             .w_full()
                                             .font(font_ui(13.0, 600.0).lh(18.5))
                                             .color(rgb(p.foreground))
@@ -693,6 +708,7 @@ impl RustZone {
                 let title_note = r.title.clone();
                 let is_dl = self.downloading.contains(&tid);
                 let is_cached = r.is_cached;
+                let is_pinned = self.state.is_topic_pinned(course_id, tid);
                 let folder_short = r
                     .folder
                     .rsplit('/')
@@ -704,6 +720,20 @@ impl RustZone {
 
                 let topic_copy = Arc::clone(&r.topic);
                 let is_file = r.topic.file();
+                let pin_btn = icon_control(
+                    format!("file-pin/{tid}"),
+                    if is_pinned { "Unpin" } else { "Pin to dashboard" },
+                    icon(
+                        if is_pinned { "star_filled" } else { "star" },
+                        14.5,
+                        if is_pinned {
+                            rgb(p.yellow)
+                        } else {
+                            rgb(p.muted)
+                        },
+                    ),
+                )
+                .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
                 let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes")
                     .on_press(move |s: &mut RustZone| {
                         s.open_note_editor(course_id, tid, title_note.clone());
@@ -760,7 +790,7 @@ impl RustZone {
                                     .child(icon(ic, 13.5, rgb(color))),
                             )
                             .child(
-                                text(r.title.as_str())
+                                text(display_title(r))
                                     .font(font_ui(13.0, 500.0))
                                     .color(rgb(p.foreground))
                                     .grow(1.0)
@@ -783,14 +813,24 @@ impl RustZone {
                             } else {
                                 el()
                             })
-                            .child(pill(kind_label(&r.kind), color))
-                            .child(if is_cached {
-                                pill("Cached", p.green)
-                            } else if is_dl {
-                                pill("Downloading…", p.yellow)
+                            .child(if !is_file {
+                                pill(kind_label(&r.kind), color)
                             } else {
                                 el()
                             })
+                            .child(if is_dl {
+                                pill("Downloading…", p.yellow)
+                            } else if is_cached {
+                                el().size(20.0, 20.0)
+                                    .radius(10.0)
+                                    .fill(tint(p.green, 0x22))
+                                    .center()
+                                    .help("Cached offline")
+                                    .child(icon("check", 11.0, rgb(p.green)))
+                            } else {
+                                el()
+                            })
+                            .child(pin_btn)
                             .child(note_btn)
                             .child(copy_btn)
                             .child(dl_btn),
@@ -802,38 +842,63 @@ impl RustZone {
             }
             body = body.child(card);
         } else {
-            // Grouped List view: organized cleanly by folder/module inside rounded cards
-            let mut folder_groups: Vec<(String, Vec<&crate::ResourceRow>)> = Vec::new();
+            // Clean single-line grouped list: merge all rows per folder so sections never split,
+            // show breadcrumb context once in each section header, and keep rows crisp and single-line.
+            let mut folder_groups: Vec<(String, String, String, Vec<&crate::ResourceRow>)> =
+                Vec::new();
             for r in &self.rows {
-                let folder_label = r
-                    .folder
-                    .rsplit('/')
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("COURSE FILES")
-                    .to_uppercase();
-                if let Some(last) = folder_groups.last_mut()
-                    && last.0 == folder_label
-                {
-                    last.1.push(r);
+                let key = r.folder.trim().to_owned();
+                if let Some(existing) = folder_groups.iter_mut().find(|g| g.0 == key) {
+                    existing.3.push(r);
                 } else {
-                    folder_groups.push((folder_label, vec![r]));
+                    let segments: Vec<&str> = key
+                        .split('/')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let title = segments
+                        .last()
+                        .copied()
+                        .unwrap_or("Course Files")
+                        .to_owned();
+                    let parent = if segments.len() > 1 {
+                        // Show up to the last two parent segments for concise orientation.
+                        let start = segments.len().saturating_sub(3);
+                        segments[start..segments.len() - 1].join(" / ")
+                    } else {
+                        String::new()
+                    };
+                    folder_groups.push((key, title, parent, vec![r]));
                 }
             }
-            let mut groups_col = col().w_full().gap(16.0);
-            for (folder_label, group_rows) in folder_groups {
+            let mut groups_col = col().w_full().gap(18.0);
+            for (_key, folder_title, folder_parent, group_rows) in folder_groups {
+                let mut hdr_left = row()
+                    .items_center()
+                    .gap(8.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(folder_title)
+                            .font(font_ui(12.5, 600.0))
+                            .color(rgb(p.foreground))
+                            .truncate(),
+                    );
+                if !folder_parent.is_empty() {
+                    hdr_left = hdr_left.child(
+                        text(folder_parent)
+                            .font(font_ui(11.5, 400.0))
+                            .color(rgb(p.muted))
+                            .truncate(),
+                    );
+                }
                 let hdr = row()
                     .w_full()
                     .px(4.0)
                     .items_center()
                     .justify_between()
-                    .child(
-                        text(folder_label)
-                            .font(font_ui(11.0, 700.0))
-                            .color(rgb(p.muted))
-                            .truncate(),
-                    )
+                    .gap(12.0)
+                    .child(hdr_left)
                     .child(caption(format!("{}", group_rows.len())));
                 let mut card = col()
                     .w_full()
@@ -854,10 +919,18 @@ impl RustZone {
 
                     let topic_copy = Arc::clone(&r.topic);
                     let is_file = r.topic.file();
-                    let pin_btn = icon_button(
+                    let pin_btn = icon_control(
                         format!("file-pin/{tid}"),
-                        if is_pinned { "star_filled" } else { "star" },
                         if is_pinned { "Unpin" } else { "Pin to dashboard" },
+                        icon(
+                            if is_pinned { "star_filled" } else { "star" },
+                            14.5,
+                            if is_pinned {
+                                rgb(p.yellow)
+                            } else {
+                                rgb(p.muted)
+                            },
+                        ),
                     )
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
                     let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes")
@@ -892,47 +965,37 @@ impl RustZone {
                     let mut item_row = row()
                         .key(format!("file-row/{tid}"))
                         .w_full()
-                        .px(16.0)
-                        .py(11.0)
+                        .px(14.0)
+                        .py(9.0)
                         .items_center()
                         .justify_between()
-                        .gap(14.0)
+                        .gap(12.0)
                         .hover_fill(rgb(p.raised))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
                         .child(
                             row()
                                 .items_center()
-                                .gap(12.0)
+                                .gap(11.0)
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .child(
-                                    el().size(32.0, 32.0)
+                                    el().size(28.0, 28.0)
                                         .radius(r_sm())
                                         .continuous_corners()
                                         .fill(tint(color, 0x1e))
-                                        .border(1.0, tint(color, 0x36))
+                                        .border(1.0, tint(color, 0x32))
                                         .center()
                                         .shrink_by(0.0)
-                                        .child(icon(ic, 15.0, rgb(color))),
+                                        .child(icon(ic, 14.0, rgb(color))),
                                 )
                                 .child(
-                                    col()
+                                    text(display_title(r))
+                                        .font(font_ui(13.5, 500.0))
+                                        .color(rgb(p.foreground))
                                         .grow(1.0)
                                         .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            text(r.title.as_str())
-                                                .font(font_ui(13.5, 500.0))
-                                                .color(rgb(p.foreground))
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(r.folder.as_str())
-                                                .font(font_ui(11.5, 400.0))
-                                                .color(rgb(p.muted))
-                                                .truncate(),
-                                        ),
+                                        .truncate(),
                                 ),
                         )
                         .child(
@@ -940,11 +1003,20 @@ impl RustZone {
                                 .items_center()
                                 .gap(6.0)
                                 .shrink_by(0.0)
-                                .child(pill(kind_label(&r.kind), color))
-                                .child(if is_cached {
-                                    pill("Cached", p.green)
-                                } else if is_dl {
+                                .child(if !is_file {
+                                    pill(kind_label(&r.kind), color)
+                                } else {
+                                    el()
+                                })
+                                .child(if is_dl {
                                     pill("Downloading…", p.yellow)
+                                } else if is_cached {
+                                    el().size(20.0, 20.0)
+                                        .radius(10.0)
+                                        .fill(tint(p.green, 0x22))
+                                        .center()
+                                        .help("Cached offline")
+                                        .child(icon("check", 11.0, rgb(p.green)))
                                 } else {
                                     el()
                                 })

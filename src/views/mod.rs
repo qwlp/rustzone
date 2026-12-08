@@ -41,6 +41,16 @@ pub(super) fn topic_icon_and_color(topic: &crate::api::Topic, kind: &str) -> (&'
 }
 
 
+pub(super) fn display_file_title(title: &str, kind: &str, is_file: bool) -> String {
+    if is_file && !matches!(kind, "FILE" | "LINK" | "ASSIGNMENT" | "QUIZ") {
+        let ext = format!(".{}", kind.to_ascii_lowercase());
+        if !title.to_ascii_lowercase().ends_with(&ext) {
+            return format!("{title}{ext}");
+        }
+    }
+    title.to_owned()
+}
+
 pub(super) fn kind_icon_and_color(kind: &str) -> (&'static str, u32) {
     let p = palette();
     match kind {

@@ -18,6 +18,7 @@ use crate::{
         tint,
     },
     views::{
+        display_file_title,
         feeds::{format_compact_due, format_relative_countdown},
         kind_icon_and_color,
     },
@@ -1740,10 +1741,14 @@ impl RustZone {
                                                 .min_w(0.0)
                                                 .gap(1.0)
                                                 .child(
-                                                    text(topic.title.as_str())
-                                                        .font(font_ui(12.5, 500.0))
-                                                        .color(rgb(p.foreground))
-                                                        .truncate(),
+                                                    text(display_file_title(
+                                                        &topic.title,
+                                                        &kind,
+                                                        topic.file(),
+                                                    ))
+                                                    .font(font_ui(12.5, 500.0))
+                                                    .color(rgb(p.foreground))
+                                                    .truncate(),
                                                 )
                                                 .child(
                                                     text(cname.as_str())
@@ -1820,10 +1825,18 @@ impl RustZone {
                                                 .min_w(0.0)
                                                 .gap(1.0)
                                                 .child(
-                                                    text(item.title.as_str())
-                                                        .font(font_ui(12.5, 500.0))
-                                                        .color(rgb(p.foreground))
-                                                        .truncate(),
+                                                    text(display_file_title(
+                                                        &item.title,
+                                                        &item.kind,
+                                                        topic_opt.is_some()
+                                                            || !matches!(
+                                                                item.kind.as_str(),
+                                                                "LINK" | "ASSIGNMENT" | "QUIZ" | "FILE"
+                                                            ),
+                                                    ))
+                                                    .font(font_ui(12.5, 500.0))
+                                                    .color(rgb(p.foreground))
+                                                    .truncate(),
                                                 )
                                                 .child(
                                                     text(item.course_title.as_str())
@@ -1902,10 +1915,14 @@ impl RustZone {
                                                 .min_w(0.0)
                                                 .gap(1.0)
                                                 .child(
-                                                    text(topic.title.as_str())
-                                                        .font(font_ui(12.5, 500.0))
-                                                        .color(rgb(p.foreground))
-                                                        .truncate(),
+                                                    text(display_file_title(
+                                                        &topic.title,
+                                                        &kind,
+                                                        topic.file(),
+                                                    ))
+                                                    .font(font_ui(12.5, 500.0))
+                                                    .color(rgb(p.foreground))
+                                                    .truncate(),
                                                 )
                                                 .child(
                                                     text(cname.as_str())
