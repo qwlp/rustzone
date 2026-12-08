@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "rustzone"
-version = "0.7.11"
+version = "0.7.12"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -97,7 +98,8 @@ object PdfRendererHelper {
                 }
             }
             aspects
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.e("RustZonePdf", "inspectAspects failed for $path", t)
             closeCachedLocked()
             null
         }
@@ -145,7 +147,8 @@ object PdfRendererHelper {
                     bitmap.recycle()
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.e("RustZonePdf", "renderPage($pageIndex, $targetWidthPx) failed for $path", t)
             closeCachedLocked()
             null
         }

@@ -191,6 +191,95 @@ impl PdfSelection {
     }
 }
 
+struct PdfRenderJob {
+    nav: u64,
+    pdf_path: PathBuf,
+    pages: Vec<usize>,
+    target_w: f32,
+    zoom: f32,
+    zoom_gen: u64,
+    render_gen: u64,
+    active_gen: Arc<AtomicU64>,
+}
+
+struct PdfRenderWorker {
+    slot: Arc<(Mutex<Option<PdfRenderJob>>, std::sync::Condvar)>,
+}
+
+impl PdfRenderWorker {
+    fn new(tx: async_channel::Sender<AppMsg>, waker: Option<Waker>) -> Self {
+        let slot: Arc<(Mutex<Option<PdfRenderJob>>, std::sync::Condvar)> =
+            Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+        let worker_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let send = |m: AppMsg| {
+                let _ = tx.send_blocking(m);
+                if let Some(w) = &waker {
+                    w();
+                }
+            };
+            loop {
+                let job = {
+                    let (lock, cvar) = &*worker_slot;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.take().unwrap()
+                };
+                if job.active_gen.load(Ordering::Relaxed) != job.render_gen {
+                    continue;
+                }
+                let active_gen = Arc::clone(&job.active_gen);
+                let render_gen = job.render_gen;
+                let zoom_gen = job.zoom_gen;
+                let nav = job.nav;
+                let _ = preview::stream_pdf_page_indices(
+                    &job.pdf_path,
+                    &job.pages,
+                    job.target_w,
+                    || active_gen.load(Ordering::Relaxed) == render_gen,
+                    |ix, px, aspect| {
+                        if active_gen.load(Ordering::Relaxed) != render_gen {
+                            return false;
+                        }
+                        send(AppMsg::DocPreviewPage {
+                            nav,
+                            zoom_gen,
+                            page_ix: ix,
+                            pixels: px,
+                            aspect,
+                        });
+                        true
+                    },
+                );
+                if active_gen.load(Ordering::Relaxed) == render_gen {
+                    send(AppMsg::DocPreviewBatchDone {
+                        nav,
+                        render_gen,
+                        requested_pages: job.pages,
+                        rendered_zoom: job.zoom,
+                    });
+                }
+            }
+        });
+        Self { slot }
+    }
+
+    fn submit(&self, job: PdfRenderJob) {
+        let (lock, cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(job);
+        cvar.notify_one();
+    }
+
+    fn cancel(&self) {
+        let (lock, _cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+}
+
 pub struct DocPreview {
     pub topic: Arc<Topic>,
     pub kind: String,
@@ -219,6 +308,7 @@ pub struct DocPreview {
     pub zoom_target: f32,
     pub zoom_anchor: Option<(f32, f32)>,
     pub zoom_last_tick: Option<f64>,
+    pub zoom_reraster_at: Option<Instant>,
     pub rendered_zoom: f32,
     pub zoom_gen: u64,
     pub render_gen: u64,
@@ -487,6 +577,7 @@ pub struct RustZone {
 
     pub reader: Option<reader_ui::Reader>,
     pub doc_preview: Option<DocPreview>,
+    pdf_worker: Option<PdfRenderWorker>,
     pub assignment: Option<AssignmentView>,
     pub quiz: Option<views::quiz::QuizSession>,
     pub quiz_text_edit: TextEdit,
@@ -627,6 +718,7 @@ impl RustZone {
             cal_selected_day: None,
             reader: None,
             doc_preview: None,
+            pdf_worker: None,
             assignment: None,
             quiz: None,
             quiz_text_edit: TextEdit::default(),
@@ -1716,8 +1808,15 @@ impl RustZone {
         }
         self.navigation += 1;
         let nav = self.navigation;
-        // Stop any competing inline content preview renders so PdfRenderer / CPU aren't contended.
+        // Stop any competing inline content preview renders or previous DocPreview worker jobs
+        // so PdfRenderer / CPU aren't contended during inspectAspects.
         self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
+        if let Some(prev) = &self.doc_preview {
+            prev.active_render_gen.store(0, Ordering::Relaxed);
+        }
+        if let Some(worker) = &self.pdf_worker {
+            worker.cancel();
+        }
         if let Some(course) = &self.course {
             self.state.record_recent(cache::RecentTopic {
                 course_id: course.id,
@@ -1757,6 +1856,7 @@ impl RustZone {
             zoom_target: 1.0,
             zoom_anchor: None,
             zoom_last_tick: None,
+            zoom_reraster_at: None,
             rendered_zoom: 1.0,
             zoom_gen: 1,
             render_gen: 1,
@@ -1967,19 +2067,25 @@ impl RustZone {
             } else {
                 preview::preview_target_width_px(1080.0, 1.0)
             };
-            let _ = preview::stream_pdf_page_indices(&pdf_path, &initial_pages, initial_w, |ix, px, aspect| {
-                if active_render_gen.load(Ordering::Relaxed) != 1 {
-                    return false;
-                }
-                send(AppMsg::DocPreviewPage {
-                    nav,
-                    zoom_gen: 1,
-                    page_ix: ix,
-                    pixels: px,
-                    aspect,
-                });
-                true
-            });
+            let _ = preview::stream_pdf_page_indices(
+                &pdf_path,
+                &initial_pages,
+                initial_w,
+                || active_render_gen.load(Ordering::Relaxed) == 1,
+                |ix, px, aspect| {
+                    if active_render_gen.load(Ordering::Relaxed) != 1 {
+                        return false;
+                    }
+                    send(AppMsg::DocPreviewPage {
+                        nav,
+                        zoom_gen: 1,
+                        page_ix: ix,
+                        pixels: px,
+                        aspect,
+                    });
+                    true
+                },
+            );
             if active_render_gen.load(Ordering::Relaxed) == 1 {
                 send(AppMsg::DocPreviewBatchDone {
                     nav,
@@ -2062,34 +2168,20 @@ impl RustZone {
             .filter(|&w| w > 240.0)
             .unwrap_or(if cfg!(target_os = "android") { 420.0 } else { 1080.0 });
         let target_w = preview::preview_target_width_px(viewport_w, zoom);
-        self.spawn_bg(move |tx, waker| {
-            let send = |m: AppMsg| {
-                let _ = tx.send_blocking(m);
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
-            let _ = preview::stream_pdf_page_indices(&pdf_path, &missing, target_w, |ix, px, aspect| {
-                if active_gen.load(Ordering::Relaxed) != render_gen {
-                    return false;
-                }
-                send(AppMsg::DocPreviewPage {
-                    nav,
-                    zoom_gen,
-                    page_ix: ix,
-                    pixels: px,
-                    aspect,
-                });
-                true
-            });
-            if active_gen.load(Ordering::Relaxed) == render_gen {
-                send(AppMsg::DocPreviewBatchDone {
-                    nav,
-                    render_gen,
-                    requested_pages: missing,
-                    rendered_zoom: zoom,
-                });
-            }
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        let worker = self
+            .pdf_worker
+            .get_or_insert_with(|| PdfRenderWorker::new(tx, waker));
+        worker.submit(PdfRenderJob {
+            nav,
+            pdf_path,
+            pages: missing,
+            target_w,
+            zoom,
+            zoom_gen,
+            render_gen,
+            active_gen,
         });
     }
 
@@ -2136,6 +2228,8 @@ impl RustZone {
     }
 
     /// Applies an immediate zoom step (for 1:1 native trackpad/touchscreen pinch gestures).
+    /// Defers re-rasterization until the pinch settles (~160ms) so active pinches stay 60/120fps
+    /// and never spawn overlapping render jobs.
     pub fn adjust_preview_zoom_immediate(
         &mut self,
         factor: f32,
@@ -2154,8 +2248,12 @@ impl RustZone {
             pr.zoom_target = next;
             pr.zoom_anchor = anchor;
             pr.zoom_last_tick = None;
+            pr.zoom_reraster_at = Some(Instant::now() + Duration::from_millis(160));
         }
-        self.apply_preview_zoom_value(next, anchor, tx, true);
+        self.apply_preview_zoom_value(next, anchor, tx, false);
+        if let Some(w) = &self.waker {
+            w();
+        }
     }
 
     /// Steps the smooth zoom animation toward `zoom_target` each frame in `poll`.
@@ -2166,6 +2264,17 @@ impl RustZone {
         let diff = prev.zoom_target - prev.zoom;
         if diff.abs() <= 0.0008 {
             prev.zoom_last_tick = None;
+            if let Some(deadline) = prev.zoom_reraster_at {
+                if Instant::now() >= deadline {
+                    prev.zoom_reraster_at = None;
+                    let settled_zoom = prev.zoom;
+                    self.settle_preview_zoom_reraster(settled_zoom);
+                    return true;
+                }
+                if let Some(w) = &self.waker {
+                    w();
+                }
+            }
             return false;
         }
         let dt = prev
@@ -2183,6 +2292,7 @@ impl RustZone {
         let anchor = prev.zoom_anchor;
         if settled {
             prev.zoom_last_tick = None;
+            prev.zoom_reraster_at = None;
         }
         self.apply_preview_zoom_value(next, anchor, tx, settled);
         if !settled
@@ -2191,6 +2301,31 @@ impl RustZone {
             w();
         }
         true
+    }
+
+    fn settle_preview_zoom_reraster(&mut self, next: f32) {
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        prev.sync_ranges_from_scroll();
+        // Only invalidate already-rendered pages when zooming *in* significantly past the
+        // rasterized resolution. Zooming *out* downscales crisp higher-res textures on the GPU
+        // and only needs to render newly revealed pages.
+        let needs_higher_res = next > prev.rendered_zoom * 1.18;
+        if !needs_higher_res && !prev.page_images.is_empty() {
+            self.ensure_preview_pages();
+            return;
+        }
+        prev.zoom_gen += 1;
+        prev.render_gen += 1;
+        prev.active_render_gen
+            .store(prev.render_gen, Ordering::Relaxed);
+        prev.fresh_pages.clear();
+        prev.in_flight_pages.clear();
+        prev.failed_attempts.clear();
+        prev.failed_pages.clear();
+        prev.loading_more = false;
+        self.ensure_preview_pages();
     }
 
     fn apply_preview_zoom_value(
@@ -2233,20 +2368,7 @@ impl RustZone {
         if !allow_reraster {
             return;
         }
-        if (next - prev.rendered_zoom).abs() < 0.16 && !prev.page_images.is_empty() {
-            self.ensure_preview_pages();
-            return;
-        }
-        prev.zoom_gen += 1;
-        prev.render_gen += 1;
-        prev.active_render_gen
-            .store(prev.render_gen, Ordering::Relaxed);
-        prev.fresh_pages.clear();
-        prev.in_flight_pages.clear();
-        prev.failed_attempts.clear();
-        prev.failed_pages.clear();
-        prev.loading_more = false;
-        self.ensure_preview_pages();
+        self.settle_preview_zoom_reraster(next);
     }
 
     /// Smoothly scrolls the PDF viewer to the previous (`-1`) or next (`+1`) page.
@@ -2282,6 +2404,9 @@ impl RustZone {
     pub fn close_doc_preview(&mut self) {
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
+        }
+        if let Some(worker) = &self.pdf_worker {
+            worker.cancel();
         }
         self.doc_preview = None;
     }

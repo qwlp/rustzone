@@ -25,7 +25,8 @@ pub const MAX_CACHED_PREVIEW_PAGES: usize = 32;
 pub fn preview_target_width_px(viewport_w: f32, zoom: f32) -> f32 {
     let display_w = (viewport_w.max(240.0) * zoom.max(0.25)).max(160.0);
     if cfg!(target_os = "android") {
-        (display_w * 2.5).clamp(900.0, 1800.0)
+        // High-DPI phones are 3x–3.5x density (~1080–1440px wide at 100% zoom).
+        (display_w * 3.25).clamp(1440.0, 2400.0)
     } else {
         (display_w * 1.75).clamp(1200.0, 3200.0)
     }
@@ -508,18 +509,20 @@ pub fn stream_pdf_pages(
     on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
     let indices: Vec<usize> = (from_page..to_page).collect();
-    stream_pdf_page_indices(pdf_path, &indices, target_width_px, on_page)
+    stream_pdf_page_indices(pdf_path, &indices, target_width_px, || true, on_page)
 }
 
 /// Opens a PDF with MuPDF and streams rendered GPU `Pixels` for the requested page indices.
+/// Checks `should_continue()` BEFORE rendering each page so cancelled batches do zero wasted work.
 #[cfg(not(target_os = "android"))]
 pub fn stream_pdf_page_indices(
     pdf_path: &Path,
     page_indices: &[usize],
     target_width_px: f32,
+    should_continue: impl Fn() -> bool,
     mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
-    if page_indices.is_empty() {
+    if page_indices.is_empty() || !should_continue() {
         return Ok(());
     }
     let path_str = pdf_path.to_string_lossy();
@@ -530,6 +533,9 @@ pub fn stream_pdf_page_indices(
         .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
         .max(0) as usize;
     for &ix in page_indices {
+        if !should_continue() {
+            break;
+        }
         if ix >= total {
             continue;
         }
@@ -568,24 +574,33 @@ pub fn stream_pdf_pages(
     on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
     let indices: Vec<usize> = (from_page..to_page).collect();
-    stream_pdf_page_indices(pdf_path, &indices, target_width_px, on_page)
+    stream_pdf_page_indices(pdf_path, &indices, target_width_px, || true, on_page)
 }
 
 /// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.
+/// Checks `should_continue()` BEFORE rendering each page so cancelled batches never contend on
+/// `PdfRendererHelper`'s synchronized lock.
 #[cfg(target_os = "android")]
 pub fn stream_pdf_page_indices(
     pdf_path: &Path,
     page_indices: &[usize],
     target_width_px: f32,
+    should_continue: impl Fn() -> bool,
     mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
 ) -> Result<()> {
-    if page_indices.is_empty() {
+    if page_indices.is_empty() || !should_continue() {
         return Ok(());
     }
-    let width_px = target_width_px.round().clamp(320.0, 2048.0) as u32;
+    let width_px = target_width_px.round().clamp(320.0, 2400.0) as u32;
     for &ix in page_indices {
+        if !should_continue() {
+            break;
+        }
         let rendered = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px).or_else(
             |_| {
+                if !should_continue() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
                 let fallback_w = (width_px / 2).max(512);
                 crate::android_bridge::pdf_render_page(pdf_path, ix, fallback_w)
             },
