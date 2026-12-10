@@ -216,7 +216,7 @@ impl RustZone {
                                         + 0.18
                                             * (done_n as f32 / initial_end.max(1) as f32);
                                     send_prog(
-                                        format!("Rendering preview…"),
+                                        "Rendering preview…".to_owned(),
                                         Some(format!("{done_n} / {initial_end} pages")),
                                         Some(frac),
                                     );
@@ -564,6 +564,8 @@ impl RustZone {
                         list_col = list_col.child(motion::interactive(
                             row()
                                 .key(format!("entry/topic/{tid}"))
+                                .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(topic)))
+                                .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(14.0)
                                 .py(11.0)

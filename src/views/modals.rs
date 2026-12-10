@@ -16,21 +16,23 @@ fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El
     } else {
         Color::BLACK.alpha(0.52)
     };
-    crate::ui::adaptive_backdrop_blur(
-        el().key(key)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .px(16.0)
-            .py(16.0)
-            .center()
-            .fill(dimmer),
-        10.0,
+    RustZone::with_ui_zoom(
+        crate::ui::adaptive_backdrop_blur(
+            el().key(key)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .px(16.0)
+                .py(16.0)
+                .center()
+                .fill(dimmer),
+            10.0,
+        )
+        .transition(motion::backdrop_transition())
+        .transition_motion(motion::SMOOTH, motion::SNAPPY)
+        .modal(true, dismiss)
+        .child(card),
     )
-    .transition(motion::backdrop_transition())
-    .transition_motion(motion::SMOOTH, motion::SNAPPY)
-    .modal(true, dismiss)
-    .child(card)
 }
 
 impl RustZone {
@@ -1437,6 +1439,8 @@ impl RustZone {
             ("y".into(), "Yank selected file to clipboard"),
             (format!("{m},"), "Open Settings"),
             (format!("{m}+ / {m}- / {m}0"), "Zoom PDF or adjust UI font size"),
+            ("Ctrl + scroll wheel".into(), "Zoom UI (document zoom in PDF)"),
+            ("Right-click / press and hold".into(), "Context actions for files and courses"),
             (format!("{m}S"), "Save topic note"),
             ("j / k".into(), "Next / previous quiz question"),
             ("1 – 9".into(), "Select quiz option"),

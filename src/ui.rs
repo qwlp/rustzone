@@ -353,10 +353,10 @@ pub fn glass_pill_button(key: impl Into<String>, icon_name: &str, label: impl In
             .border(1.0, rim)
             .shadow(4.0, 14.0, shadow)
             .cursor(Cursor::Pointer)
-            .shrink_by(0.0)
+            .min_w(0.0).shrink()
             .child(icon(icon_name, 14.0, rgb(p.foreground)))
             .child(
-                text(label.into())
+                text(label.into()).min_w(0.0).truncate()
                     .font(font_ui(12.0, 600.0))
                     .color(rgb(p.foreground)),
             ),
@@ -376,6 +376,93 @@ pub fn glass_capsule(inner: El) -> El {
         .border(1.0, rim)
         .shadow(4.0, 14.0, shadow)
         .shrink_by(0.0)
+}
+
+fn progress_arc(start: f32, fraction: f32) -> rune::Path {
+    let start_angle = start * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let mut path = rune::Path::new().move_to([48.0 + 42.0 * start_angle.cos(), 48.0 + 42.0 * start_angle.sin()]);
+    let steps = (fraction * 128.0).ceil().max(1.0) as usize;
+    for step in 1..=steps {
+        let angle = (start + fraction * step as f32 / steps as f32) * std::f32::consts::TAU
+            - std::f32::consts::FRAC_PI_2;
+        path = path.line_to([48.0 + 42.0 * angle.cos(), 48.0 + 42.0 * angle.sin()]);
+    }
+    path
+}
+
+pub fn assessment_loading_state(key: &str, label: &str, progress: Option<&crate::LoadProgress>) -> El {
+    let p = palette();
+    let fraction = progress.and_then(|p| p.fraction).map(|f| f.clamp(0.0, 1.0));
+    let track = rune::Shape::new().view_box(96.0, 96.0)
+        .stroke_path(&progress_arc(0.0, 1.0), 4.0, rune::LineCap::Round, tint(p.accent, 0x18));
+    // Rune's rotation loops animate icon glyphs; canvases do not consume the loop angle.
+    let arc = rune_icon(&crate::assets::ICON_LOADING_SWEEP, 80.0).color(rgb(p.accent))
+        .key(format!("{key}/circle/arc"))
+        .absolute(0.0, 0.0).w_full().h_full().a11y_hidden()
+        .looping(rune::LoopSpec::rotation(1.15));
+    let mut circle = el().key(format!("{key}/circle"))
+        .w_full().max_w(80.0).min_w(0.0).aspect_ratio(1.0).shrink_by(0.0).center()
+        .role("progressbar")
+        .label(progress.map_or(label, |p| p.label.as_str()))
+        .child(rune::canvas(track).absolute(0.0, 0.0).w_full().h_full().a11y_hidden())
+        .child(arc);
+    if let Some(fraction) = fraction {
+        circle = circle.range_value(fraction as f64, 0.0, 1.0).child(
+            text(format!("{:.0}%", fraction * 100.0))
+                .key(format!("{key}/percent"))
+                .font(font_mono(16.0, 600.0)).color(rgb(p.accent)),
+        );
+    }
+    let stage = progress.map_or(label, |p| p.label.as_str());
+    let stage_lower = stage.to_lowercase();
+    let steps: &[(&str, &str)] = if stage_lower.contains("result") || stage_lower.contains("feedback and answers") {
+        &[("award", "Results"), ("file_text", "Review")]
+    } else if stage_lower.contains("question") || stage_lower.contains("opening quiz") {
+        &[("clipboard-check", "Attempt"), ("file_text", "Questions"), ("list", "Navigation")]
+    } else if key.contains("quiz") {
+        &[("clipboard-check", "Quiz details"), ("clock", "Availability"), ("layers", "Past attempts")]
+    } else {
+        &[("file_text", "Instructions"), ("layers", "Submissions"), ("award", "Feedback")]
+    };
+    let short_stage = if stage_lower.contains("navigation") { "Preparing quiz" }
+        else if stage_lower.contains("feedback and answers") { "Preparing review" }
+        else if stage_lower.contains("result") { "Results" }
+        else if stage_lower.contains("instruction") { "Instructions" }
+        else if stage_lower.contains("submission") { "Submissions" }
+        else if stage_lower.contains("feedback") { "Feedback" }
+        else if stage_lower.contains("availability") { "Availability" }
+        else if stage_lower.contains("previous attempts") { "Past attempts" }
+        else if stage_lower.contains("opening quiz") { "Opening attempt" }
+        else if stage_lower.contains("question") { "Questions" }
+        else if key.contains("quiz") { "Quiz details" }
+        else { "Assignment details" };
+    let completed = (fraction.unwrap_or(0.0) * steps.len() as f32).round() as usize;
+    let mut step_icons = row().key(format!("{key}/steps"))
+        .items_center().gap(8.0).max_w(104.0).w_full().min_w(0.0);
+    for (ix, (symbol, name)) in steps.iter().enumerate() {
+        let active = ix == completed.min(steps.len() - 1);
+        let done = ix < completed;
+        let color = if active { p.accent } else if done { p.green } else { p.muted };
+        step_icons = step_icons.child(el().key(format!("{key}/step/{ix}"))
+            .grow(1.0).min_w(0.0).h(28.0).center().radius(r_pill())
+            .fill(if active { tint(p.accent, 0x20) } else { Color::TRANSPARENT })
+            .label(format!("{name}: {}", if done { "complete" } else if active { "loading" } else { "pending" }))
+            .help(*name)
+            .child(icon(if done { "check" } else { symbol }, 14.0, rgb(color))));
+    }
+    let content = rune::col().key(format!("{key}/content"))
+        .w_full().max_w(360.0).min_w(0.0).items_center().gap(12.0)
+        .child(circle)
+        .child(step_icons)
+        .child(text(short_stage).help(stage)
+            .key(format!("{key}/stage"))
+            .w_full().min_w(0.0).font(font_ui(12.0, 500.0)).color(rgb(p.muted))
+            .align(rune::Align::Center).wrap_anywhere().max_lines(2));
+    rune::col().w_full().min_w(0.0).min_h(0.0).grow(1.0)
+        .items_center().padding(16.0).scroll(scroll_spec())
+        .child(el().grow(1.0).min_h(0.0))
+        .child(content.shrink_by(0.0))
+        .child(el().grow(1.0).min_h(0.0))
 }
 
 pub fn loading_state(key: impl Into<String>, label: impl Into<String>) -> El {
@@ -553,16 +640,14 @@ pub fn label_icon(icon_name: &str, label: impl Into<String>) -> El {
 }
 
 pub fn pill(label: impl Into<String>, color: u32) -> El {
-    el().px(8.0)
+    let label = label.into();
+    el().px(8.0).min_w(0.0).shrink()
         .py(2.5)
         .radius(r_pill())
         .continuous_corners()
         .fill(tint(color, 0x24))
-        .child(
-            text(label.into())
-                .font(font_ui(10.5, 600.0))
-                .color(rgb(color)),
-        )
+        .child(text(&label).min_w(0.0).shrink().wrap_anywhere().max_lines(2)
+            .font(font_ui(10.5, 600.0)).color(rgb(color)).help(label))
 }
 
 pub fn kbd(label: impl Into<String>) -> El {
@@ -603,5 +688,62 @@ pub fn adaptive_backdrop_blur(node: El, radius: f32) -> El {
         node
     } else {
         node.backdrop_blur(radius)
+    }
+}
+
+#[cfg(test)]
+mod assessment_circle_tests {
+    use super::*;
+
+    fn view(state: &(f32, Option<crate::LoadProgress>), cx: &mut rune::Cx<(f32, Option<crate::LoadProgress>)>) -> El {
+        cx.zoom(state.0);
+        assessment_loading_state("test/loading", "Loading assessment…", state.1.as_ref())
+    }
+
+    #[test]
+    fn loading_sweep_rotates_while_progress_is_unchanged() {
+        let progress = crate::LoadProgress {
+            label: "Loading assignment instructions…".into(), detail: None, fraction: Some(0.0),
+        };
+        let mut rt = rune::Runtime::new((1.0, Some(progress)), view, (390.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let initial: Vec<_> = rt.instances.iter().map(|i| i.params[0]).collect();
+        rt.frame(0.2);
+        let later: Vec<_> = rt.instances.iter().map(|i| i.params[0]).collect();
+        assert_eq!(initial.len(), later.len());
+        assert!(initial.iter().zip(&later).any(|(a, b)| (a - b).abs() > 0.01),
+            "the sweep must visibly rotate while the network request is pending");
+    }
+
+    #[test]
+    fn loading_circle_and_wrapped_labels_fit_mobile_and_desktop() {
+        for (width, height) in [(240.0, 640.0), (320.0, 640.0), (390.0, 844.0), (1240.0, 820.0)] {
+            for zoom in [1.0, 2.0] {
+                for fraction in [None, Some(0.0), Some(1.0 / 3.0), Some(1.0)] {
+                    let mut theme = (*palette()).clone();
+                    theme.font_size = 22.0;
+                    crate::theme::apply(theme);
+                    let progress = fraction.map(|fraction| crate::LoadProgress {
+                        label: "Loading submission history from LearningZone…".into(),
+                        detail: Some("1 of 3 loading steps complete".into()), fraction: Some(fraction),
+                    });
+                    let mut rt = rune::Runtime::new((zoom, progress), view, (width, height), rune::Env::new(true, 1.0));
+                    rt.frame(0.0);
+                    assert!(rt.find("test/loading/detail").is_none());
+                    assert!(rt.find("test/loading/circle/arc").is_some());
+                    let bounds = [width / zoom, height / zoom];
+                    for item in rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("test/loading/"))) {
+                        assert!(item.rect[0] >= -0.1 && item.rect[0] + item.rect[2] <= bounds[0] + 0.1
+                            && item.rect[1] >= -0.1 && item.rect[1] + item.rect[3] <= bounds[1] + 0.1,
+                            "{:?} {:?} exceeds {bounds:?}", item.key, item.rect);
+                    }
+                    let circle = rt.elements().iter().find(|e| e.key.as_deref() == Some("test/loading/circle")).unwrap().rect;
+                    assert!((circle[2] - circle[3]).abs() < 0.1);
+                    if let Some(percent) = rt.elements().iter().find(|e| e.key.as_deref() == Some("test/loading/percent")) {
+                        assert!(percent.rect[0] >= circle[0] && percent.rect[0] + percent.rect[2] <= circle[0] + circle[2] + 0.1);
+                    }
+                }
+            }
+        }
     }
 }

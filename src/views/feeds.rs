@@ -111,6 +111,9 @@ fn format_month_group_header(iso: &str) -> String {
     "RECENT".to_owned()
 }
 
+type DeadlineDayGroup<'a> = (String, bool, Vec<(usize, u64, &'a str, &'a Deadline)>);
+type NewsMonthGroup<'a> = (String, Vec<(u64, String, &'a crate::api::NewsItem)>);
+
 impl RustZone {
     /// Returns `(submitted, score_label)` using real Brightspace submission status and grades.
     fn deadline_status(&self, course_id: u64, d: &Deadline) -> (Option<bool>, Option<String>) {
@@ -191,6 +194,7 @@ impl RustZone {
                 .child(icon("award", 12.0, rgb(p.green)))
                 .child(
                     text(short_sc)
+                        .key(format!("deadline/{key_prefix}/{cid}/{ix}/score"))
                         .font(font_ui(11.5, 600.0))
                         .color(rgb(p.green)),
                 )
@@ -365,11 +369,14 @@ impl RustZone {
                 )
                 .child(
                     row()
+                        .shrink_by(0.0)
                         .items_center()
                         .gap(12.0)
                         .child(
                             row()
-                                .w(118.0)
+                                .key(format!("deadline/{key_prefix}/{cid}/{ix}/due"))
+                                .min_w(118.0)
+                                .shrink_by(0.0)
                                 .items_center()
                                 .justify_end()
                                 .gap(5.0)
@@ -385,10 +392,12 @@ impl RustZone {
                         )
                         .child(
                             row()
-                                .w(76.0)
+                                .key(format!("deadline/{key_prefix}/{cid}/{ix}/status"))
+                                .min_w(76.0)
+                                .shrink_by(0.0)
                                 .items_center()
                                 .justify_end()
-                                .child(status_el),
+                                .child(status_el.shrink_by(0.0)),
                         ),
                 )
         };
@@ -396,7 +405,7 @@ impl RustZone {
         motion::interactive(row_body)
     }
 
-    pub fn deadlines_view(&self, is_mobile: bool) -> El {
+    pub fn deadlines_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let now = now_unix_secs();
         let q = self.query().trim().to_lowercase();
@@ -567,7 +576,7 @@ impl RustZone {
 
             let seg_pad = 3.5;
             let seg_h = 36.0;
-            let seg_item_w = 72.0;
+            let seg_item_w = ((viewport_w - 28.0 - if viewport_w < 280.0 { 0.0 } else { 44.0 } - seg_pad * 2.0) / 3.0).clamp(1.0, 72.0);
             let seg_w = seg_item_w * 3.0 + seg_pad * 2.0;
             let seg_pill_h = seg_h - seg_pad * 2.0;
             let active_ix = match self.deadline_filter {
@@ -587,7 +596,7 @@ impl RustZone {
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.deadline_filter = target)
                     .child(
-                        text(label)
+                        text(label).max_w((seg_item_w - 8.0).max(1.0)).truncate()
                             .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
                             .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
                     )
@@ -639,7 +648,7 @@ impl RustZone {
             );
 
             row()
-                .w_full()
+                .w_full().flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -674,7 +683,7 @@ impl RustZone {
             );
         } else if is_mobile {
             let today = today_local_ymd();
-            let mut groups: Vec<(String, bool, Vec<(usize, u64, &str, &Deadline)>)> = Vec::new();
+            let mut groups: Vec<DeadlineDayGroup<'_>> = Vec::new();
             for (ix, (cid, cname, d)) in upcoming.iter().enumerate() {
                 let (label, is_today) = d
                     .due_date
@@ -836,7 +845,7 @@ impl RustZone {
         )
     }
 
-    pub fn announcements_view(&self, is_mobile: bool) -> El {
+    pub fn announcements_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let q = self.query().trim().to_lowercase();
 
@@ -920,7 +929,7 @@ impl RustZone {
 
             let seg_pad = 3.5;
             let seg_h = 36.0;
-            let seg_item_w = 88.0;
+            let seg_item_w = ((viewport_w - 28.0 - if unread_count > 0 && viewport_w >= 280.0 { 48.0 } else { 0.0 } - seg_pad * 2.0) / 2.0).clamp(1.0, 88.0);
             let seg_w = seg_item_w * 2.0 + seg_pad * 2.0;
             let seg_pill_h = seg_h - seg_pad * 2.0;
             let pill_x = seg_pad + if self.news_unread_only { seg_item_w } else { 0.0 };
@@ -965,7 +974,7 @@ impl RustZone {
                                 .cursor(Cursor::Pointer)
                                 .on_press(|s: &mut RustZone| s.news_unread_only = false)
                                 .child(
-                                    text("All")
+                                    text("All").max_w((seg_item_w - 8.0).max(1.0)).truncate()
                                         .font(font_ui(
                                             12.0,
                                             if !self.news_unread_only { 600.0 } else { 500.0 },
@@ -987,7 +996,7 @@ impl RustZone {
                                 .cursor(Cursor::Pointer)
                                 .on_press(|s: &mut RustZone| s.news_unread_only = true)
                                 .child(
-                                    text(unread_label)
+                                    text(unread_label).max_w((seg_item_w - 8.0).max(1.0)).truncate()
                                         .font(font_ui(
                                             12.0,
                                             if self.news_unread_only { 600.0 } else { 500.0 },
@@ -1002,7 +1011,7 @@ impl RustZone {
                 );
 
             row()
-                .w_full()
+                .w_full().flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -1012,6 +1021,7 @@ impl RustZone {
                     motion::interactive(
                         row()
                             .key("news/mark-all-read")
+                            .label("Mark all as read").help("Mark all as read")
                             .h(36.0)
                             .px(12.0)
                             .items_center()
@@ -1031,11 +1041,9 @@ impl RustZone {
                                 s.push_toast("Marked all announcements as read");
                             })
                             .child(icon("check", 12.5, rgb(p.foreground)))
-                            .child(
-                                text("Mark read")
-                                    .font(font_ui(11.5, 600.0))
-                                    .color(rgb(p.foreground)),
-                            ),
+                            .child(if viewport_w >= 420.0 {
+                                text("Mark read").font(font_ui(11.5, 600.0)).color(rgb(p.foreground))
+                            } else { el() }),
                     )
                 } else {
                     el()
@@ -1142,7 +1150,7 @@ impl RustZone {
                     .child(caption("No announcements yet.")),
             );
         } else if is_mobile {
-            let mut month_groups: Vec<(String, Vec<(u64, String, &crate::api::NewsItem)>)> =
+            let mut month_groups: Vec<NewsMonthGroup<'_>> =
                 Vec::new();
             for entry in items {
                 let label = entry
@@ -1256,7 +1264,7 @@ impl RustZone {
                 list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         } else {
-            let mut month_groups: Vec<(String, Vec<(u64, String, &crate::api::NewsItem)>)> =
+            let mut month_groups: Vec<NewsMonthGroup<'_>> =
                 Vec::new();
             for entry in items {
                 let label = entry
@@ -1401,7 +1409,7 @@ impl RustZone {
         )
     }
 
-    pub fn all_grades_view(&self, is_mobile: bool) -> El {
+    pub fn all_grades_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let q = self.query().trim().to_lowercase();
         let mut sections = col().w_full().gap(20.0);
@@ -1871,7 +1879,7 @@ impl RustZone {
                 let count = 1 + shown_years.len();
                 let seg_pad = 3.5;
                 let seg_h = 36.0;
-                let seg_item_w = 64.0;
+                let seg_item_w = ((viewport_w - 28.0 - seg_pad * 2.0) / count as f32).clamp(1.0, 64.0);
                 let seg_w = seg_item_w * count as f32 + seg_pad * 2.0;
                 let seg_pill_h = seg_h - seg_pad * 2.0;
                 let active_ix = match self.grades_year {
@@ -1892,7 +1900,7 @@ impl RustZone {
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut RustZone| s.grades_year = None)
                         .child(
-                            text("All")
+                            text("All").max_w((seg_item_w - 6.0).max(1.0)).truncate()
                                 .font(font_ui(
                                     12.0,
                                     if self.grades_year.is_none() { 600.0 } else { 500.0 },
@@ -1916,7 +1924,7 @@ impl RustZone {
                             .cursor(Cursor::Pointer)
                             .on_press(move |s: &mut RustZone| s.grades_year = Some(y))
                             .child(
-                                text(format!("{y}"))
+                                text(format!("{y}")).max_w((seg_item_w - 6.0).max(1.0)).truncate()
                                     .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
                                     .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
                             ),
@@ -2052,5 +2060,54 @@ impl RustZone {
                         .child(sections),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod deadline_layout_tests {
+    use super::*;
+
+    fn view(state: &(RustZone, Deadline), _: &mut rune::Cx<(RustZone, Deadline)>) -> El {
+        col().w_full().padding(24.0)
+            .child(state.0.deadline_row("test", 0, 101, "Data Structures and Algorithms",
+                &state.1, 0, false))
+    }
+
+    #[test]
+    fn score_badge_and_due_date_fit_without_overlapping() {
+        for width in [640.0, 800.0, 1240.0] {
+            for font_size in [14.0, 22.0] {
+                for score in ["99 / 100", "1000 / 1000 (100%)"] {
+                    let mut app = RustZone::from_state(crate::cli::CliOptions {
+                        cookie: "/tmp/rustzone-layout-test-no-cookie".into(),
+                        initial_course: None, initial_page: None, benchmark: false,
+                        scroll_check: false, onboarding: false,
+                    }, crate::cache::AppState { onboarded: true, ..Default::default() });
+                    crate::demo_scene_populate(&mut app);
+                    let mut theme = (*palette()).clone();
+                    theme.font_size = font_size;
+                    crate::theme::apply(theme);
+                    let deadline = Deadline {
+                        id: 42, course_id: 101, kind: DeadlineKind::Assignment,
+                        title: "The Back Button".into(),
+                        due_date: Some("2026-12-15T23:59:00Z".into()), url: String::new(),
+                        submitted: Some(true), score: Some(score.into()),
+                    };
+                    let mut rt = rune::Runtime::new((app, deadline), view, (width, 400.0), rune::Env::new(true, 1.0));
+                    rt.frame(0.0);
+                    let bounds = |key: &str| rt.elements().iter()
+                        .find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+                    let row = bounds("deadline/test/101/0");
+                    let due = bounds("deadline/test/101/0/due");
+                    let badge = bounds("deadline/test/101/0/status");
+                    let text = bounds("deadline/test/101/0/score");
+                    assert!(due[0] + due[2] + 11.9 <= badge[0], "date overlaps badge: {due:?}, {badge:?}");
+                    assert!(text[0] >= badge[0] && text[0] + text[2] <= badge[0] + badge[2] + 0.1,
+                        "score overflows badge: {text:?}, {badge:?}");
+                    assert!(badge[0] + badge[2] <= row[0] + row[2] - 13.9,
+                        "badge overflows row: {badge:?}, {row:?}");
+                }
+            }
+        }
     }
 }

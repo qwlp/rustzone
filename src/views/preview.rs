@@ -380,7 +380,10 @@ impl RustZone {
             } else {
                 960.0
             };
-            let page_w = (base_page_w * prev.zoom).max(160.0);
+            let display_scale = crate::preview::preview_display_scale(
+                self.preview_display.lock().unwrap_or_else(|e| e.into_inner()).1,
+            );
+            let page_w = crate::preview::preview_page_width(base_page_w, prev.zoom, display_scale);
             let content_w = page_w.max(viewport_w);
             let mut pages_col = col()
                 .w(content_w)
@@ -393,7 +396,7 @@ impl RustZone {
             let mut cursor_y = 0.0f32;
             for ix in 0..prev.total_pages {
                 let aspect = prev.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
-                let page_h = (page_w * aspect).max(160.0);
+                let page_h = crate::preview::preview_page_height(page_w, aspect, display_scale);
                 cursor_y += page_h;
                 page_bottoms.push(cursor_y);
 
@@ -403,7 +406,14 @@ impl RustZone {
                         .key(format!("pdf-page/{ix}"))
                         .size(page_w, page_h)
                         .fill(rgb(0xffffff))
-                        .pixels_fit(px, SurfaceFit::Fit);
+                        .pixels_fit(px, SurfaceFit::Fill)
+                        .image_filter(if (px.size().0 as f32 - page_w * display_scale).abs() <= 1.0 {
+                            // MuPDF already antialiases vector text at this size.
+                            // A second bilinear/mipmap pass softens those edges.
+                            rune::ImageFilter::Nearest
+                        } else {
+                            rune::ImageFilter::Linear
+                        });
                     if ix > 0 {
                         pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], page_sep);
                     }

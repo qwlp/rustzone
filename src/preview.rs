@@ -2,7 +2,7 @@ use crate::cache;
 use anyhow::{Context, Result, bail};
 #[cfg(not(target_os = "android"))]
 use mupdf::{Colorspace, Document as MuDocument, Matrix, TextExtractOptions};
-use rune::Pixels;
+use rune::{ImageCache, Pixels};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -13,6 +13,18 @@ use std::{
 
 static DECKCRAFT_FONTS_INIT: OnceLock<()> = OnceLock::new();
 static CONVERSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+static PDF_IMAGE_CACHE: OnceLock<ImageCache> = OnceLock::new();
+
+/// Raw pixels show immediately; filtered mip levels replace them asynchronously.
+/// Pixels' live source wakes the windows displaying the page when mips are ready.
+fn pdf_pixels(width: u32, height: u32, rgba: Vec<u8>) -> Pixels {
+    let bytes: Arc<[u8]> = rgba.into();
+    let pixels = Pixels::from_shared(width, height, Arc::clone(&bytes));
+    PDF_IMAGE_CACHE
+        .get_or_init(|| ImageCache::new(Arc::new(|| {})))
+        .rgba_into(&pixels, width, height, bytes);
+    pixels
+}
 
 pub const INITIAL_RENDER_PAGES: usize = 4;
 pub const PAGE_CHUNK_SIZE: usize = 4;
@@ -20,16 +32,61 @@ pub const PAGE_CHUNK_SIZE: usize = 4;
 pub const MAX_CACHED_PREVIEW_PAGES: usize = 16;
 #[cfg(not(target_os = "android"))]
 pub const MAX_CACHED_PREVIEW_PAGES: usize = 32;
+pub const MAX_CACHED_PREVIEW_BYTES: usize = if cfg!(target_os = "android") {
+    128 * 1024 * 1024
+} else {
+    384 * 1024 * 1024
+};
 
-/// Computes a crisp, device-appropriate raster width in physical pixels for a PDF page.
-pub fn preview_target_width_px(viewport_w: f32, zoom: f32) -> f32 {
-    let display_w = (viewport_w.max(240.0) * zoom.max(0.25)).max(160.0);
-    if cfg!(target_os = "android") {
-        // High-DPI phones are 3x–3.5x density (~1080–1440px wide at 100% zoom).
-        (display_w * 3.25).clamp(1440.0, 2400.0)
+pub fn preview_display_scale(display_scale: f32) -> f32 {
+    if display_scale.is_finite() && display_scale > 0.0 {
+        display_scale
     } else {
-        (display_w * 1.75).clamp(1200.0, 3200.0)
+        1.0
     }
+}
+
+/// Snap the layout width to whole physical pixels, matching the PDF raster.
+pub fn preview_page_width(viewport_w: f32, zoom: f32, display_scale: f32) -> f32 {
+    let density = preview_display_scale(display_scale);
+    let display_w = (viewport_w.max(240.0) * zoom.max(0.25)).max(160.0);
+    (display_w * density).round().max(1.0) / density
+}
+
+pub fn preview_page_height(page_w: f32, aspect: f32, display_scale: f32) -> f32 {
+    let density = preview_display_scale(display_scale);
+    (page_w * aspect * density).round().max(1.0) / density
+}
+
+/// Rasterize vector text at its final device size, without a second resampling pass.
+pub fn preview_target_width_px(viewport_w: f32, zoom: f32, display_scale: f32) -> f32 {
+    let density = preview_display_scale(display_scale);
+    (preview_page_width(viewport_w, zoom, density) * density)
+        .round()
+        .clamp(1.0, 8190.0)
+}
+
+pub fn preview_resolution_changed(rendered_width: f32, target_width: f32) -> bool {
+    (rendered_width - target_width).abs() >= 1.0
+}
+
+/// Bound individual page allocations and texture dimensions, not PDF point scale.
+fn bounded_raster_width(target: f32, aspect: f32) -> f32 {
+    // MuPDF rounds transformed page edges outward. Leave room for that rounding
+    // within the image decoder's 8192-pixel texture limit.
+    let max_side = 8190.0;
+    let aspect = aspect.max(0.01);
+    let max_pixels: f32 = if cfg!(target_os = "android") {
+        12_000_000.0
+    } else {
+        24_000_000.0
+    };
+    target
+        .clamp(1.0, max_side)
+        .min(max_side / aspect)
+        .min((max_pixels / aspect).sqrt())
+        .floor()
+        .max(1.0)
 }
 
 /// Computes the 0-based active page index for the floating page indicator.
@@ -470,7 +527,7 @@ pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>
 }
 
 /// Renders a single PDF page directly in-memory via MuPDF into a Rune `Pixels` buffer
-/// at exact physical pixel width `target_width_px` (~3–6ms/page, zero disk I/O).
+/// at physical pixel width `target_width_px`, bounded by the page allocation budget.
 #[cfg(not(target_os = "android"))]
 pub fn render_page_to_gpu_image(
     doc: &MuDocument,
@@ -484,15 +541,22 @@ pub fn render_page_to_gpu_image(
         .bounds()
         .map_err(|e| anyhow::anyhow!("MuPDF page bounds failed: {e}"))?;
     let page_w_pts = (bounds.x1 - bounds.x0).max(1.0);
-    let scale = (target_width_px / page_w_pts).clamp(0.5, 5.0);
-    let matrix = Matrix::new_scale(scale, scale);
+    let page_h_pts = (bounds.y1 - bounds.y0).max(1.0);
+    let aspect = page_h_pts / page_w_pts;
+    let raster_w = bounded_raster_width(target_width_px, aspect);
+    let raster_h = (raster_w * aspect).round().max(1.0);
+    // Align both page edges to the device grid. Fit-by-aspect after rasterization
+    // can shrink a page by a fraction of a pixel and blur every text edge again.
+    let sx = raster_w / page_w_pts;
+    let sy = raster_h / page_h_pts;
+    let matrix = Matrix::new(sx, 0.0, 0.0, sy, -bounds.x0 * sx, -bounds.y0 * sy);
     let pixmap = page
         .to_pixmap(&matrix, &Colorspace::device_rgb(), true, true)
         .map_err(|e| anyhow::anyhow!("MuPDF to_pixmap failed: {e}"))?;
     let width = pixmap.width().max(1);
     let height = pixmap.height().max(1);
     let rgba = pixmap.samples().to_vec();
-    Ok((Pixels::from_rgba(width, height, rgba), (height as f32 / width as f32).clamp(0.35, 2.5)))
+    Ok((pdf_pixels(width, height, rgba), (height as f32 / width as f32).clamp(0.35, 2.5)))
 }
 
 /// Opens a PDF with MuPDF and streams rendered GPU `Pixels` pages in memory.
@@ -587,11 +651,15 @@ pub fn stream_pdf_page_indices(
     if page_indices.is_empty() || !should_continue() {
         return Ok(());
     }
-    let width_px = target_width_px.round().clamp(320.0, 2400.0) as u32;
+    let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
     for &ix in page_indices {
         if !should_continue() {
             break;
         }
+        let width_px = bounded_raster_width(
+            target_width_px,
+            aspects.get(ix).copied().unwrap_or(1.414),
+        ) as u32;
         let rendered = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px).or_else(
             |_| {
                 if !should_continue() {
@@ -603,7 +671,7 @@ pub fn stream_pdf_page_indices(
         );
         if let Ok((w, h, rgba)) = rendered {
             let aspect = (h.max(1) as f32 / w.max(1) as f32).clamp(0.35, 2.5);
-            let img = Pixels::from_rgba(w, h, rgba);
+            let img = pdf_pixels(w, h, rgba);
             if !on_page(ix, img, aspect) {
                 break;
             }
@@ -615,6 +683,69 @@ pub fn stream_pdf_page_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_pages_gain_filtered_mipmaps_without_losing_the_full_resolution() {
+        let pixels = pdf_pixels(256, 256, vec![255; 256 * 256 * 4]);
+        assert_eq!(pixels.size(), (256, 256));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pixels.with_rgba(|_, _, _| ()).is_some() {
+            assert!(std::time::Instant::now() < deadline, "PDF mipmaps did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(pixels.size(), (256, 256));
+    }
+
+    #[test]
+    fn pdf_resolution_tracks_display_density_viewport_and_zoom() {
+        assert_eq!(preview_target_width_px(1000.0, 1.0, 1.0), 1000.0);
+        assert_eq!(preview_target_width_px(1000.0, 1.0, 2.0), 2000.0);
+        assert_eq!(preview_target_width_px(1000.0, 1.0, 3.0), 3000.0);
+        assert_eq!(preview_target_width_px(2000.0, 1.0, 2.0), 4000.0);
+        assert_eq!(preview_target_width_px(1000.0, 2.0, 2.0), 4000.0);
+        assert_eq!(preview_target_width_px(1000.0, 1.0, f32::NAN), 1000.0);
+        assert_eq!(preview_target_width_px(2552.0, 0.25, 1.0), 638.0);
+        for aspect in [0.5, 1.414, 4.0, 20.0] {
+            let width = bounded_raster_width(8192.0, aspect);
+            let max_pixels = if cfg!(target_os = "android") { 12_000_000.0 } else { 24_000_000.0 };
+            assert!(width <= 8192.0 && width * aspect <= 8192.0);
+            assert!(width * width * aspect <= max_pixels);
+        }
+    }
+
+    #[test]
+    fn settled_pdf_zoom_refreshes_in_both_directions_and_matches_layout_pixels() {
+        assert!(preview_resolution_changed(2000.0, 1000.0));
+        assert!(preview_resolution_changed(1000.0, 2000.0));
+        assert!(!preview_resolution_changed(1000.0, 1000.0));
+        for density in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let width = preview_page_width(1273.0, 0.78, density);
+            let pixels = width * density;
+            assert!((pixels - pixels.round()).abs() < 0.001);
+            assert!((preview_target_width_px(1273.0, 0.78, density) - pixels).abs() < 0.001);
+            let height = preview_page_height(width, 0.5625, density);
+            assert!((height * density - (pixels * 0.5625).round()).abs() < 0.001);
+        }
+        assert_eq!(preview_page_height(160.0, 0.5625, 1.0), 90.0);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn pdf_raster_honors_high_resolution_beyond_the_old_point_scale_cap() {
+        let pdf = convert_document_to_pdf_bytes(br"{\rtf1\ansi Sharp small text at high DPI}", "RTF").unwrap();
+        let path = std::env::temp_dir().join(format!("rustzone-dpi-test-{}.pdf", std::process::id()));
+        fs::write(&path, pdf).unwrap();
+        let doc = MuDocument::open(path.to_str().unwrap()).unwrap();
+        let (small, _) = render_page_to_gpu_image(&doc, 0, 638.0).unwrap();
+        let (normal, _) = render_page_to_gpu_image(&doc, 0, 1200.0).unwrap();
+        let (hidpi, _) = render_page_to_gpu_image(&doc, 0, 3600.0).unwrap();
+        drop(doc);
+        fs::remove_file(path).unwrap();
+        assert_eq!(small.size().0, 638);
+        assert_eq!(normal.size().0, 1200);
+        assert_eq!(hidpi.size().0, 3600);
+        assert!(hidpi.size().1 >= normal.size().1 * 2);
+    }
 
     #[test]
     fn recognizes_previewable_kinds_and_hits_words_and_links() {

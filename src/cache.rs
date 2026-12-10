@@ -70,6 +70,19 @@ pub fn state_dir() -> PathBuf {
     crate::platform::state_dir()
 }
 
+/// The same URL-isolated path used for submission and feedback downloads.
+pub fn assignment_file_cache_path(root: &Path, name: &str, url: &str) -> PathBuf {
+    root.join("feedback").join(assignment_file_id(url).to_string())
+        .join(sanitize_name(name, "attachment", 140))
+}
+
+pub fn assignment_file_id(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hash);
+    hash.finish()
+}
+
 /// Default cookie file path under `$XDG_STATE_HOME/rustzone/cookie` (persists across reboots).
 pub fn default_cookie_path() -> PathBuf {
     state_dir().join("cookie")
@@ -793,6 +806,7 @@ pub struct AppState {
     #[serde(default)]
     pub ui_font_override: Option<String>,
     pub ui_font_size: Option<f32>,
+    pub ui_zoom: f32,
     #[serde(default)]
     pub text_size_version: u8,
     pub completed_topics: HashSet<u64>,
@@ -827,6 +841,7 @@ impl Default for AppState {
             theme_override: None,
             ui_font_override: None,
             ui_font_size: None,
+            ui_zoom: 1.0,
             text_size_version: 2,
             completed_topics: HashSet::new(),
             seen_announcements: HashSet::new(),
@@ -962,6 +977,28 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignment_cache_paths_match_the_download_layout_and_isolate_equal_filenames() {
+        let root = Path::new("/tmp/rustzone-attachment-path-test");
+        let first = assignment_file_cache_path(root, "feedback.docx", "/d2l/feedback/1");
+        let second = assignment_file_cache_path(root, "feedback.docx", "/d2l/feedback/2");
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().unwrap(), "feedback.docx");
+        assert_eq!(first.parent().unwrap().file_name().unwrap().to_string_lossy(), assignment_file_id("/d2l/feedback/1").to_string());
+        let unsafe_name = assignment_file_cache_path(root, "../../feedback.docx", "/d2l/feedback/1");
+        assert_eq!(first.parent(), unsafe_name.parent());
+    }
+
+    #[test]
+    fn ui_zoom_defaults_for_old_settings_and_survives_serialization() {
+        let mut state: AppState = serde_json::from_str("{}").unwrap();
+        assert_eq!(state.ui_zoom, 1.0);
+        state.ui_zoom = 1.35;
+        let saved = serde_json::to_string(&state).unwrap();
+        let restored: AppState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.ui_zoom, 1.35);
+    }
 
     #[test]
     fn text_size_migration_keeps_auto_sizing_and_future_custom_choices() {

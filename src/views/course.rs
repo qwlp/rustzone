@@ -18,7 +18,7 @@ use rune::{Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::Arc;
 
 impl RustZone {
-    pub fn course_view(&self, is_mobile: bool) -> El {
+    pub fn course_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let Some(course) = &self.course else {
             return col().w_full().h_full().center().child(caption("No course selected"));
@@ -106,7 +106,7 @@ impl RustZone {
             ),
             CourseTab::Files => (
                 "course-tab/files",
-                self.course_files_view(course_id, is_mobile),
+                self.course_files_view(course_id, is_mobile, viewport_w),
             ),
             CourseTab::Quizzes => (
                 "course-tab/quizzes",
@@ -134,7 +134,7 @@ impl RustZone {
         )
     }
 
-    fn course_files_view(&self, course_id: u64, is_mobile: bool) -> El {
+    fn course_files_view(&self, course_id: u64, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
 
         let kind_label = |k: &str| -> String {
@@ -307,6 +307,7 @@ impl RustZone {
                 .as_deref()
                 .unwrap_or("All")
                 .to_owned();
+            let control_w = ((viewport_w - 32.0 - 36.0 - 16.0) / 2.0).max(64.0);
             let filter_active = self.resource_filter.is_some();
             let filter_pill = motion::interactive(
                 row()
@@ -359,7 +360,7 @@ impl RustZone {
                         },
                     ))
                     .child(
-                        text(filter_label)
+                        text(filter_label).min_w(0.0).truncate()
                             .font(font_ui(12.0, 600.0))
                             .color(if filter_active {
                                 rgb(p.accent)
@@ -369,11 +370,12 @@ impl RustZone {
                     ),
             );
 
+            let filter_pill = filter_pill.max_w(control_w).min_w(0.0).shrink();
             let sort_pill = glass_pill_button(
                 "files/sort",
                 "sort",
                 self.state.resource_sort.label(),
-            )
+            ).max_w(control_w)
             .on_press(|s: &mut RustZone| {
                 s.state.resource_sort = s.state.resource_sort.next();
                 s.state.save();
@@ -385,12 +387,12 @@ impl RustZone {
                     .on_press(|s: &mut RustZone| s.download_visible_resources());
 
             row()
-                .w_full()
+                .w_full().flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    row()
+                    row().min_w(0.0).grow(1.0).flex_wrap()
                         .items_center()
                         .gap(8.0)
                         .child(filter_pill)
@@ -470,6 +472,8 @@ impl RustZone {
 
                     let mut item_row = row()
                         .key(format!("file-row/{tid}"))
+                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
+                        .has_popup(rune::HasPopup::Menu)
                         .w_full()
                         .px(12.0)
                         .py(11.0)
@@ -598,6 +602,8 @@ impl RustZone {
                     let card = motion::interactive(
                         col()
                             .key(format!("file-grid/{tid}"))
+                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
+                        .has_popup(rune::HasPopup::Menu)
                             .grow(1.0)
                             .min_w(0.0)
                             .padding(14.0)
@@ -765,6 +771,8 @@ impl RustZone {
 
                 let mut item_row = row()
                     .key(format!("file-row/{tid}"))
+                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
+                        .has_popup(rune::HasPopup::Menu)
                     .w_full()
                     .px(14.0)
                     .py(8.5)
@@ -964,6 +972,8 @@ impl RustZone {
 
                     let mut item_row = row()
                         .key(format!("file-row/{tid}"))
+                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
+                        .has_popup(rune::HasPopup::Menu)
                         .w_full()
                         .px(14.0)
                         .py(9.0)
@@ -1555,7 +1565,7 @@ impl RustZone {
                                         ),
                                 ),
                         )
-                        .child(status_el);
+                        .child(status_el.shrink_by(0.0));
                     if top_border {
                         r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
                     }

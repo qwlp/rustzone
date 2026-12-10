@@ -26,6 +26,34 @@ fn lock_download_target(target: &Path) -> Arc<Mutex<()>> {
     )
 }
 
+/// Measures the multipart request as the HTTP client consumes it, without buffering files.
+struct UploadReader<R, F> {
+    inner: R,
+    on_progress: F,
+    sent: u64,
+    total: u64,
+    last_emit: std::time::Instant,
+}
+
+impl<R: Read, F: FnMut(u64, Option<u64>)> UploadReader<R, F> {
+    fn new(inner: R, total: u64, mut on_progress: F) -> Self {
+        on_progress(0, Some(total));
+        Self { inner, on_progress, sent: 0, total, last_emit: std::time::Instant::now() }
+    }
+}
+
+impl<R: Read, F: FnMut(u64, Option<u64>)> Read for UploadReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.sent += n as u64;
+        if n > 0 && (self.sent >= self.total || self.last_emit.elapsed() >= Duration::from_millis(45)) {
+            (self.on_progress)(self.sent, Some(self.total));
+            self.last_emit = std::time::Instant::now();
+        }
+        Ok(n)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Course {
@@ -1429,6 +1457,14 @@ impl Client {
 
     /// Fetches full Brightspace Dropbox/Assignment details + the student's own submission history.
     pub fn assignment_detail(&self, course_id: u64, folder_id: u64) -> Result<AssignmentDetail> {
+        self.assignment_detail_with_progress(course_id, folder_id, |_, _, _| {})
+    }
+
+    pub fn assignment_detail_with_progress(
+        &self, course_id: u64, folder_id: u64,
+        mut progress: impl FnMut(&str, usize, usize),
+    ) -> Result<AssignmentDetail> {
+        progress("Loading assignment instructions…", 0, 3);
         let folder: serde_json::Value = self.json(&format!(
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}",
             self.le
@@ -1501,6 +1537,7 @@ impl Client {
             ..Default::default()
         };
         let mut submissions = Vec::new();
+        progress("Loading submission history…", 1, 3);
         let mut got_mysubmissions = false;
         if let Ok(subs_json) = self.json::<Vec<serde_json::Value>>(&format!(
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
@@ -1564,12 +1601,15 @@ impl Client {
 
         // Brightspace tenants often return 403 Not Authorized on GET .../submissions/mysubmissions/
         // for students. Fall back to the student submission history page and the student feedback API.
+        progress("Loading feedback and grades…", 2, 3);
         if !got_mysubmissions {
+            progress("Loading submission history from LearningZone…", 2, 3);
             if let Ok(html) = self.get_text(&format!(
                 "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
             )) {
                 submissions = parse_submission_history_html(&html);
             }
+            progress("Loading feedback and grades…", 2, 3);
             if let Some(uid) = self.whoami_user_id()
                 && let Ok(fb) = self.json::<serde_json::Value>(&format!(
                     "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/feedback/user/{uid}",
@@ -1613,6 +1653,7 @@ impl Client {
         folder_id: u64,
         comment: &str,
         files: &[PathBuf],
+        on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
         ensure!(!files.is_empty(), "Select at least one file to submit.");
         #[derive(Deserialize)]
@@ -1637,6 +1678,9 @@ impl Client {
         }
         impl std::io::Read for MultipartReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
                 while let Some(front) = self.parts.front_mut() {
                     let n = match front {
                         MultipartPart::Bytes(c) => c.read(buf)?,
@@ -1695,7 +1739,7 @@ impl Client {
         total_len += tail.len() as u64;
         parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(tail)));
 
-        let mut reader = MultipartReader { parts };
+        let mut reader = UploadReader::new(MultipartReader { parts }, total_len, on_progress);
         let url = format!(
             "{BASE}/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
             self.le
@@ -1925,12 +1969,8 @@ impl Client {
             self.download_url_to_with_progress(url, &target, 0o644, false, on_progress)?;
             Ok(target)
         } else {
-            use std::hash::{Hash, Hasher};
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            url.hash(&mut hash);
-            let dir = self.cache.join("feedback").join(hash.finish().to_string());
-            private_dir(&dir)?;
-            let target = dir.join(&clean_name);
+            let target = crate::cache::assignment_file_cache_path(&self.cache, name, url);
+            private_dir(target.parent().expect("attachment cache has a parent"))?;
             if target.is_file() {
                 if let Ok(meta) = fs::metadata(&target) {
                     on_progress(meta.len(), Some(meta.len()));
@@ -2666,5 +2706,44 @@ mod tests {
             Some(&(true, Some("45/50 (90%)".to_owned())))
         );
         assert_eq!(map.get(&99784), Some(&(false, None)));
+    }
+}
+
+#[cfg(test)]
+mod upload_progress_tests {
+    use super::*;
+
+    #[test]
+    fn streams_request_bytes_and_reports_initial_partial_and_complete_progress() {
+        let body = b"multipart headers\r\nfile contents\r\n--boundary--";
+        let mut updates = Vec::new();
+        let mut reader = UploadReader::new(&body[..], body.len() as u64,
+            |sent, total| updates.push((sent, total)));
+        let mut first = [0; 8];
+        reader.last_emit = std::time::Instant::now() - Duration::from_secs(1);
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!([first.to_vec(), rest].concat(), body);
+        drop(reader);
+        assert_eq!(updates[0], (0, Some(body.len() as u64)));
+        assert_eq!(updates[1], (8, Some(body.len() as u64)));
+        assert_eq!(updates.last(), Some(&(body.len() as u64, Some(body.len() as u64))));
+    }
+
+    #[test]
+    fn read_failure_does_not_report_upload_completion() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("file read failed"))
+            }
+        }
+        let mut updates = Vec::new();
+        let mut reader = UploadReader::new(Broken, 100, |sent, _| updates.push(sent));
+        assert!(reader.read(&mut [0; 8]).is_err());
+        drop(reader);
+        assert_eq!(updates, vec![0]);
     }
 }

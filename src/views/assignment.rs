@@ -6,7 +6,7 @@ use crate::{
     theme::palette,
     ui::{
         button_accent, caption, divider_color, divider_subtle, font_ui, glass_circle_button,
-        h_divider, icon, icon_button, loading_state, pill, r_lg, r_md, r_sm, rgb, scroll_spec,
+        h_divider, icon, icon_button, assessment_loading_state, pill, r_lg, r_md, r_sm, rgb, scroll_spec,
         tint,
     },
     views::feeds::format_compact_due,
@@ -58,7 +58,7 @@ impl RustZone {
         };
 
         let body = if a.loading {
-            loading_state("spinner/assignment", "Loading assignment…")
+            assessment_loading_state("loading/assignment", "Loading assignment…", self.assessment_load_progress.as_ref())
         } else if let Some(err) = &a.error
             && a.detail.is_none()
         {
@@ -153,6 +153,8 @@ impl RustZone {
                         att_col = att_col.child(motion::interactive(
                             row()
                                 .key(format!("assign/fb-att/{f_ix}"))
+                                .on_secondary_press_local(crate::context_menu::attachment_handler(att.name.clone(), att.url.clone()))
+                                .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(12.0)
                                 .py(8.0)
@@ -320,6 +322,8 @@ impl RustZone {
                     files_col = files_col.child(
                         row()
                             .key(format!("assign/file/{ix}"))
+                            .on_secondary_press_local(crate::context_menu::local_file_handler(path.clone()))
+                            .has_popup(rune::HasPopup::Menu)
                             .w_full()
                             .px(12.0)
                             .py(8.0)
@@ -431,6 +435,10 @@ impl RustZone {
                         sub_box = sub_box.child(motion::interactive(
                             row()
                                 .key(format!("assign/prev/{s_ix}/{fl_ix}"))
+                                .on_secondary_press_local(crate::context_menu::submission_handler(
+                                    fl.file_name.clone(), fl.download_url.clone(), [course_id, folder_id, sub_id, fid],
+                                ))
+                                .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(10.0)
                                 .py(7.0)

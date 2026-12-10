@@ -363,6 +363,8 @@ impl RustZone {
 
             col()
                 .key(format!("course-card/{id}"))
+                .on_secondary_press_local(crate::context_menu::course_handler(course.clone()))
+                .has_popup(rune::HasPopup::Menu)
                 .grow(1.0)
                 .w_full()
                 .min_w(0.0)
@@ -413,6 +415,8 @@ impl RustZone {
         } else {
             col()
                 .key(format!("course-card/{id}"))
+                .on_secondary_press_local(crate::context_menu::course_handler(course.clone()))
+                .has_popup(rune::HasPopup::Menu)
                 .grow(1.0)
                 .min_w(0.0)
                 .padding(12.0)
@@ -489,6 +493,8 @@ impl RustZone {
         motion::interactive(
             row()
                 .key(format!("course-row/{id}"))
+                .on_secondary_press_local(crate::context_menu::course_handler(course.clone()))
+                .has_popup(rune::HasPopup::Menu)
                 .w_full()
                 .px(14.0)
                 .py(11.0)
@@ -905,7 +911,7 @@ impl RustZone {
                             )
                             .child(subtitle),
                     )
-                    .child(right_badge),
+                    .child(right_badge.shrink_by(0.0)),
             )
         };
 
@@ -1067,7 +1073,7 @@ impl RustZone {
                             .help(format!("{cname} ({sc})"))
                             .on_press(move |s: &mut RustZone| s.open_assignment(cid, fid, None))
                             .child(
-                                text(d.title.as_str())
+                                text(d.title.as_str()).key(format!("dash/mark/{ix}/title"))
                                     .font(font_ui(12.0, 500.0))
                                     .color(rgb(p.foreground))
                                     .grow(1.0)
@@ -1076,7 +1082,9 @@ impl RustZone {
                             )
                             .child(
                                 row()
-                                    .w(66.0)
+                                    .key(format!("dash/mark/{ix}/badge"))
+                                    .min_w(66.0)
+                                    .shrink_by(0.0)
                                     .items_center()
                                     .justify_end()
                                     .child(
@@ -1089,7 +1097,7 @@ impl RustZone {
                                             .fill(tint(p.green, 0x22))
                                             .child(icon("award", 11.0, rgb(p.green)))
                                             .child(
-                                                text(short_sc)
+                                                text(short_sc).key(format!("dash/mark/{ix}/score"))
                                                     .font(font_ui(11.0, 600.0))
                                                     .color(rgb(p.green)),
                                             ),
@@ -1718,6 +1726,8 @@ impl RustZone {
                         files_list = files_list.child(motion::interactive(
                             row()
                                 .key(format!("dash/new-file/{ix}"))
+                                .on_secondary_press_local(crate::context_menu::topic_handler(cid, Arc::clone(topic)))
+                                .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(10.0)
                                 .py(8.0)
@@ -1802,6 +1812,15 @@ impl RustZone {
                         files_list = files_list.child(motion::interactive(
                             row()
                                 .key(format!("dash/rec-file/{ix}"))
+                                .on_secondary_press_local(move |s: &mut RustZone, point, tx| {
+                                    let target = s.content_cache.get(&cid)
+                                        .and_then(|toc| toc.modules.iter().find_map(|m| m.find_topic(tid)))
+                                        .cloned().map(Arc::new);
+                                    if let Some(topic) = target {
+                                        s.open_context_menu(crate::context_menu::Target::Topic(cid, topic), point, tx);
+                                    } else { s.open_workspace_context(point, tx); }
+                                })
+                                .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(10.0)
                                 .py(8.0)
@@ -1892,6 +1911,8 @@ impl RustZone {
                         files_list = files_list.child(motion::interactive(
                             row()
                                 .key(format!("dash/pin-file/{ix}"))
+                                .on_secondary_press_local(crate::context_menu::topic_handler(cid, Arc::clone(topic)))
+                                .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(10.0)
                                 .py(8.0)
@@ -2012,7 +2033,7 @@ impl RustZone {
             .child(files_list);
 
         // ── Calendar + Deadlines & Marks panel ───────────────────────────────
-        let cal_panel = self.mini_calendar_panel(now, &upcoming_deadlines, &recent_graded);
+        let cal_panel = self.mini_calendar_panel(now, upcoming_deadlines, recent_graded);
 
         // ── Latest News panel ────────────────────────────────────────────────
         let mut news_list = col().w_full().gap(4.0);
@@ -2172,5 +2193,52 @@ impl RustZone {
                         .child(spacer().h(20.0)),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod recent_grade_layout_tests {
+    use super::*;
+
+    fn view(app: &RustZone, _: &mut rune::Cx<RustZone>) -> El {
+        let grades: Vec<_> = ["45 / 50", "47/50", "9.5 / 10"].iter().enumerate().map(|(ix, score)| (
+            101, "Course".into(), Deadline {
+                id: ix as u64, course_id: 101, kind: DeadlineKind::Assignment,
+                title: "Lab Journal for W02-P02 - The ArrayList and other long assessment names".into(),
+                due_date: None, url: String::new(), submitted: Some(true), score: Some((*score).into()),
+            },
+        )).collect();
+        app.mini_calendar_panel(now_unix_secs(), &[], &grades)
+    }
+
+    #[test]
+    fn recent_grade_scores_fit_their_badges_without_overlapping_titles() {
+        for width in [280.0, 390.0, 450.0] {
+            for font_size in [14.0, 22.0] {
+                let mut app = RustZone::from_state(crate::cli::CliOptions {
+                    cookie: "/tmp/rustzone-recent-grades-test-no-cookie".into(),
+                    initial_course: None, initial_page: None, benchmark: false,
+                    scroll_check: false, onboarding: false,
+                }, crate::cache::AppState { onboarded: true, ..Default::default() });
+                crate::demo_scene_populate(&mut app);
+                let mut theme = (*palette()).clone();
+                theme.font_size = font_size;
+                crate::theme::apply(theme);
+                let mut rt = rune::Runtime::new(app, view, (width, 900.0), rune::Env::new(true, 1.0));
+                rt.frame(0.0);
+                for ix in 0..3 {
+                    let bounds = |suffix: &str| rt.elements().iter().find(|e|
+                        e.key.as_deref() == Some(format!("dash/mark/{ix}{suffix}").as_str())).unwrap().rect;
+                    let row = bounds("");
+                    let title = bounds("/title");
+                    let badge = bounds("/badge");
+                    let score = bounds("/score");
+                    assert!(title[0] + title[2] + 9.9 <= badge[0], "title overlaps badge: {title:?} {badge:?}");
+                    assert!(score[0] >= badge[0] && score[0] + score[2] <= badge[0] + badge[2] + 0.1,
+                        "score overflows badge: {score:?} {badge:?}");
+                    assert!(badge[0] + badge[2] <= row[0] + row[2] - 7.9);
+                }
+            }
+        }
     }
 }

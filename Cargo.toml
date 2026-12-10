@@ -1,6 +1,6 @@
 [package]
 name = "rustzone"
-version = "0.7.14"
+version = "0.7.15"
 edition = "2024"
 description = "A native Rune student client for DMU LearningZone"
 license = "MIT"
@@ -64,6 +64,25 @@ winresource = "0.1"
 
 [profile.dev]
 debug = 0
+
+# Keep `cargo run` responsive without release builds or release linking.
+# Optimize the UI engine while retaining debug checks and Rune's UI tooling.
+[profile.dev.package.rune]
+opt-level = 3
+
+# Zoom reflows and redraws text at a new device scale. These are separate crates
+# from Rune, so the engine override above does not optimize them.
+[profile.dev.package.rune-text]
+opt-level = 3
+
+[profile.dev.package.rune-image]
+opt-level = 3
+
+[profile.dev.package.parley_engine]
+opt-level = 3
+
+[profile.dev.package.rune-taffy]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

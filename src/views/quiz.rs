@@ -7,7 +7,7 @@ use crate::{
     theme::palette,
     ui::{
         button, button_accent, button_icon, caption, card_shadow, contrast_text, divider_color,
-        divider_subtle, font_ui, glass_circle_button, h_divider, icon, icon_button, loading_state,
+        divider_subtle, font_ui, glass_circle_button, h_divider, icon, icon_button, assessment_loading_state,
         modal_shadow, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
     views::feeds::format_compact_due,
@@ -274,7 +274,7 @@ impl RustZone {
         };
 
         let body = if qs.loading {
-            loading_state("spinner/quiz", "Loading quiz…")
+            assessment_loading_state("loading/quiz", "Loading quiz…", self.assessment_load_progress.as_ref())
         } else if qs.submitted {
             self.quiz_submitted_screen(&title, &web_url)
         } else if let Some(res) = &qs.attempt_result {

@@ -294,26 +294,33 @@ impl Client {
         course_id: u64,
         quiz_id: u64,
         attempt_id: u64,
+        mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<QuizAttemptResult> {
+        progress("Loading quiz results…", 0, 2);
         let html = self.get_text(&format!(
             "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?isprv=&qi={quiz_id}&ai={attempt_id}&isInPopup=0&cfql=0&fromQB=0&fromSubmissionsList=1&ou={course_id}"
         ))?;
+        progress("Preparing feedback and answers…", 1, 2);
         Ok(parse_attempt_result_html(&html, course_id, quiz_id, attempt_id))
     }
 
     /// Fetches quiz metadata from the LE API plus attempt state from `quiz_submissions.d2l`
     /// and `quiz_summary.d2l`.
-    pub fn quiz_summary(&self, course_id: u64, quiz_id: u64) -> Result<QuizSummary> {
+    pub fn quiz_summary(&self, course_id: u64, quiz_id: u64,
+        mut progress: impl FnMut(&str, usize, usize)) -> Result<QuizSummary> {
+        progress("Loading quiz details…", 0, 3);
         let detail: QuizApiDetail = self
             .json(&format!("/d2l/api/le/{}/{course_id}/quizzes/{quiz_id}", self.le))
             .with_context(|| format!("Could not load quiz {quiz_id}"))?;
 
+        progress("Checking quiz availability…", 1, 3);
         let summary_html = self
             .get_text(&format!(
                 "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
             ))
             .unwrap_or_default();
 
+        progress("Loading previous attempts and grades…", 2, 3);
         let submissions_html = self
             .get_text(&format!(
                 "/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz_id}&ou={course_id}"
@@ -444,7 +451,9 @@ impl Client {
         quiz_id: u64,
         attempt_id: Option<u64>,
         page: usize,
+        mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<QuizPageData> {
+        progress("Opening quiz attempt…", 0, 3);
         let ai = match attempt_id {
             Some(id) => id,
             None => {
@@ -543,12 +552,14 @@ impl Client {
             }
         };
 
+        progress("Loading questions…", 1, 3);
         let page = page.max(1);
         let html = self.get_text(&format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou={course_id}&isprv=&impcf=&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=1&cft=&pg={page}&d2l_body_type=3"
         ))?;
 
         let mut parsed = parse_quiz_page_html(&html, course_id, quiz_id, ai, page);
+        progress("Preparing question navigation…", 2, 3);
         // Check infoFrame for total pages and full question navigator slots (including locked questions)
         if let Ok(info_html) = self.get_text(&format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_info_auto.d2l?ou={course_id}&isprv=&pg={page}&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&cft=&d2l_body_type=3"

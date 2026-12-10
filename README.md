@@ -19,7 +19,9 @@ bin/run
 ```
 
 The scripts build and run the optimized **release** profile. For development,
-`cargo run` uses Rust's debug profile.
+`cargo run` uses the development profile with optimized UI, text, and layout engines and
+app debug checks enabled. The first run rebuilds the engine; subsequent app
+changes use the usual incremental development build.
 
 Cached course cards appear without waiting for course metadata or the credential
 keyring; those load in the background alongside the live sync. To print startup
