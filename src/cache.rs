@@ -72,7 +72,8 @@ pub fn state_dir() -> PathBuf {
 
 /// The same URL-isolated path used for submission and feedback downloads.
 pub fn assignment_file_cache_path(root: &Path, name: &str, url: &str) -> PathBuf {
-    root.join("feedback").join(assignment_file_id(url).to_string())
+    root.join("feedback")
+        .join(assignment_file_id(url).to_string())
         .join(sanitize_name(name, "attachment", 140))
 }
 
@@ -127,7 +128,7 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
     result
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         private_dir(parent)?;
     }
@@ -985,8 +986,17 @@ mod tests {
         let second = assignment_file_cache_path(root, "feedback.docx", "/d2l/feedback/2");
         assert_ne!(first, second);
         assert_eq!(first.file_name().unwrap(), "feedback.docx");
-        assert_eq!(first.parent().unwrap().file_name().unwrap().to_string_lossy(), assignment_file_id("/d2l/feedback/1").to_string());
-        let unsafe_name = assignment_file_cache_path(root, "../../feedback.docx", "/d2l/feedback/1");
+        assert_eq!(
+            first
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            assignment_file_id("/d2l/feedback/1").to_string()
+        );
+        let unsafe_name =
+            assignment_file_cache_path(root, "../../feedback.docx", "/d2l/feedback/1");
         assert_eq!(first.parent(), unsafe_name.parent());
     }
 
@@ -1074,6 +1084,7 @@ mod tests {
             url: "/content/enforced/1/week%201/Lecture%201.pdf".into(),
             type_identifier: "File".into(),
             is_locked: false,
+            is_hidden: false,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
             tool_item_id: None,
             activity_type: None,
@@ -1126,6 +1137,7 @@ mod tests {
             url: "/content/enforced/1/week%201/slides.pdf".into(),
             type_identifier: "File".into(),
             is_locked: false,
+            is_hidden: false,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
             tool_item_id: None,
             activity_type: None,
@@ -1161,8 +1173,18 @@ mod tests {
         assert_ne!(t1, t2);
         assert_ne!(t1, t3);
         assert_eq!(t1.parent(), Some(dir));
-        assert!(t1.file_name().unwrap().to_string_lossy().starts_with("Lecture 5.pptx.part-"));
-        assert!(t3.file_name().unwrap().to_string_lossy().starts_with("Lecture 5.pdf.part-"));
+        assert!(
+            t1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Lecture 5.pptx.part-")
+        );
+        assert!(
+            t3.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Lecture 5.pdf.part-")
+        );
     }
 
     #[test]
@@ -1188,6 +1210,7 @@ mod tests {
             url: format!("/content/enforced/1/{long_name}"),
             type_identifier: "File".into(),
             is_locked: false,
+            is_hidden: false,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
             tool_item_id: None,
             activity_type: None,
@@ -1197,7 +1220,11 @@ mod tests {
         let fname = path.file_name().unwrap().to_string_lossy();
         assert!(fname.ends_with(".pptx"), "got {fname}");
         assert!(!fname.ends_with('.'));
-        assert!(fname.len() <= 130, "filename too long: {} ({fname})", fname.len());
+        assert!(
+            fname.len() <= 130,
+            "filename too long: {} ({fname})",
+            fname.len()
+        );
     }
 
     #[test]

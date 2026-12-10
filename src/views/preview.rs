@@ -5,7 +5,7 @@ use crate::{
     ui::{
         button, button_icon, caption, contrast_text, divider_color, divider_subtle, font_mono,
         font_ui, glass_capsule, glass_circle_button, glass_tokens, icon, icon_button, icon_control,
-        pill, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
+        r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
 };
 use rune::{
@@ -97,9 +97,7 @@ impl RustZone {
 
         let can_pin = course_id != 0 && !topic.url.starts_with("/d2l/api/le/");
         let is_pinned = can_pin && self.state.is_topic_pinned(course_id, tid);
-        let mut action_tools = row()
-            .items_center()
-            .gap(if is_mobile { 2.0 } else { 6.0 });
+        let mut action_tools = row().items_center().gap(if is_mobile { 2.0 } else { 6.0 });
         if can_pin {
             action_tools = action_tools.child(
                 icon_control(
@@ -136,21 +134,20 @@ impl RustZone {
             let p_copy = path.clone();
             let copy_label = topic.title.clone();
             if !cfg!(target_os = "android") {
-                action_tools = action_tools
-                    .child(
-                        icon_button("preview/copy", "copy", "Yank file to clipboard (y)").on_press(
-                            move |s: &mut RustZone| {
-                                s.yank_file_to_clipboard(&p_copy, &copy_label);
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button("preview/folder", "folder_open", "Show in folder").on_press(
-                            move |_: &mut RustZone| {
-                                let _ = platform::show_in_folder(&p_reveal);
-                            },
-                        ),
-                    );
+                action_tools =
+                    action_tools
+                        .child(
+                            icon_button("preview/copy", "copy", "Yank file to clipboard (y)")
+                                .on_press(move |s: &mut RustZone| {
+                                    s.yank_file_to_clipboard(&p_copy, &copy_label);
+                                }),
+                        )
+                        .child(
+                            icon_button("preview/folder", "folder_open", "Show in folder")
+                                .on_press(move |_: &mut RustZone| {
+                                    let _ = platform::show_in_folder(&p_reveal);
+                                }),
+                        );
             }
             if is_mobile {
                 action_tools = action_tools.child(
@@ -202,7 +199,11 @@ impl RustZone {
                     icon_button(
                         "preview/text-mode",
                         if prev.text_mode { "layers" } else { "type" },
-                        if prev.text_mode { "Page view" } else { "Text view" },
+                        if prev.text_mode {
+                            "Page view"
+                        } else {
+                            "Text view"
+                        },
                     )
                     .on_press(|s: &mut RustZone| {
                         if let Some(pr) = &mut s.doc_preview {
@@ -239,26 +240,39 @@ impl RustZone {
                 .child(right_tools)
         } else {
             let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
-            let mut title_block = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .min_w(0.0)
-                        .child(
-                            text(topic.title.as_str())
-                                .font(font_ui(13.5, 600.0))
-                                .color(rgb(p.foreground))
-                                .truncate(),
-                        )
-                        .child(pill(prev.kind.clone(), p.accent)),
-                );
+            let mut title_block = col().grow(1.0).min_w(0.0).clip_rounded(0.0).gap(1.0).child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .min_w(0.0)
+                    .child(
+                        text(topic.title.as_str())
+                            .font(font_ui(13.5, 600.0))
+                            .color(rgb(p.foreground))
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    // The shared pill allows wrapping; toolbar badges must stay on one line.
+                    .child(
+                        el().px(8.0)
+                            .py(2.5)
+                            .shrink_by(0.0)
+                            .radius(r_pill())
+                            .continuous_corners()
+                            .fill(tint(p.accent, 0x24))
+                            .child(
+                                text(prev.kind.clone())
+                                    .nowrap()
+                                    .font(font_ui(10.5, 600.0))
+                                    .color(rgb(p.accent)),
+                            ),
+                    ),
+            );
             if let Some(sub) = course_sub {
                 title_block = title_block.child(
                     text(sub)
+                        .w_full()
                         .font(font_ui(11.0, 400.0))
                         .color(rgb(p.muted))
                         .truncate(),
@@ -286,6 +300,7 @@ impl RustZone {
                         .min_w(0.0)
                         .child(
                             icon_button("preview/back", "back", "Back (Esc)")
+                                .shrink_by(0.0)
                                 .on_press(|s: &mut RustZone| s.navigate_back()),
                         )
                         .child(title_block),
@@ -320,10 +335,7 @@ impl RustZone {
         } else if let Some(office::NativeOfficeDoc::Workbook(sheets)) = &prev.office {
             self.render_native_workbook(sheets, prev.active_sheet)
         } else if prev.text_mode {
-            let mut text_col = col()
-                .w_full()
-                .max_w(820.0)
-                .gap(18.0);
+            let mut text_col = col().w_full().max_w(820.0).gap(18.0);
             for (ix, page_txt) in prev.page_texts.iter().enumerate() {
                 let copy_txt = page_txt.clone();
                 text_col = text_col.child(
@@ -381,7 +393,10 @@ impl RustZone {
                 960.0
             };
             let display_scale = crate::preview::preview_display_scale(
-                self.preview_display.lock().unwrap_or_else(|e| e.into_inner()).1,
+                self.preview_display
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .1,
             );
             let page_w = crate::preview::preview_page_width(base_page_w, prev.zoom, display_scale);
             let content_w = page_w.max(viewport_w);
@@ -407,13 +422,15 @@ impl RustZone {
                         .size(page_w, page_h)
                         .fill(rgb(0xffffff))
                         .pixels_fit(px, SurfaceFit::Fill)
-                        .image_filter(if (px.size().0 as f32 - page_w * display_scale).abs() <= 1.0 {
-                            // MuPDF already antialiases vector text at this size.
-                            // A second bilinear/mipmap pass softens those edges.
-                            rune::ImageFilter::Nearest
-                        } else {
-                            rune::ImageFilter::Linear
-                        });
+                        .image_filter(
+                            if (px.size().0 as f32 - page_w * display_scale).abs() <= 1.0 {
+                                // MuPDF already antialiases vector text at this size.
+                                // A second bilinear/mipmap pass softens those edges.
+                                rune::ImageFilter::Nearest
+                            } else {
+                                rune::ImageFilter::Linear
+                            },
+                        );
                     if ix > 0 {
                         pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], page_sep);
                     }
@@ -427,12 +444,7 @@ impl RustZone {
                             let ry = (y0 * page_h - 1.5).max(0.0);
                             let rw = ((x1 - x0) * page_w + 4.0).min(page_w - rx).max(2.0);
                             let rh = ((y1 - y0) * page_h + 3.0).min(page_h - ry).max(4.0);
-                            pg = pg.child(
-                                el().absolute(rx, ry)
-                                    .size(rw, rh)
-                                    .radius(2.5)
-                                    .fill(hl),
-                            );
+                            pg = pg.child(el().absolute(rx, ry).size(rw, rh).radius(2.5).fill(hl));
                         }
                     }
                     pages_col = pages_col.child(pg);
@@ -470,8 +482,7 @@ impl RustZone {
                                 return None;
                             }
                             let cy = y.clamp(0.0, (max_y - 0.5).max(0.0));
-                            let page_ix =
-                                drag_bottoms.partition_point(|&b| b <= cy).min(total - 1);
+                            let page_ix = drag_bottoms.partition_point(|&b| b <= cy).min(total - 1);
                             let page_top = if page_ix == 0 {
                                 0.0
                             } else {
@@ -687,12 +698,11 @@ impl RustZone {
                 let digits = prev.total_pages.to_string().len().max(1);
                 let wide_sample = format!("{} / {}", "8".repeat(digits), "8".repeat(digits));
                 let toolbar_h = if is_mobile { safe_top + 52.0 } else { 52.0 };
-                let update_banner_h =
-                    if self.update_available.is_some() && !self.update_dismissed {
-                        42.0
-                    } else {
-                        0.0
-                    };
+                let update_banner_h = if self.update_available.is_some() && !self.update_dismissed {
+                    42.0
+                } else {
+                    0.0
+                };
                 let body_vp = [
                     viewport_w,
                     (viewport_h - toolbar_h - update_banner_h).max(120.0),
@@ -755,46 +765,42 @@ impl RustZone {
                     .fill(glass_fill)
                     .border(1.0, glass_rim)
                     .shadow(8.0, 24.0, glass_shadow)
-                        .child(
-                            motion::interactive(
-                                el().key("preview/prev-page")
-                                    .size(26.0, 26.0)
-                                    .center()
-                                    .radius(13.0)
-                                    .hover_fill(tint(p.foreground, 0x16))
-                                    .cursor(Cursor::Pointer)
-                                    .help("Previous page")
-                                    .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                                        s.step_preview_page(-1, tx);
-                                    })
-                                    .child(icon("chevron-left", 14.0, rgb(p.foreground))),
-                            ),
-                        )
-                        .child(
-                            el().grow(1.0).min_w(0.0).center().child(
-                                text(wide_sample)
-                                    .w_full()
-                                    .font(font_mono(12.5, 600.0))
-                                    .color(rgb(p.foreground))
-                                    .align(rune::Align::Center)
-                                    .live_text(&prev.page_label),
-                            ),
-                        )
-                        .child(
-                            motion::interactive(
-                                el().key("preview/next-page")
-                                    .size(26.0, 26.0)
-                                    .center()
-                                    .radius(13.0)
-                                    .hover_fill(tint(p.foreground, 0x16))
-                                    .cursor(Cursor::Pointer)
-                                    .help("Next page")
-                                    .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                                        s.step_preview_page(1, tx);
-                                    })
-                                    .child(icon("chevron", 14.0, rgb(p.foreground))),
-                            ),
-                        )
+                    .child(motion::interactive(
+                        el().key("preview/prev-page")
+                            .size(26.0, 26.0)
+                            .center()
+                            .radius(13.0)
+                            .hover_fill(tint(p.foreground, 0x16))
+                            .cursor(Cursor::Pointer)
+                            .help("Previous page")
+                            .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                                s.step_preview_page(-1, tx);
+                            })
+                            .child(icon("chevron-left", 14.0, rgb(p.foreground))),
+                    ))
+                    .child(
+                        el().grow(1.0).min_w(0.0).center().child(
+                            text(wide_sample)
+                                .w_full()
+                                .font(font_mono(12.5, 600.0))
+                                .color(rgb(p.foreground))
+                                .align(rune::Align::Center)
+                                .live_text(&prev.page_label),
+                        ),
+                    )
+                    .child(motion::interactive(
+                        el().key("preview/next-page")
+                            .size(26.0, 26.0)
+                            .center()
+                            .radius(13.0)
+                            .hover_fill(tint(p.foreground, 0x16))
+                            .cursor(Cursor::Pointer)
+                            .help("Next page")
+                            .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                                s.step_preview_page(1, tx);
+                            })
+                            .child(icon("chevron", 14.0, rgb(p.foreground))),
+                    ))
                 };
 
                 el().w_full()
@@ -884,19 +890,14 @@ impl RustZone {
             }
         }
 
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(tabs)
-            .child(
-                col()
-                    .key("scroll/workbook")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(scroll_spec())
-                    .child(table),
-            )
+        col().w_full().grow(1.0).min_h(0.0).child(tabs).child(
+            col()
+                .key("scroll/workbook")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(table),
+        )
     }
 }

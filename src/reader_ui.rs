@@ -79,6 +79,7 @@ impl RustZone {
             url: url.to_owned(),
             type_identifier: "File".into(),
             is_locked: false,
+            is_hidden: false,
             last_modified_date: None,
             tool_item_id: None,
             activity_type: None,
@@ -104,6 +105,7 @@ impl RustZone {
             url,
             type_identifier: "Announcement".into(),
             is_locked: false,
+            is_hidden: false,
             last_modified_date: None,
             tool_item_id: None,
             activity_type: None,
@@ -335,13 +337,16 @@ impl RustZone {
                 }
                 Block::Embed { url, title } => {
                     let url_open = url.clone();
-                    let label = if title.is_empty() { url.as_str() } else { title.as_str() };
+                    let label = if title.is_empty() {
+                        url.as_str()
+                    } else {
+                        title.as_str()
+                    };
                     let label_open = label.to_owned();
                     stack = stack.child(
-                        button_icon(format!("reader/embed/{ix}"), "external", label)
-                            .on_press(move |s: &mut RustZone| {
-                                s.open_reader_link(&url_open, &label_open)
-                            }),
+                        button_icon(format!("reader/embed/{ix}"), "external", label).on_press(
+                            move |s: &mut RustZone| s.open_reader_link(&url_open, &label_open),
+                        ),
                     );
                 }
                 Block::Code(code) => {
@@ -350,44 +355,45 @@ impl RustZone {
                         .reader
                         .as_ref()
                         .is_some_and(|r| r.copied_block == Some(ix));
-                    stack = stack.child(
-                        col()
-                            .key(format!("reader/code/{ix}"))
-                            .w_full()
-                            .padding(14.0)
-                            .gap(8.0)
-                            .radius(r_md())
-                            .continuous_corners()
-                            .fill(rgb(p.sidebar))
-                            .border(1.0, divider_color())
-                            .child(
-                                row()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(caption("Code"))
-                                    .child(
-                                        button(
-                                            format!("reader/copy/{ix}"),
-                                            if copied { "Copied!" } else { "Copy" },
-                                        )
-                                        .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
-                                            tx.copy(code_copy.clone());
-                                            if let Some(r) = &mut s.reader {
-                                                r.copied_block = Some(ix);
-                                            }
-                                            s.push_toast("Copied code block");
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                text(code.as_str())
-                                    .font(font_mono(12.5, 400.0))
-                                    .color(rgb(p.foreground))
-                                    .wrap()
-                                    .selectable(true),
-                            ),
-                    );
+                    stack =
+                        stack.child(
+                            col()
+                                .key(format!("reader/code/{ix}"))
+                                .w_full()
+                                .padding(14.0)
+                                .gap(8.0)
+                                .radius(r_md())
+                                .continuous_corners()
+                                .fill(rgb(p.sidebar))
+                                .border(1.0, divider_color())
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(caption("Code"))
+                                        .child(
+                                            button(
+                                                format!("reader/copy/{ix}"),
+                                                if copied { "Copied!" } else { "Copy" },
+                                            )
+                                            .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                                                tx.copy(code_copy.clone());
+                                                if let Some(r) = &mut s.reader {
+                                                    r.copied_block = Some(ix);
+                                                }
+                                                s.push_toast("Copied code block");
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    text(code.as_str())
+                                        .font(font_mono(12.5, 400.0))
+                                        .color(rgb(p.foreground))
+                                        .wrap()
+                                        .selectable(true),
+                                ),
+                        );
                 }
                 Block::Quote(spans) => {
                     stack = stack.child(
@@ -481,7 +487,11 @@ impl RustZone {
                                     text(plain(&cell.text))
                                         .font(font_ui(
                                             12.5,
-                                            if cell.header || r_ix == 0 { 600.0 } else { 400.0 },
+                                            if cell.header || r_ix == 0 {
+                                                600.0
+                                            } else {
+                                                400.0
+                                            },
                                         ))
                                         .color(rgb(p.foreground))
                                         .grow(1.0)
@@ -528,13 +538,11 @@ impl RustZone {
                     },
                 ),
             )
-            .child(
-                icon_button("reader/note", "file_text", "Notes").on_press(
-                    move |s: &mut RustZone| {
-                        s.open_note_editor(course_id, tid, title_note.clone());
-                    },
-                ),
-            )
+            .child(icon_button("reader/note", "file_text", "Notes").on_press(
+                move |s: &mut RustZone| {
+                    s.open_note_editor(course_id, tid, title_note.clone());
+                },
+            ))
             .child(
                 icon_button("reader/open-web", "external", "Open in browser").on_press(
                     move |s: &mut RustZone| {
@@ -570,16 +578,12 @@ impl RustZone {
                 .child(glass_capsule(actions))
         } else {
             let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
-            let mut title_block = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(topic.title.as_str())
-                        .font(font_ui(13.5, 600.0))
-                        .color(rgb(p.foreground))
-                        .truncate(),
-                );
+            let mut title_block = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                text(topic.title.as_str())
+                    .font(font_ui(13.5, 600.0))
+                    .color(rgb(p.foreground))
+                    .truncate(),
+            );
             if let Some(sub) = course_sub {
                 title_block = title_block.child(
                     text(sub)
@@ -636,38 +640,29 @@ impl RustZone {
                 .min_h(0.0)
                 .scroll(scroll_spec())
                 .child(
-                    col()
-                        .w_full()
-                        .items_center()
-                        .px(32.0)
-                        .py(28.0)
-                        .child(
-                            col()
-                                .w_full()
-                                .max_w(760.0)
-                                .gap(16.0)
-                                .child(
-                                    text(topic.title.as_str())
-                                        .font(font_ui(24.0, 700.0))
-                                        .color(rgb(p.foreground))
-                                        .wrap(),
-                                )
-                                .child(h_divider())
-                                .child(self.render_doc_blocks(doc, self.state.reader_font_size)),
-                        ),
+                    col().w_full().items_center().px(32.0).py(28.0).child(
+                        col()
+                            .w_full()
+                            .max_w(760.0)
+                            .gap(16.0)
+                            .child(
+                                text(topic.title.as_str())
+                                    .font(font_ui(24.0, 700.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
+                            )
+                            .child(h_divider())
+                            .child(self.render_doc_blocks(doc, self.state.reader_font_size)),
+                    ),
                 );
 
             let mut split = row().w_full().grow(1.0).min_h(0.0).child(article);
             if reader.outline {
-                let mut headings = col()
-                    .w_full()
-                    .padding(16.0)
-                    .gap(8.0)
-                    .child(
-                        text("Outline")
-                            .font(font_ui(12.0, 700.0))
-                            .color(rgb(p.muted)),
-                    );
+                let mut headings = col().w_full().padding(16.0).gap(8.0).child(
+                    text("Outline")
+                        .font(font_ui(12.0, 700.0))
+                        .color(rgb(p.muted)),
+                );
                 for (ix, b) in doc.blocks.iter().enumerate() {
                     if let Block::Heading {
                         level: lvl,
@@ -711,10 +706,19 @@ impl RustZone {
             }
             split
         } else {
-            col().w_full().grow(1.0).center().child(caption("Empty document"))
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(caption("Empty document"))
         };
 
-        col().w_full().grow(1.0).min_h(0.0).child(toolbar).child(body)
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(toolbar)
+            .child(body)
     }
 }
 

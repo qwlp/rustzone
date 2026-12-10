@@ -5,9 +5,19 @@ pub mod android_bridge;
 mod api;
 mod assets;
 mod auth;
+mod author_quiz;
+mod author_resources;
+mod attachment_input;
 mod cache;
 mod cli;
 mod context_menu;
+mod lecturer;
+mod feedback_files;
+mod lecturer_api;
+mod lecturer_files;
+#[cfg(debug_assertions)]
+mod lecturer_debug;
+mod lecturer_manage;
 mod motion;
 mod note_editor;
 mod office;
@@ -44,8 +54,7 @@ use std::{
 };
 use theme::palette;
 use ui::{
-    contrast_text, divider_color, font_ui, icon, icon_button, icon_control, kbd,
-    r_md, rgb, tint,
+    contrast_text, divider_color, font_ui, icon, icon_button, icon_control, kbd, r_md, rgb, tint,
 };
 
 pub use note_editor::NoteEditor;
@@ -78,6 +87,7 @@ pub enum DeadlineFilter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CourseTab {
+    Teaching(lecturer_manage::ManageTab),
     Content,
     Activity,
     Files,
@@ -144,7 +154,9 @@ pub struct LoadProgress {
 }
 
 fn assessment_progress_reporter(
-    nav: u64, tx: async_channel::Sender<AppMsg>, waker: Option<rune::Waker>,
+    nav: u64,
+    tx: async_channel::Sender<AppMsg>,
+    waker: Option<rune::Waker>,
 ) -> impl FnMut(&str, usize, usize) {
     move |label, completed, total| {
         let _ = tx.try_send(AppMsg::AssessmentLoadProgress {
@@ -155,7 +167,9 @@ fn assessment_progress_reporter(
                 fraction: Some(completed as f32 / total.max(1) as f32),
             },
         });
-        if let Some(w) = &waker { w(); }
+        if let Some(w) = &waker {
+            w();
+        }
     }
 }
 
@@ -373,7 +387,11 @@ impl DocPreview {
         if let Ok(mut g) = self.last_scroll_window.lock() {
             *g = (des_s, des_e);
         }
-        let bottom_pad = if cfg!(target_os = "android") { 64.0 } else { 0.0 };
+        let bottom_pad = if cfg!(target_os = "android") {
+            64.0
+        } else {
+            0.0
+        };
         let cur_ix = preview::compute_page_indicator(offset[1], viewport[1], bottom_pad, &bottoms);
         self.page_label
             .set(format!("{} / {}", cur_ix + 1, self.total_pages));
@@ -394,6 +412,15 @@ pub enum AppMsg {
     StartupCached(Vec<Course>),
     StartupHydrated(CachedCourseHydration),
     CoursesLoaded(Client, Vec<Course>),
+    LecturerManaged {
+        course_id: u64,
+        generation: u64,
+        result: Result<lecturer_manage::ManageData, String>,
+    },
+    LecturerPublished {
+        course_id: u64,
+        result: Result<lecturer_api::Published, String>,
+    },
     CourseDataSynced {
         course_id: u64,
         image: Option<PathBuf>,
@@ -482,7 +509,10 @@ pub enum AppMsg {
         pages: Vec<(Pixels, f32)>,
         done: bool,
     },
-    AssessmentLoadProgress { nav: u64, progress: LoadProgress },
+    AssessmentLoadProgress {
+        nav: u64,
+        progress: LoadProgress,
+    },
     AssignmentLoaded {
         nav: u64,
         result: Result<AssignmentDetail, String>,
@@ -559,9 +589,19 @@ pub enum AppMsg {
         has_saved_credentials: bool,
     },
     PullRefresh,
-    AssignmentFileCached { url: String, path: PathBuf },
-    TransferProgress { id: u64, downloaded: u64, total: Option<u64> },
-    TransferFinished { id: u64, message: String },
+    AssignmentFileCached {
+        url: String,
+        path: PathBuf,
+    },
+    TransferProgress {
+        id: u64,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    TransferFinished {
+        id: u64,
+        message: String,
+    },
     Toast(String),
     Error(String),
 }
@@ -589,6 +629,7 @@ pub struct RustZone {
 
     pub cookie_file: PathBuf,
     pub client: Option<Client>,
+    pub lecturer: lecturer::Studio,
     pub courses: Vec<Course>,
     pub visible_courses_cache: Vec<Course>,
     pub images: HashMap<u64, PathBuf>,
@@ -701,6 +742,8 @@ pub struct RustZone {
     theme_stamp: theme::ThemeStamp,
     pub started_data_load: bool,
     pub is_demo_scene: bool,
+    #[cfg(debug_assertions)]
+    pub lecturer_ui: bool,
     pub data_rev: u64,
     pub dashboard_cache: std::cell::RefCell<Option<Arc<DashboardDerived>>>,
 }
@@ -739,6 +782,7 @@ impl RustZone {
             pending_image_decodes: HashSet::new(),
             cookie_file: options.cookie,
             client: None,
+            lecturer: lecturer::Studio::default(),
             courses: Vec::new(),
             visible_courses_cache: Vec::new(),
             images: HashMap::new(),
@@ -844,6 +888,8 @@ impl RustZone {
             theme_stamp: theme::ThemeStamp::current(&theme::theme_source_path()),
             started_data_load: false,
             is_demo_scene: false,
+            #[cfg(debug_assertions)]
+            lecturer_ui: false,
             data_rev: 1,
             dashboard_cache: std::cell::RefCell::new(None),
         };
@@ -880,7 +926,14 @@ impl RustZone {
         }
     }
 
-    pub fn spawn_bg(&self, f: impl FnOnce(async_channel::Sender<AppMsg>, Option<Waker>) + Send + 'static) {
+    pub fn spawn_bg(
+        &self,
+        f: impl FnOnce(async_channel::Sender<AppMsg>, Option<Waker>) + Send + 'static,
+    ) {
+        #[cfg(debug_assertions)]
+        if self.lecturer_ui {
+            return;
+        }
         let tx = self.tx_msg.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
@@ -1065,6 +1118,11 @@ impl RustZone {
     }
 
     pub fn refresh(&mut self) {
+        #[cfg(debug_assertions)]
+        if self.lecturer_ui {
+            self.push_toast("Lecturer UI preview — live requests are disabled");
+            return;
+        }
         self.loading = true;
         self.error = None;
         let cookie_file = self.cookie_file.clone();
@@ -1251,9 +1309,7 @@ impl RustZone {
     }
 
     pub fn set_ui_font_override(&mut self, font: Option<String>) {
-        let cleaned = font
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let cleaned = font.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         self.font_dropdown_open = false;
         self.font_override_edit.clear();
         self.state.ui_font_override = cleaned;
@@ -1375,18 +1431,56 @@ impl RustZone {
             self.close_doc_preview();
         } else if self.reader.is_some() {
             self.close_reader();
-        } else if self.quiz.as_ref().is_some_and(|q| q.attempt_result.is_some()) {
+        } else if self
+            .quiz
+            .as_ref()
+            .is_some_and(|q| q.attempt_result.is_some())
+        {
             self.close_quiz_attempt_result();
         } else if self.quiz.is_some() {
             self.close_quiz();
         } else if self.assignment.is_some() {
             self.close_assignment();
+        } else if self.view == View::Course
+            && self.course_tab == CourseTab::Content
+            && self.lecturer.content_mode != lecturer::ContentMode::Browse
+        {
+            self.return_to_content();
         } else if self.view == View::Course {
             self.home();
         }
     }
 
     pub fn set_course_tab(&mut self, tab: CourseTab) {
+        if let CourseTab::Teaching(teaching_tab) = tab {
+            let Some(id) = self.course.as_ref().map(|c| c.id) else {
+                return;
+            };
+            if !self.has_teaching_access(id) {
+                return;
+            }
+            if self.lecturer.course_id != id || !self.lecturer.loaded {
+                self.open_lecturer_studio(id);
+            }
+            if self.lecturer.course_id != id {
+                return;
+            }
+            self.lecturer_manage_tab(teaching_tab);
+            if self.lecturer.manage.tab != teaching_tab {
+                return;
+            }
+        }
+        if tab == CourseTab::Content {
+            match self.lecturer.content_mode {
+                lecturer::ContentMode::Create => {
+                    self.lecturer.manage.tab = lecturer_manage::ManageTab::Create
+                }
+                lecturer::ContentMode::Manage | lecturer::ContentMode::Upload => {
+                    self.lecturer.manage.tab = lecturer_manage::ManageTab::Items
+                }
+                lecturer::ContentMode::Browse => {}
+            }
+        }
         self.course_tab = tab;
         self.reader = None;
         self.close_doc_preview();
@@ -1396,6 +1490,7 @@ impl RustZone {
         if let Some(course) = &self.course {
             let id = course.id;
             match tab {
+                CourseTab::Teaching(_) => {}
                 CourseTab::Activity => self.fetch_course_activity(id),
                 CourseTab::Quizzes => self.fetch_course_quizzes(id),
                 CourseTab::Grades => self.fetch_course_grades(id),
@@ -1519,7 +1614,10 @@ impl RustZone {
             Ok(bytes) => {
                 self.cache_stats = cache::cache_stats();
                 self.content_previews.clear();
-                self.push_toast(format!("Cleared {} of preview cache", cache::format_bytes(bytes)));
+                self.push_toast(format!(
+                    "Cleared {} of preview cache",
+                    cache::format_bytes(bytes)
+                ));
             }
             Err(e) => self.push_toast(format!("Could not clear cache: {e}")),
         }
@@ -1589,7 +1687,11 @@ impl RustZone {
                 self.assignment = None;
             }
             if let Some(toc) = self.toc.clone()
-                && let Some(topic) = toc.modules.iter().find_map(|m| m.find_topic(topic_id)).cloned()
+                && let Some(topic) = toc
+                    .modules
+                    .iter()
+                    .find_map(|m| m.find_topic(topic_id))
+                    .cloned()
             {
                 self.open_topic(Arc::new(topic));
             }
@@ -1646,7 +1748,9 @@ impl RustZone {
     }
 
     pub fn open_activity_attachment(&mut self, att: ActivityAttachment) {
-        let is_content = att.url.starts_with("https://learningzone.dmu.ac.uk/content/")
+        let is_content = att
+            .url
+            .starts_with("https://learningzone.dmu.ac.uk/content/")
             || att.url.starts_with("/content/")
             || att.url.starts_with("/d2l/");
         if is_content {
@@ -1662,6 +1766,7 @@ impl RustZone {
                 url: att.url,
                 type_identifier: "File".into(),
                 is_locked: false,
+                is_hidden: false,
                 last_modified_date: None,
                 tool_item_id: None,
                 activity_type: None,
@@ -1762,11 +1867,7 @@ impl RustZone {
         let mut kinds_set = HashSet::new();
         let mut collected = Vec::new();
 
-        fn walk(
-            modules: &[Module],
-            prefix: &str,
-            out: &mut Vec<(Arc<Topic>, String)>,
-        ) {
+        fn walk(modules: &[Module], prefix: &str, out: &mut Vec<(Arc<Topic>, String)>) {
             for m in modules {
                 let folder = if prefix.is_empty() {
                     m.title.clone()
@@ -1869,7 +1970,10 @@ impl RustZone {
             });
             self.state.mark_topic_completed(topic.topic_id);
         }
-        let (viewport_w, display_scale) = *self.preview_display.lock().unwrap_or_else(|e| e.into_inner());
+        let (viewport_w, display_scale) = *self
+            .preview_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let initial_raster_width = preview::preview_target_width_px(viewport_w, 1.0, display_scale);
         let active_render_gen = Arc::new(AtomicU64::new(1));
         self.doc_preview = Some(DocPreview {
@@ -2005,11 +2109,7 @@ impl RustZone {
             };
 
             if office::is_native_office(&kind) {
-                send_prog(
-                    format!("Parsing {} spreadsheet…", kind),
-                    None,
-                    Some(0.85),
-                );
+                send_prog(format!("Parsing {} spreadsheet…", kind), None, Some(0.85));
                 match office::parse_office_file(&local_path, topic.topic_id, &rev, &kind) {
                     Ok(doc) => {
                         send(AppMsg::DocPreviewReady {
@@ -2161,17 +2261,21 @@ impl RustZone {
         let Some(pdf_path) = prev.pdf_path.clone() else {
             return;
         };
-        let (viewport_w, display_scale) = *self.preview_display.lock().unwrap_or_else(|e| e.into_inner());
+        let (viewport_w, display_scale) = *self
+            .preview_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let requested_w = preview::preview_target_width_px(viewport_w, prev.zoom, display_scale);
         prev.display_scale = preview::preview_display_scale(display_scale);
-        let zoom_settled = (prev.zoom_target - prev.zoom).abs() <= 0.0008
-            && prev.zoom_reraster_at.is_none();
+        let zoom_settled =
+            (prev.zoom_target - prev.zoom).abs() <= 0.0008 && prev.zoom_reraster_at.is_none();
         if zoom_settled && preview::preview_resolution_changed(prev.raster_width, requested_w) {
             // Keep existing images visible while replacing them at the new density.
             // Cancel old-size batches so they cannot overwrite the sharper pages.
             prev.zoom_gen += 1;
             prev.render_gen += 1;
-            prev.active_render_gen.store(prev.render_gen, Ordering::Relaxed);
+            prev.active_render_gen
+                .store(prev.render_gen, Ordering::Relaxed);
             prev.raster_width = requested_w;
             prev.fresh_pages.clear();
             prev.in_flight_pages.clear();
@@ -2344,9 +2448,7 @@ impl RustZone {
             prev.zoom_reraster_at = None;
         }
         self.apply_preview_zoom_value(next, anchor, tx, settled);
-        if !settled
-            && let Some(w) = &self.waker
-        {
+        if !settled && let Some(w) = &self.waker {
             w();
         }
         true
@@ -2426,7 +2528,8 @@ impl RustZone {
                 bottoms.push(y);
             }
             let cur_ix = preview::compute_page_indicator(offset[1], viewport[1], 0.0, &bottoms);
-            let target_ix = (cur_ix as isize + delta).clamp(0, prev.total_pages as isize - 1) as usize;
+            let target_ix =
+                (cur_ix as isize + delta).clamp(0, prev.total_pages as isize - 1) as usize;
             let target_y = tops[target_ix];
             guard.0[1] = target_y;
             tx.scroll_to("scroll/preview", offset[0], target_y);
@@ -2519,14 +2622,20 @@ impl RustZone {
         let transfer_id = self.transfers.begin(label.clone());
         let topic_bg = Arc::clone(&topic);
         self.spawn_bg(move |tx, waker| {
-            let msg = match client.download_with_progress(&topic_bg, transfer::reporter(transfer_id, tx.clone(), waker.clone())) {
+            let msg = match client.download_with_progress(
+                &topic_bg,
+                transfer::reporter(transfer_id, tx.clone(), waker.clone()),
+            ) {
                 Ok(path) => match platform::copy_file_to_clipboard(&path) {
                     Ok(()) => format!("Yanked {label} to clipboard"),
                     Err(e) => format!("Copy failed: {e}"),
                 },
                 Err(e) => format!("Download failed: {e}"),
             };
-            let _ = tx.send_blocking(AppMsg::TransferFinished { id: transfer_id, message: msg });
+            let _ = tx.send_blocking(AppMsg::TransferFinished {
+                id: transfer_id,
+                message: msg,
+            });
             if let Some(w) = &waker {
                 w();
             }
@@ -2596,14 +2705,20 @@ impl RustZone {
         let transfer_id = self.transfers.begin(label.clone());
         let topic_bg = Arc::clone(&topic);
         self.spawn_bg(move |tx, waker| {
-            let msg = match client.download_with_progress(&topic_bg, transfer::reporter(transfer_id, tx.clone(), waker.clone())) {
+            let msg = match client.download_with_progress(
+                &topic_bg,
+                transfer::reporter(transfer_id, tx.clone(), waker.clone()),
+            ) {
                 Ok(path) => match platform::copy_file_to_clipboard(&path) {
                     Ok(()) => format!("Yanked {label} to clipboard"),
                     Err(e) => format!("Copy failed: {e}"),
                 },
                 Err(e) => format!("Download failed: {e}"),
             };
-            let _ = tx.send_blocking(AppMsg::TransferFinished { id: transfer_id, message: msg });
+            let _ = tx.send_blocking(AppMsg::TransferFinished {
+                id: transfer_id,
+                message: msg,
+            });
             if let Some(w) = &waker {
                 w();
             }
@@ -2638,8 +2753,11 @@ impl RustZone {
         };
         self.spawn_bg(move |tx, waker| {
             let res = client
-                .assignment_detail_with_progress(course_id, folder_id,
-                    assessment_progress_reporter(nav, tx.clone(), waker.clone()))
+                .assignment_detail_with_progress(
+                    course_id,
+                    folder_id,
+                    assessment_progress_reporter(nav, tx.clone(), waker.clone()),
+                )
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::AssignmentLoaded { nav, result: res });
             if let Some(w) = &waker {
@@ -2669,6 +2787,7 @@ impl RustZone {
                 url,
                 type_identifier: "File".into(),
                 is_locked: false,
+                is_hidden: false,
                 last_modified_date: None,
                 tool_item_id: None,
                 activity_type: None,
@@ -2684,10 +2803,17 @@ impl RustZone {
         };
         let transfer_id = self.transfers.begin(name.clone());
         self.spawn_bg(move |tx, waker| {
-            let msg = match client.download_assignment_file_with_progress(&name, &url, save_to_downloads,
-                transfer::reporter(transfer_id, tx.clone(), waker.clone())) {
+            let msg = match client.download_assignment_file_with_progress(
+                &name,
+                &url,
+                save_to_downloads,
+                transfer::reporter(transfer_id, tx.clone(), waker.clone()),
+            ) {
                 Ok(path) => {
-                    let _ = tx.send_blocking(AppMsg::AssignmentFileCached { url: url.clone(), path: path.clone() });
+                    let _ = tx.send_blocking(AppMsg::AssignmentFileCached {
+                        url: url.clone(),
+                        path: path.clone(),
+                    });
                     if save_to_downloads {
                         let _ = platform::show_in_folder(&path);
                         format!("Saved {name} to Downloads")
@@ -2699,7 +2825,10 @@ impl RustZone {
                 }
                 Err(e) => format!("Download failed: {e}"),
             };
-            let _ = tx.send_blocking(AppMsg::TransferFinished { id: transfer_id, message: msg });
+            let _ = tx.send_blocking(AppMsg::TransferFinished {
+                id: transfer_id,
+                message: msg,
+            });
             if let Some(w) = &waker {
                 w();
             }
@@ -2725,7 +2854,9 @@ impl RustZone {
 
     fn assignment_file_context_action(&mut self, name: String, url: String, reveal: bool) {
         let cached_path = cache::assignment_file_cache_path(&cache::cache_dir(), &name, &url);
-        let cached = self.downloads.get_existing(cache::assignment_file_id(&url), "")
+        let cached = self
+            .downloads
+            .get_existing(cache::assignment_file_id(&url), "")
             .or_else(|| cached_path.is_file().then_some(cached_path));
         let client = self.client.clone();
         if cached.is_none() && client.is_none() {
@@ -2736,19 +2867,36 @@ impl RustZone {
         self.spawn_bg(move |tx, waker| {
             let result = match cached {
                 Some(path) => Ok(path),
-                None => client.expect("uncached attachments require a client")
-                    .download_assignment_file_with_progress(&name, &url, false,
-                        transfer::reporter(transfer_id.expect("uncached transfer"), tx.clone(), waker.clone())),
+                None => client
+                    .expect("uncached attachments require a client")
+                    .download_assignment_file_with_progress(
+                        &name,
+                        &url,
+                        false,
+                        transfer::reporter(
+                            transfer_id.expect("uncached transfer"),
+                            tx.clone(),
+                            waker.clone(),
+                        ),
+                    ),
             };
             let message = match result {
                 Ok(path) => {
-                    let _ = tx.send_blocking(AppMsg::AssignmentFileCached { url, path: path.clone() });
+                    let _ = tx.send_blocking(AppMsg::AssignmentFileCached {
+                        url,
+                        path: path.clone(),
+                    });
                     let action = if reveal {
                         platform::show_in_folder(&path).map_err(anyhow::Error::from)
-                    } else { platform::copy_file_to_clipboard(&path) };
+                    } else {
+                        platform::copy_file_to_clipboard(&path)
+                    };
                     match action {
                         Ok(()) => format!("{} {name}", if reveal { "Showing" } else { "Copied" }),
-                        Err(error) => format!("Could not {} file: {error}", if reveal { "show" } else { "copy" }),
+                        Err(error) => format!(
+                            "Could not {} file: {error}",
+                            if reveal { "show" } else { "copy" }
+                        ),
                     }
                 }
                 Err(error) => format!("Download failed: {error}"),
@@ -2758,7 +2906,9 @@ impl RustZone {
                 None => AppMsg::Toast(message),
             };
             let _ = tx.send_blocking(message);
-            if let Some(waker) = waker { waker(); }
+            if let Some(waker) = waker {
+                waker();
+            }
         });
     }
 
@@ -2813,7 +2963,13 @@ impl RustZone {
             return;
         };
         self.spawn_bg(move |tx, waker| {
-            let res = client.quiz_summary(course_id, quiz_id, assessment_progress_reporter(nav, tx.clone(), waker.clone())).map_err(|e| e.to_string());
+            let res = client
+                .quiz_summary(
+                    course_id,
+                    quiz_id,
+                    assessment_progress_reporter(nav, tx.clone(), waker.clone()),
+                )
+                .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::QuizSummaryLoaded { nav, result: res });
             if let Some(w) = &waker {
                 w();
@@ -2847,7 +3003,12 @@ impl RustZone {
         self.assessment_load_progress = None;
         self.spawn_bg(move |tx, waker| {
             let res = client
-                .quiz_attempt_result(course_id, quiz_id, attempt_id, assessment_progress_reporter(nav, tx.clone(), waker.clone()))
+                .quiz_attempt_result(
+                    course_id,
+                    quiz_id,
+                    attempt_id,
+                    assessment_progress_reporter(nav, tx.clone(), waker.clone()),
+                )
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::QuizAttemptResultLoaded { nav, result: res });
             if let Some(w) = &waker {
@@ -2883,7 +3044,13 @@ impl RustZone {
         self.assessment_load_progress = None;
         self.spawn_bg(move |tx, waker| {
             let res = client
-                .quiz_load_page(course_id, quiz_id, attempt_id, page, assessment_progress_reporter(nav, tx.clone(), waker.clone()))
+                .quiz_load_page(
+                    course_id,
+                    quiz_id,
+                    attempt_id,
+                    page,
+                    assessment_progress_reporter(nav, tx.clone(), waker.clone()),
+                )
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::QuizPageLoaded { nav, result: res });
             if let Some(w) = &waker {
@@ -3054,8 +3221,9 @@ impl RustZone {
         score: Option<String>,
     ) {
         if let Some(list) = self.deadlines_cache.get_mut(&course_id)
-            && let Some(deadline) = list.iter_mut().find(|d|
-                d.kind == api::DeadlineKind::Assignment && d.id == folder_id)
+            && let Some(deadline) = list
+                .iter_mut()
+                .find(|d| d.kind == api::DeadlineKind::Assignment && d.id == folder_id)
         {
             deadline.submitted = Some(submitted);
             if score.is_some() {
@@ -3088,33 +3256,51 @@ impl RustZone {
         let files = a.selected_files.clone();
         let comment = self.assignment_comment_edit.text.clone();
         let label = if files.len() == 1 {
-            files[0].file_name().unwrap_or_default().to_string_lossy().into_owned()
+            files[0]
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
         } else {
             format!("{} files", files.len())
         };
         let transfer_id = self.transfers.begin_upload(label);
         self.spawn_bg(move |tx, waker| {
             let res = client
-                .submit_assignment(course_id, folder_id, &comment, &files,
-                    transfer::reporter(transfer_id, tx.clone(), waker.clone()))
+                .submit_assignment(
+                    course_id,
+                    folder_id,
+                    &comment,
+                    &files,
+                    transfer::reporter(transfer_id, tx.clone(), waker.clone()),
+                )
                 .map_err(|e| e.to_string());
             let succeeded = res.is_ok();
             let message = match &res {
                 Ok(()) => "Assignment submitted!".into(),
                 Err(e) => format!("Assignment submission failed: {e}"),
             };
-            let _ = tx.send_blocking(AppMsg::TransferFinished { id: transfer_id, message });
+            let _ = tx.send_blocking(AppMsg::TransferFinished {
+                id: transfer_id,
+                message,
+            });
             let _ = tx.send_blocking(AppMsg::AssignmentSubmitted {
-                nav, course_id, folder_id, result: res,
+                nav,
+                course_id,
+                folder_id,
+                result: res,
             });
             if let Some(w) = &waker {
                 w();
             }
             if succeeded {
-                let result = client.assignment_detail(course_id, folder_id)
+                let result = client
+                    .assignment_detail(course_id, folder_id)
                     .map_err(|e| e.to_string());
                 let _ = tx.send_blocking(AppMsg::AssignmentSubmissionRefreshed {
-                    course_id, folder_id, result,
+                    course_id,
+                    folder_id,
+                    result,
                 });
             }
             if let Some(w) = &waker {
@@ -3144,7 +3330,12 @@ impl RustZone {
         self.downloading.insert(topic_id);
         let transfer_id = self.transfers.begin(title.clone());
         self.spawn_bg(move |tx, waker| {
-            let res = client.download_with_progress(&topic, transfer::reporter(transfer_id, tx.clone(), waker.clone())).map_err(|e| e.to_string());
+            let res = client
+                .download_with_progress(
+                    &topic,
+                    transfer::reporter(transfer_id, tx.clone(), waker.clone()),
+                )
+                .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::TopicDownloaded {
                 transfer_id,
                 topic_id,
@@ -3296,7 +3487,8 @@ impl RustZone {
         // A resize or monitor-density change can require sharper pages without
         // changing the scroll window or PDF zoom. The view wakes us with new metrics.
         if self.doc_preview.as_ref().is_some_and(|prev| {
-            prev.pdf_path.is_some() && !prev.text_mode
+            prev.pdf_path.is_some()
+                && !prev.text_mode
                 && (prev.zoom_target - prev.zoom).abs() <= 0.0008
                 && prev.zoom_reraster_at.is_none()
         }) {
@@ -3409,7 +3601,25 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::LecturerManaged {
+                    course_id,
+                    generation,
+                    result,
+                } => {
+                    self.finish_lecturer_management(course_id, generation, result);
+                }
+                AppMsg::LecturerPublished { course_id, result } => {
+                    self.finish_lecturer_publish(course_id, result);
+                }
                 AppMsg::CoursesLoaded(client, courses) => {
+                    if matches!(self.course_tab, CourseTab::Teaching(_))
+                        && !self
+                            .course
+                            .as_ref()
+                            .is_some_and(|c| client.is_lecturer(c.id))
+                    {
+                        self.course_tab = CourseTab::Activity;
+                    }
                     self.client = Some(client);
                     self.courses = courses;
                     self.loading = false;
@@ -3482,7 +3692,8 @@ impl RustZone {
                         self.rebuild_rows();
                         self.ensure_content_preview_for_selected();
                         if let Some(pid) = self.initial_page.take()
-                            && let Some(t) = toc.modules.iter().find_map(|m| m.find_topic(pid)).cloned()
+                            && let Some(t) =
+                                toc.modules.iter().find_map(|m| m.find_topic(pid)).cloned()
                         {
                             self.read_page(Arc::new(t));
                         }
@@ -3550,9 +3761,8 @@ impl RustZone {
                             if silent {
                                 if self.has_saved_credentials {
                                     self.start_browser_login(false);
-                                    self.status_message = Some(format!(
-                                        "Auto sign-in needs browser ({reason})…"
-                                    ));
+                                    self.status_message =
+                                        Some(format!("Auto sign-in needs browser ({reason})…"));
                                 } else {
                                     self.error = Some(
                                         "Your DMU session needs sign-in. Click Sign in to continue."
@@ -3560,9 +3770,8 @@ impl RustZone {
                                     );
                                 }
                             } else {
-                                self.cookie_modal_error = Some(format!(
-                                    "Browser sign-in did not complete ({reason})."
-                                ));
+                                self.cookie_modal_error =
+                                    Some(format!("Browser sign-in did not complete ({reason})."));
                             }
                         }
                         Err(e) => {
@@ -3634,7 +3843,8 @@ impl RustZone {
                     {
                         if !local_path.as_os_str().is_empty() {
                             let rev = cache::topic_revision(&prev.topic);
-                            self.downloads.record(prev.topic.topic_id, local_path.clone(), rev);
+                            self.downloads
+                                .record(prev.topic.topic_id, local_path.clone(), rev);
                             self.cached_topics.insert(prev.topic.topic_id);
                             prev.local_path = Some(local_path);
                         }
@@ -3643,7 +3853,10 @@ impl RustZone {
                         prev.total_pages = total_pages;
                         let init_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
                         prev.in_flight_pages = (0..init_end).collect();
-                        prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
+                        prev.page_texts = layouts
+                            .iter()
+                            .map(preview::PdfPageLayout::plain_text)
+                            .collect();
                         prev.page_layouts = layouts;
                         prev.sync_ranges_from_scroll();
                         if total_pages > 0 {
@@ -3663,7 +3876,10 @@ impl RustZone {
                         && let Some(prev) = &mut self.doc_preview
                         && layouts.len() == prev.total_pages
                     {
-                        prev.page_texts = layouts.iter().map(preview::PdfPageLayout::plain_text).collect();
+                        prev.page_texts = layouts
+                            .iter()
+                            .map(preview::PdfPageLayout::plain_text)
+                            .collect();
                         prev.page_layouts = layouts;
                     }
                 }
@@ -3693,15 +3909,25 @@ impl RustZone {
                             // Include the filtered mip chain (about 1/3 extra).
                             w as usize * h as usize * 4 * 4 / 3
                         };
-                        let mut cached_bytes: usize = prev.page_images.values().map(image_bytes).sum();
+                        let mut cached_bytes: usize =
+                            prev.page_images.values().map(image_bytes).sum();
                         while prev.page_images.len() > preview::MAX_CACHED_PREVIEW_PAGES
                             || cached_bytes > preview::MAX_CACHED_PREVIEW_BYTES
                         {
                             let center = (prev.desired_range.0 + prev.desired_range.1) / 2;
-                            let Some(evict_ix) = prev.page_images.keys().copied()
-                                .filter(|&k| k != page_ix && !(prev.desired_range.0..prev.desired_range.1).contains(&k))
+                            let Some(evict_ix) = prev
+                                .page_images
+                                .keys()
+                                .copied()
+                                .filter(|&k| {
+                                    k != page_ix
+                                        && !(prev.desired_range.0..prev.desired_range.1)
+                                            .contains(&k)
+                                })
                                 .max_by_key(|&k| k.abs_diff(center))
-                            else { break; };
+                            else {
+                                break;
+                            };
                             if let Some(pixels) = prev.page_images.remove(&evict_ix) {
                                 cached_bytes = cached_bytes.saturating_sub(image_bytes(&pixels));
                             }
@@ -3747,10 +3973,8 @@ impl RustZone {
                             vis_start.min(prev.total_pages),
                             vis_end.min(prev.total_pages),
                         );
-                        prev.desired_range = (
-                            start.min(prev.total_pages),
-                            end.min(prev.total_pages),
-                        );
+                        prev.desired_range =
+                            (start.min(prev.total_pages), end.min(prev.total_pages));
                         self.ensure_preview_pages();
                     }
                 }
@@ -3806,7 +4030,12 @@ impl RustZone {
                 }
                 AppMsg::AssignmentLoaded { nav, result } => {
                     if let Ok(detail) = &result {
-                        self.update_assignment_status(detail.course_id, detail.id, detail.submitted, detail.score.clone());
+                        self.update_assignment_status(
+                            detail.course_id,
+                            detail.id,
+                            detail.submitted,
+                            detail.score.clone(),
+                        );
                     }
                     if nav == self.navigation
                         && let Some(a) = &mut self.assignment
@@ -3827,11 +4056,18 @@ impl RustZone {
                         }
                     }
                 }
-                AppMsg::AssignmentSubmitted { nav, course_id, folder_id, result } => {
+                AppMsg::AssignmentSubmitted {
+                    nav,
+                    course_id,
+                    folder_id,
+                    result,
+                } => {
                     // The upload belongs to the assignment, even if the user navigated away.
                     let active = nav == self.navigation
-                        && self.assignment.as_ref().is_some_and(|a|
-                            a.course_id == course_id && a.folder_id == folder_id);
+                        && self
+                            .assignment
+                            .as_ref()
+                            .is_some_and(|a| a.course_id == course_id && a.folder_id == folder_id);
                     if active && let Some(a) = &mut self.assignment {
                         a.submitting = false;
                     }
@@ -3839,13 +4075,17 @@ impl RustZone {
                         Ok(()) => {
                             self.update_assignment_status(course_id, folder_id, true, None);
                             if let Some(a) = &mut self.assignment
-                                && a.course_id == course_id && a.folder_id == folder_id
+                                && a.course_id == course_id
+                                && a.folder_id == folder_id
                             {
                                 if let Some(detail) = &mut a.detail {
                                     detail.submitted = true;
                                 }
                                 if active {
-                                    a.success = Some("Assignment submitted! Refreshing submission history…".into());
+                                    a.success = Some(
+                                        "Assignment submitted! Refreshing submission history…"
+                                            .into(),
+                                    );
                                     a.selected_files.clear();
                                     a.show_submission_form = false;
                                     self.assignment_comment_edit.clear();
@@ -3862,15 +4102,25 @@ impl RustZone {
                         }
                     }
                 }
-                AppMsg::AssignmentSubmissionRefreshed { course_id, folder_id, result } => {
+                AppMsg::AssignmentSubmissionRefreshed {
+                    course_id,
+                    folder_id,
+                    result,
+                } => {
                     match result {
                         Ok(mut detail) => {
                             // A successful POST confirms submission even if the history endpoint
                             // has not caught up yet.
                             detail.submitted = true;
-                            self.update_assignment_status(course_id, folder_id, true, detail.score.clone());
+                            self.update_assignment_status(
+                                course_id,
+                                folder_id,
+                                true,
+                                detail.score.clone(),
+                            );
                             if let Some(a) = &mut self.assignment
-                                && a.course_id == course_id && a.folder_id == folder_id
+                                && a.course_id == course_id
+                                && a.folder_id == folder_id
                             {
                                 a.detail = Some(detail);
                                 a.success = Some("Assignment submitted successfully!".into());
@@ -3878,11 +4128,16 @@ impl RustZone {
                         }
                         Err(e) => {
                             if let Some(a) = &mut self.assignment
-                                && a.course_id == course_id && a.folder_id == folder_id
+                                && a.course_id == course_id
+                                && a.folder_id == folder_id
                             {
-                                a.success = Some(format!("Assignment submitted, but submission history could not be refreshed: {e}"));
+                                a.success = Some(format!(
+                                    "Assignment submitted, but submission history could not be refreshed: {e}"
+                                ));
                             }
-                            self.push_toast("Assignment submitted; could not refresh submission history.");
+                            self.push_toast(
+                                "Assignment submitted; could not refresh submission history.",
+                            );
                         }
                     }
                 }
@@ -4159,13 +4414,20 @@ impl RustZone {
                     }
                 }
                 AppMsg::AssignmentFileCached { url, path } => {
-                    self.downloads.record(cache::assignment_file_id(&url), path, String::new());
+                    self.downloads
+                        .record(cache::assignment_file_id(&url), path, String::new());
                 }
-                AppMsg::TransferProgress { id, downloaded, total } => {
+                AppMsg::TransferProgress {
+                    id,
+                    downloaded,
+                    total,
+                } => {
                     self.transfers.update(id, downloaded, total);
                 }
                 AppMsg::TransferFinished { id, message } => {
-                    if self.transfers.finish(id) { self.push_toast(message); }
+                    if self.transfers.finish(id) {
+                        self.push_toast(message);
+                    }
                 }
                 AppMsg::Toast(msg) => self.push_toast(msg),
                 AppMsg::SilentReauthCheckResult {
@@ -4215,9 +4477,27 @@ impl RustZone {
     }
 
     fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.lecturer.content_add_open && self.content_add_key(event, tx) { return true; }
+        if self.view == View::Course
+            && (matches!(self.course_tab, CourseTab::Teaching(_))
+                || (self.course_tab == CourseTab::Content
+                    && matches!(self.lecturer.content_mode, lecturer::ContentMode::Create | lecturer::ContentMode::Manage)))
+            && self.doc_preview.is_none()
+            && self.reader.is_none()
+            && event.is_command('s')
+        {
+            match self.lecturer.manage.tab {
+                lecturer_manage::ManageTab::Create => self.save_lecturer_draft(),
+                lecturer_manage::ManageTab::Items => self.save_lecturer_changes(),
+                lecturer_manage::ManageTab::Marking => self.save_lecturer_feedback(false),
+                lecturer_manage::ManageTab::Classlist => {}
+            }
+            return true;
+        }
         if self.context_menu.is_some() {
             return self.context_key(event, tx);
         }
+        if event.is_command('v') && self.paste_lecturer_attachments() { return true; }
         // Global Cmd/Ctrl shortcuts
         if event.is_command('v')
             && self.assignment.is_some()
@@ -4247,7 +4527,10 @@ impl RustZone {
             return true;
         }
         if event.is_command('a')
-            && self.doc_preview.as_ref().is_some_and(|p| !p.text_mode && p.office.is_none())
+            && self
+                .doc_preview
+                .as_ref()
+                .is_some_and(|p| !p.text_mode && p.office.is_none())
             && !self.palette_open
             && !tx.text_focused()
             && self.select_all_preview_text()
@@ -4420,13 +4703,19 @@ impl RustZone {
             let q_count = data.questions.len();
             if q_count > 0 {
                 match &event.key {
-                    Key::Down | Key::Text(_) if matches!(&event.key, Key::Down) || matches!(&event.key, Key::Text(t) if t == "j") => {
+                    Key::Down | Key::Text(_)
+                        if matches!(&event.key, Key::Down)
+                            || matches!(&event.key, Key::Text(t) if t == "j") =>
+                    {
                         qs.focused_question = (qs.focused_question + 1).min(q_count - 1);
                         let ix = qs.focused_question;
                         tx.scroll_into_view(format!("quiz/q/{ix}"));
                         return true;
                     }
-                    Key::Up | Key::Text(_) if matches!(&event.key, Key::Up) || matches!(&event.key, Key::Text(t) if t == "k") => {
+                    Key::Up | Key::Text(_)
+                        if matches!(&event.key, Key::Up)
+                            || matches!(&event.key, Key::Text(t) if t == "k") =>
+                    {
                         qs.focused_question = qs.focused_question.saturating_sub(1);
                         let ix = qs.focused_question;
                         tx.scroll_into_view(format!("quiz/q/{ix}"));
@@ -4849,13 +5138,14 @@ impl RustZone {
                         .child(icon("close", 12.0, rgb(p.muted))),
                 )
         } else if is_mobile {
-            icon_button("topbar/palette-trigger", "search", "Search")
-                .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+            icon_button("topbar/palette-trigger", "search", "Search").on_press_tx(
+                |s: &mut RustZone, tx: &mut Tx| {
                     s.palette_open = true;
                     s.palette_edit.clear();
                     s.palette_selected = 0;
                     tx.focus("palette/input", false);
-                })
+                },
+            )
         } else {
             motion::interactive(
                 row()
@@ -4939,28 +5229,26 @@ impl RustZone {
                 .shadow(4.0, 14.0, glass_shadow)
                 .child(search_box);
             if self.offline {
-                glass_group = glass_group.child(
-                    motion::interactive(
-                        row()
-                            .key("header/signin")
-                            .px(9.0)
-                            .py(5.0)
-                            .items_center()
-                            .gap(5.0)
-                            .radius(14.0)
-                            .continuous_corners()
-                            .fill(tint(p.yellow, 0x26))
-                            .border(1.0, tint(p.yellow, 0x55))
-                            .cursor(Cursor::Pointer)
-                            .on_press(|s: &mut RustZone| s.cookie_modal = true)
-                            .child(icon("key", 13.0, rgb(p.yellow)))
-                            .child(
-                                text("Sign in")
-                                    .font(font_ui(11.5, 600.0))
-                                    .color(rgb(p.yellow)),
-                            ),
-                    ),
-                );
+                glass_group = glass_group.child(motion::interactive(
+                    row()
+                        .key("header/signin")
+                        .px(9.0)
+                        .py(5.0)
+                        .items_center()
+                        .gap(5.0)
+                        .radius(14.0)
+                        .continuous_corners()
+                        .fill(tint(p.yellow, 0x26))
+                        .border(1.0, tint(p.yellow, 0x55))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustZone| s.cookie_modal = true)
+                        .child(icon("key", 13.0, rgb(p.yellow)))
+                        .child(
+                            text("Sign in")
+                                .font(font_ui(11.5, 600.0))
+                                .color(rgb(p.yellow)),
+                        ),
+                ));
             }
             glass_group
                 .child(
@@ -4974,28 +5262,26 @@ impl RustZone {
         } else {
             let mut r = row().items_center().gap(6.0).child(search_box);
             if self.offline {
-                r = r.child(
-                    motion::interactive(
-                        row()
-                            .key("header/signin")
-                            .px(10.0)
-                            .py(6.0)
-                            .items_center()
-                            .gap(6.0)
-                            .radius(r_md())
-                            .continuous_corners()
-                            .fill(tint(p.yellow, 0x26))
-                            .border(1.0, tint(p.yellow, 0x55))
-                            .cursor(Cursor::Pointer)
-                            .on_press(|s: &mut RustZone| s.cookie_modal = true)
-                            .child(icon("key", 13.5, rgb(p.yellow)))
-                            .child(
-                                text("Sign in")
-                                    .font(font_ui(12.0, 600.0))
-                                    .color(rgb(p.yellow)),
-                            ),
-                    ),
-                );
+                r = r.child(motion::interactive(
+                    row()
+                        .key("header/signin")
+                        .px(10.0)
+                        .py(6.0)
+                        .items_center()
+                        .gap(6.0)
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(tint(p.yellow, 0x26))
+                        .border(1.0, tint(p.yellow, 0x55))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustZone| s.cookie_modal = true)
+                        .child(icon("key", 13.5, rgb(p.yellow)))
+                        .child(
+                            text("Sign in")
+                                .font(font_ui(12.0, 600.0))
+                                .color(rgb(p.yellow)),
+                        ),
+                ));
             }
             r.child(
                 icon_control("header/refresh", "Refresh (R)", refresh_icon)
@@ -5058,18 +5344,13 @@ impl RustZone {
                     .on_press(|s: &mut RustZone| s.start_course_offline_sync())
             };
 
-            Some(
-                row()
-                    .items_center()
-                    .gap(4.0)
-                    .child(sync_btn)
-                    .child(
-                        icon_button("course/web", "external", "Open in LearningZone")
-                            .on_press(move |s: &mut RustZone| {
-                                s.open_url(&format!("/d2l/home/{course_id}"));
-                            }),
-                    ),
-            )
+            Some(row().items_center().gap(4.0).child(sync_btn).child(
+                icon_button("course/web", "external", "Open in LearningZone").on_press(
+                    move |s: &mut RustZone| {
+                        s.open_url(&format!("/d2l/home/{course_id}"));
+                    },
+                ),
+            ))
         } else {
             None
         };
@@ -5192,7 +5473,8 @@ impl RustZone {
                     .child(icon(icon_name, 17.5, fg))
                     .child(
                         text(label)
-                            .max_w((tab_w - 8.0).max(1.0)).truncate()
+                            .max_w((tab_w - 8.0).max(1.0))
+                            .truncate()
                             .font(font_ui(10.5, if active { 600.0 } else { 500.0 }))
                             .color(fg),
                     ),
@@ -5245,51 +5527,51 @@ impl RustZone {
         .clip_rounded(bar_h * 0.5)
         .transition(motion::toast_transition())
         .transition_motion(motion::POP, motion::SNAPPY)
-            .child(
-                el().key("mnav/active-pill")
-                    .absolute(pill_x, pad)
-                    .size(tab_w, pill_h)
-                    .radius(pill_h * 0.5)
-                    .continuous_corners()
-                    .fill(pill_fill)
-                    .border(1.0, pill_rim)
-                    .motion(liquid_spring),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .px(pad)
-                    .items_center()
-                    .child(tab(
-                        "mnav/courses",
-                        "Courses",
-                        "grid",
-                        self.view == View::Courses,
-                        View::Courses,
-                    ))
-                    .child(tab(
-                        "mnav/deadlines",
-                        "Deadlines",
-                        "calendar",
-                        self.view == View::Deadlines,
-                        View::Deadlines,
-                    ))
-                    .child(tab(
-                        "mnav/announcements",
-                        "News",
-                        "bell",
-                        self.view == View::Announcements,
-                        View::Announcements,
-                    ))
-                    .child(tab(
-                        "mnav/grades",
-                        "Grades",
-                        "award",
-                        self.view == View::Grades,
-                        View::Grades,
-                    )),
-            )
+        .child(
+            el().key("mnav/active-pill")
+                .absolute(pill_x, pad)
+                .size(tab_w, pill_h)
+                .radius(pill_h * 0.5)
+                .continuous_corners()
+                .fill(pill_fill)
+                .border(1.0, pill_rim)
+                .motion(liquid_spring),
+        )
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .px(pad)
+                .items_center()
+                .child(tab(
+                    "mnav/courses",
+                    "Courses",
+                    "grid",
+                    self.view == View::Courses,
+                    View::Courses,
+                ))
+                .child(tab(
+                    "mnav/deadlines",
+                    "Deadlines",
+                    "calendar",
+                    self.view == View::Deadlines,
+                    View::Deadlines,
+                ))
+                .child(tab(
+                    "mnav/announcements",
+                    "News",
+                    "bell",
+                    self.view == View::Announcements,
+                    View::Announcements,
+                ))
+                .child(tab(
+                    "mnav/grades",
+                    "Grades",
+                    "award",
+                    self.view == View::Grades,
+                    View::Grades,
+                )),
+        )
     }
 
     fn course_bottom_nav(
@@ -5306,26 +5588,70 @@ impl RustZone {
             + ((p.background & 0xff) as f32 * 0.114);
         let is_light = bg_luma > 128.0;
 
-        let bar_h = 62.0;
+        let teaching = self
+            .course
+            .as_ref()
+            .is_some_and(|c| self.has_teaching_access(c.id));
+        let mut tabs = vec![
+            ("cmnav/activity", "Activity", "bell", CourseTab::Activity),
+            ("cmnav/content", "Content", "layers", CourseTab::Content),
+            ("cmnav/files", "Files", "folder", CourseTab::Files),
+            (
+                "cmnav/quizzes",
+                "Quizzes",
+                "clipboard-check",
+                CourseTab::Quizzes,
+            ),
+            ("cmnav/grades", "Grades", "award", CourseTab::Grades),
+        ];
+        if teaching {
+            tabs.extend([
+                (
+                    "cmnav/create",
+                    "Create",
+                    "plus",
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Create),
+                ),
+                (
+                    "cmnav/marking",
+                    "Marking",
+                    "check",
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Marking),
+                ),
+                (
+                    "cmnav/classlist",
+                    "Classlist",
+                    "cap",
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Classlist),
+                ),
+            ]);
+        }
         let horiz_margin = 12.0;
         let inner_w_avail = (viewport_w - safe_left - safe_right).max(1.0);
-        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(1.0, 420.0);
+        let two_rows = teaching && inner_w_avail < 660.0;
+        let columns = if two_rows { 5 } else { tabs.len() };
+        let bar_h = if two_rows { 114.0 } else { 62.0 };
+        let bar_radius = if two_rows { 28.0 } else { 31.0 };
+        let max_width = if teaching { 756.0 } else { 420.0 };
+        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(1.0, max_width);
         let bar_left = safe_left + ((inner_w_avail - bar_w) * 0.5).max(horiz_margin);
-        let status_lift = if self.status_message.is_some() { 34.0 } else { 0.0 };
+        let status_lift = if self.status_message.is_some() {
+            34.0
+        } else {
+            0.0
+        };
         let bar_bottom_gap = safe_bottom.max(10.0) + 10.0 + status_lift;
         let bar_top = (viewport_h - bar_h - bar_bottom_gap).max(0.0);
-
         let pad = 5.0;
-        let tab_w = (bar_w - pad * 2.0) / 5.0;
-        let pill_h = bar_h - pad * 2.0;
-        let active_ix = match self.course_tab {
-            CourseTab::Activity => 0,
-            CourseTab::Content => 1,
-            CourseTab::Files => 2,
-            CourseTab::Quizzes => 3,
-            CourseTab::Grades => 4,
-        };
-        let pill_x = pad + active_ix as f32 * tab_w;
+        let tab_w = (bar_w - pad * 2.0) / columns as f32;
+        let pill_h = 52.0;
+        let tab_radius = pill_h * 0.5;
+        let active_ix = tabs
+            .iter()
+            .position(|entry| entry.3 == self.course_tab)
+            .unwrap_or(0);
+        let pill_x = pad + (active_ix % columns) as f32 * tab_w;
+        let pill_y = pad + (active_ix / columns) as f32 * pill_h;
         let liquid_spring = rune::Spring::new(0.34, 0.18);
 
         let tab = |key: &str, label: &str, icon_name: &str, target: CourseTab| {
@@ -5339,7 +5665,7 @@ impl RustZone {
                     .h(pill_h)
                     .center()
                     .gap(2.5)
-                    .radius(pill_h * 0.5)
+                    .radius(tab_radius)
                     .continuous_corners()
                     .hover_fill(if active {
                         Color::TRANSPARENT
@@ -5352,7 +5678,8 @@ impl RustZone {
                     .child(icon(icon_name, 16.5, fg))
                     .child(
                         text(label)
-                            .max_w((tab_w - 8.0).max(1.0)).truncate()
+                            .max_w((tab_w - 8.0).max(1.0))
+                            .truncate()
                             .font(font_ui(10.0, if active { 600.0 } else { 500.0 }))
                             .color(fg),
                     ),
@@ -5391,47 +5718,39 @@ impl RustZone {
             tint(p.accent, 0x52)
         };
 
+        let mut tab_rows = col().w_full().h_full().px(pad).py(pad);
+        for chunk in tabs.chunks(columns) {
+            let mut tab_row = row().w_full().items_center();
+            for (key, label, icon_name, target) in chunk {
+                tab_row = tab_row.child(tab(key, label, icon_name, *target));
+            }
+            tab_rows = tab_rows.child(tab_row);
+        }
         ui::adaptive_backdrop_blur(
             el().key("app/mobile-course-nav")
                 .absolute(bar_left, bar_top)
                 .size(bar_w, bar_h)
-                .radius(bar_h * 0.5)
+                .radius(bar_radius)
                 .continuous_corners(),
             26.0,
         )
         .fill(glass_fill)
         .border(1.0, glass_rim)
         .shadow(10.0, 28.0, glass_shadow)
-        .clip_rounded(bar_h * 0.5)
+        .clip_rounded(bar_radius)
         .transition(motion::toast_transition())
         .transition_motion(motion::POP, motion::SNAPPY)
-            .child(
-                el().key("cmnav/active-pill")
-                    .absolute(pill_x, pad)
-                    .size(tab_w, pill_h)
-                    .radius(pill_h * 0.5)
-                    .continuous_corners()
-                    .fill(pill_fill)
-                    .border(1.0, pill_rim)
-                    .motion(liquid_spring),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .px(pad)
-                    .items_center()
-                    .child(tab("cmnav/activity", "Activity", "bell", CourseTab::Activity))
-                    .child(tab("cmnav/content", "Content", "layers", CourseTab::Content))
-                    .child(tab("cmnav/files", "Files", "folder", CourseTab::Files))
-                    .child(tab(
-                        "cmnav/quizzes",
-                        "Quizzes",
-                        "clipboard-check",
-                        CourseTab::Quizzes,
-                    ))
-                    .child(tab("cmnav/grades", "Grades", "award", CourseTab::Grades)),
-            )
+        .child(
+            el().key("cmnav/active-pill")
+                .absolute(pill_x, pill_y)
+                .size(tab_w, pill_h)
+                .radius(tab_radius)
+                .continuous_corners()
+                .fill(pill_fill)
+                .border(1.0, pill_rim)
+                .motion(liquid_spring),
+        )
+        .child(tab_rows)
     }
 
     fn adjust_ui_zoom(&mut self, factor: f32, tx: &mut Tx) {
@@ -5479,12 +5798,16 @@ impl RustZone {
         let (viewport_w, viewport_h) = cx.window_size();
         let metrics = (viewport_w, cx.env().scale);
         let display_changed = {
-            let mut display = self.preview_display.lock().unwrap_or_else(|e| e.into_inner());
+            let mut display = self
+                .preview_display
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let changed = *display != metrics;
             *display = metrics;
             changed
         };
-        if display_changed && self.doc_preview.is_some()
+        if display_changed
+            && self.doc_preview.is_some()
             && let Some(waker) = &self.waker
         {
             waker();
@@ -5499,13 +5822,17 @@ impl RustZone {
             || self.doc_preview.is_some()
             || self.reader.is_some()
             || self.assignment.is_some();
-        let show_mobile_nav = is_mobile && !has_subview && self.view != View::Course && kb_inset <= 0.0;
+        let show_mobile_nav =
+            is_mobile && !has_subview && self.view != View::Course && kb_inset <= 0.0;
         let show_course_nav = !has_subview && self.view == View::Course && kb_inset <= 0.0;
 
         // Main workspace body
         let safe_area = [safe_top, safe_right, safe_bottom, safe_left];
         let (body_key, body_content) = if self.quiz.is_some() {
-            ("body/quiz", self.quiz_view(is_mobile, safe_area, chrome_insets))
+            (
+                "body/quiz",
+                self.quiz_view(is_mobile, safe_area, chrome_insets),
+            )
         } else if self.doc_preview.is_some() {
             (
                 "body/doc-preview",
@@ -5525,7 +5852,10 @@ impl RustZone {
             match self.view {
                 View::Courses => ("body/courses", self.dashboard(viewport_w)),
                 View::Deadlines => ("body/deadlines", self.deadlines_view(is_mobile, viewport_w)),
-                View::Announcements => ("body/announcements", self.announcements_view(is_mobile, viewport_w)),
+                View::Announcements => (
+                    "body/announcements",
+                    self.announcements_view(is_mobile, viewport_w),
+                ),
                 View::Grades => ("body/grades", self.all_grades_view(is_mobile, viewport_w)),
                 View::Course => ("body/course", self.course_view(is_mobile, viewport_w)),
             }
@@ -5549,7 +5879,8 @@ impl RustZone {
             .fill(rgb(p.background))
             .motion(motion::SMOOTH);
         if !(is_mobile && has_subview) && !subview_has_own_bar {
-            root = root.child(self.header(is_mobile, safe_top, safe_left, safe_right, chrome_insets));
+            root =
+                root.child(self.header(is_mobile, safe_top, safe_left, safe_right, chrome_insets));
         }
 
         // Dismissible update banner when a newer GitHub Release is available
@@ -5572,7 +5903,8 @@ impl RustZone {
                 _ if pr.downloaded > 0 => Some(cache::format_bytes(pr.downloaded)),
                 _ => None,
             });
-            let prog_pct = prog_frac.map(|f| format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32));
+            let prog_pct =
+                prog_frac.map(|f| format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32));
 
             let banner = if installing {
                 let mut header_row = row()
@@ -5658,13 +5990,11 @@ impl RustZone {
                                             .truncate(),
                                     ),
                             )
-                            .child(
-                                icon_button("update/dismiss", "close", "Dismiss").on_press(
-                                    |s: &mut RustZone| {
-                                        s.update_dismissed = true;
-                                    },
-                                ),
-                            ),
+                            .child(icon_button("update/dismiss", "close", "Dismiss").on_press(
+                                |s: &mut RustZone| {
+                                    s.update_dismissed = true;
+                                },
+                            )),
                     )
                     .child(
                         row()
@@ -5676,9 +6006,9 @@ impl RustZone {
                                     "update/install",
                                     format!("Update to v{}", info.version),
                                 )
-                                    .grow(1.0)
-                                    .justify_center()
-                                    .on_press(|s: &mut RustZone| s.install_available_update()),
+                                .grow(1.0)
+                                .justify_center()
+                                .on_press(|s: &mut RustZone| s.install_available_update()),
                             )
                             .child(
                                 ui::button_icon("update/notes", "external", "Notes").on_press(
@@ -5726,7 +6056,7 @@ impl RustZone {
                                     "update/install",
                                     format!("Update to v{}", info.version),
                                 )
-                                    .on_press(|s: &mut RustZone| s.install_available_update()),
+                                .on_press(|s: &mut RustZone| s.install_available_update()),
                             )
                             .child(
                                 ui::button_icon("update/notes", "external", "Notes").on_press(
@@ -5735,24 +6065,22 @@ impl RustZone {
                                     },
                                 ),
                             )
-                            .child(
-                                icon_button("update/dismiss", "close", "Dismiss").on_press(
-                                    |s: &mut RustZone| {
-                                        s.update_dismissed = true;
-                                    },
-                                ),
-                            ),
+                            .child(icon_button("update/dismiss", "close", "Dismiss").on_press(
+                                |s: &mut RustZone| {
+                                    s.update_dismissed = true;
+                                },
+                            )),
                     )
             };
             root = root.child(banner);
         }
 
-        let body_bottom_pad =
-            if show_mobile_nav || show_course_nav || self.status_message.is_some() {
-                0.0
-            } else {
-                bottom_inset
-            };
+        let body_bottom_pad = if show_mobile_nav || show_course_nav || self.status_message.is_some()
+        {
+            0.0
+        } else {
+            bottom_inset
+        };
         root = root.child(
             col()
                 .w_full()
@@ -5791,8 +6119,13 @@ impl RustZone {
         }
 
         // Modals & Overlays (with frosted backdrop + spring pop, respecting safe areas & keyboard)
-        let mut shell = el().key("app/shell").w_full().h_full()
-            .on_secondary_press_local(|s: &mut RustZone, point, tx| s.open_workspace_context(point, tx))
+        let mut shell = el()
+            .key("app/shell")
+            .w_full()
+            .h_full()
+            .on_secondary_press_local(|s: &mut RustZone, point, tx| {
+                s.open_workspace_context(point, tx)
+            })
             .child(root);
         if show_mobile_nav && viewport_h > 0.0 {
             shell = shell.child(self.mobile_bottom_nav(
@@ -5844,23 +6177,40 @@ impl RustZone {
         }
 
         // Respect side safe areas as well as the keyboard and bottom controls.
-        let toast_bottom = bottom_inset + if show_mobile_nav || show_course_nav {
-            88.0
-        } else if self.doc_preview.is_some() { 76.0 } else { 24.0 };
+        let toast_bottom = bottom_inset
+            + if show_mobile_nav || show_course_nav {
+                88.0
+            } else if self.doc_preview.is_some() {
+                76.0
+            } else {
+                24.0
+            };
         let toast_width = (viewport_w - safe_left - safe_right).max(1.0);
         let toast_height = (viewport_h - safe_top - toast_bottom - 12.0).max(1.0);
         if let Some(card) = self.notification_pill(toast_width, toast_height) {
-            shell = shell.child(row().key("app/toast-wrap")
-                .pin(Some(0.0), None, Some(0.0), Some(toast_bottom))
-                .pl(16.0 + safe_left).pr(16.0 + safe_right)
-                .justify_center().child(card));
+            shell = shell.child(
+                row()
+                    .key("app/toast-wrap")
+                    .pin(Some(0.0), None, Some(0.0), Some(toast_bottom))
+                    .pl(16.0 + safe_left)
+                    .pr(16.0 + safe_right)
+                    .justify_center()
+                    .child(card),
+            );
         }
 
+        if let Some(menu) = self.content_add_menu() { shell = shell.child(menu); }
         if let Some(menu) = self.context_menu_view(
-            [viewport_w, viewport_h], [safe_top, safe_right, bottom_inset, safe_left], is_mobile,
+            [viewport_w, viewport_h],
+            [safe_top, safe_right, bottom_inset, safe_left],
+            is_mobile,
         ) {
             shell = shell.child(menu);
         }
+        let shell = if self.attachment_target().is_some() {
+            shell.on_drop_file_handles(|s: &mut RustZone, handles, _| { s.add_lecturer_attachment_handles(handles); })
+                .on_drop_hover_within(|s: &mut RustZone, active, _| s.lecturer.attachment_hover = active)
+        } else { shell };
         Self::with_ui_zoom(shell)
     }
 }
@@ -5921,6 +6271,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                     module_id: 1,
                     title: "Week 1 — Processes & Scheduling".into(),
                     is_locked: false,
+                    is_hidden: false,
                     description: Default::default(),
                     modules: vec![],
                     topics: vec![
@@ -5930,6 +6281,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                             url: "/d2l/file/1001.pdf".into(),
                             type_identifier: "File".into(),
                             is_locked: false,
+                            is_hidden: false,
                             last_modified_date: Some("2026-10-05T10:00:00Z".into()),
                             tool_item_id: None,
                             activity_type: None,
@@ -5941,6 +6293,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                             url: "/d2l/page/1002.html".into(),
                             type_identifier: "File".into(),
                             is_locked: false,
+                            is_hidden: false,
                             last_modified_date: Some("2026-10-06T12:00:00Z".into()),
                             tool_item_id: None,
                             activity_type: None,
@@ -5952,6 +6305,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                     module_id: 2,
                     title: "Week 2 — Virtual Memory".into(),
                     is_locked: false,
+                    is_hidden: false,
                     description: Default::default(),
                     modules: vec![],
                     topics: vec![Topic {
@@ -5960,6 +6314,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                         url: "/d2l/lms/dropbox/user/folder_submit_files.d2l?db=501".into(),
                         type_identifier: "Link".into(),
                         is_locked: false,
+                        is_hidden: false,
                         last_modified_date: Some("2026-10-12T09:00:00Z".into()),
                         tool_item_id: Some(501),
                         activity_type: Some(3),
@@ -5985,6 +6340,18 @@ fn init_state() -> RustZone {
             scroll_check: false,
             onboarding: false,
         });
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--lecturer-ui") {
+        let mut app = RustZone::from_state(
+            options,
+            cache::AppState {
+                onboarded: true,
+                ..Default::default()
+            },
+        );
+        app.populate_lecturer_debug_ui();
+        return app;
+    }
     RustZone::new(options)
 }
 
@@ -6172,6 +6539,7 @@ pub fn main_desktop() -> anyhow::Result<()> {
 
     // Only run RustZone's own CLI flags when not invoked with Rune headless flags (--snap, --tree, --scene, etc.)
     let args: Vec<String> = std::env::args().collect();
+    cli::validate_lecturer_ui_flag(&args)?;
     let is_rune_tooling = args.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -6221,22 +6589,48 @@ mod assignment_submission_tests {
                 scroll_check: false,
                 onboarding: false,
             },
-            cache::AppState { onboarded: true, ..Default::default() },
+            cache::AppState {
+                onboarded: true,
+                ..Default::default()
+            },
         );
         demo_scene_populate(&mut state);
-        state.deadlines_cache.insert(101, vec![api::Deadline {
-            id: 42, course_id: 101, kind: api::DeadlineKind::Assignment,
-            title: "Assignment".into(), due_date: None, url: String::new(),
-            submitted: Some(false), score: None,
-        }]);
+        state.deadlines_cache.insert(
+            101,
+            vec![api::Deadline {
+                id: 42,
+                course_id: 101,
+                kind: api::DeadlineKind::Assignment,
+                title: "Assignment".into(),
+                due_date: None,
+                url: String::new(),
+                submitted: Some(false),
+                score: None,
+            }],
+        );
         state.assignment = Some(AssignmentView {
-            course_id: 101, folder_id: 42, topic: None,
-            detail: Some(AssignmentDetail { id: 42, course_id: 101, ..Default::default() }),
-            instructions_doc: None, loading: false, submitting: true,
-            error: None, success: None, selected_files: vec![PathBuf::from("work.pdf")],
+            course_id: 101,
+            folder_id: 42,
+            topic: None,
+            detail: Some(AssignmentDetail {
+                id: 42,
+                course_id: 101,
+                ..Default::default()
+            }),
+            instructions_doc: None,
+            loading: false,
+            submitting: true,
+            error: None,
+            success: None,
+            selected_files: vec![PathBuf::from("work.pdf")],
             show_submission_form: true,
         });
-        rune::Runtime::new(state, crate::view, (800.0, 600.0), rune::Env::new(true, 1.0))
+        rune::Runtime::new(
+            state,
+            crate::view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        )
     }
 
     #[test]
@@ -6258,11 +6652,17 @@ mod assignment_submission_tests {
             stale("Outdated quiz", 2, 3);
             s.poll(1.0, tx);
         });
-        assert_eq!(rt.state.assessment_load_progress.as_ref().unwrap().label, "Loading submission history…");
+        assert_eq!(
+            rt.state.assessment_load_progress.as_ref().unwrap().label,
+            "Loading submission history…"
+        );
         rt.update(|s, tx| {
-            s.tx_msg.try_send(AppMsg::AssignmentLoaded {
-                nav: s.navigation, result: Err("Connection failed".into()),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::AssignmentLoaded {
+                    nav: s.navigation,
+                    result: Err("Connection failed".into()),
+                })
+                .unwrap();
             s.poll(2.0, tx);
         });
         rt.frame(2.0);
@@ -6275,26 +6675,37 @@ mod assignment_submission_tests {
         let mut rt = runtime();
         let id = rt.state.transfers.begin_upload("work.pdf".into());
         rt.update(|s, tx| {
-            s.tx_msg.try_send(AppMsg::TransferProgress {
-                id, downloaded: 512, total: Some(1024),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::TransferProgress {
+                    id,
+                    downloaded: 512,
+                    total: Some(1024),
+                })
+                .unwrap();
             s.poll(0.0, tx);
         });
         rt.frame(0.0);
         assert!(rt.find("upload/percent").is_some());
         assert!(rt.find(&format!("upload/progress/{id}/track")).is_some());
         rt.update(|s, tx| {
-            s.tx_msg.try_send(AppMsg::TransferProgress {
-                id, downloaded: 1024, total: Some(1024),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::TransferProgress {
+                    id,
+                    downloaded: 1024,
+                    total: Some(1024),
+                })
+                .unwrap();
             s.poll(1.0, tx);
         });
         rt.frame(1.0);
         assert!(rt.find("upload/percent").is_some());
         rt.update(|s, tx| {
-            s.tx_msg.try_send(AppMsg::TransferFinished {
-                id, message: "Assignment submitted!".into(),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::TransferFinished {
+                    id,
+                    message: "Assignment submitted!".into(),
+                })
+                .unwrap();
             s.poll(2.0, tx);
         });
         rt.frame(2.0);
@@ -6307,9 +6718,14 @@ mod assignment_submission_tests {
         let mut rt = runtime();
         let rev = rt.state.data_rev;
         rt.update(|s, tx| {
-            s.tx_msg.try_send(AppMsg::AssignmentSubmitted {
-                nav: s.navigation, course_id: 101, folder_id: 42, result: Ok(()),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::AssignmentSubmitted {
+                    nav: s.navigation,
+                    course_id: 101,
+                    folder_id: 42,
+                    result: Ok(()),
+                })
+                .unwrap();
             s.poll(0.0, tx);
         });
         assert_eq!(rt.state.deadlines_cache[&101][0].submitted, Some(true));
@@ -6319,20 +6735,36 @@ mod assignment_submission_tests {
         assert!(a.selected_files.is_empty());
         assert!(!a.submitting);
         rt.update(|s, tx| {
-            s.tx_msg.try_send(AppMsg::AssignmentSubmissionRefreshed {
-                course_id: 101, folder_id: 42,
-                result: Ok(AssignmentDetail {
-                    id: 42, course_id: 101,
-                    submissions: vec![api::SubmissionRecord {
-                        id: 7, files: vec![api::SubmissionFile {
-                            file_id: 9, file_name: "work.pdf".into(), ..Default::default()
-                        }], ..Default::default()
-                    }], ..Default::default()
-                }),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::AssignmentSubmissionRefreshed {
+                    course_id: 101,
+                    folder_id: 42,
+                    result: Ok(AssignmentDetail {
+                        id: 42,
+                        course_id: 101,
+                        submissions: vec![api::SubmissionRecord {
+                            id: 7,
+                            files: vec![api::SubmissionFile {
+                                file_id: 9,
+                                file_name: "work.pdf".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
             s.poll(1.0, tx);
         });
-        let detail = rt.state.assignment.as_ref().unwrap().detail.as_ref().unwrap();
+        let detail = rt
+            .state
+            .assignment
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap();
         assert!(detail.submitted);
         assert_eq!(detail.submissions[0].files[0].file_name, "work.pdf");
     }
@@ -6344,12 +6776,21 @@ mod assignment_submission_tests {
             let nav = s.navigation;
             s.navigation += 1;
             s.assignment.as_mut().unwrap().folder_id = 99;
-            s.tx_msg.try_send(AppMsg::AssignmentSubmitted {
-                nav, course_id: 101, folder_id: 42, result: Ok(()),
-            }).unwrap();
-            s.tx_msg.try_send(AppMsg::AssignmentSubmissionRefreshed {
-                course_id: 101, folder_id: 42, result: Err("Offline".into()),
-            }).unwrap();
+            s.tx_msg
+                .try_send(AppMsg::AssignmentSubmitted {
+                    nav,
+                    course_id: 101,
+                    folder_id: 42,
+                    result: Ok(()),
+                })
+                .unwrap();
+            s.tx_msg
+                .try_send(AppMsg::AssignmentSubmissionRefreshed {
+                    course_id: 101,
+                    folder_id: 42,
+                    result: Err("Offline".into()),
+                })
+                .unwrap();
             s.poll(0.0, tx);
         });
         assert_eq!(rt.state.deadlines_cache[&101][0].submitted, Some(true));

@@ -2,8 +2,7 @@
 
 A native Rust/GPUI student client for DMU LearningZone. All course cards,
 thumbnails, modules, resources, deadlines, announcements, activity feeds,
-assignments, and grades come from your signed-in LearningZone account. There is
-no sample data.
+assignments, and grades come from your signed-in LearningZone account. Normal operation uses no sample data. A debug-only lecturer UI preview is described below.
 
 The interface follows the active Omarchy palette, system monospace and prose
 fonts, and Hyprland corner radius, with a built-in Settings modal for theme
@@ -42,6 +41,19 @@ presentation. Background loading is reported separately.
   cd packaging && makepkg -si
   ```
 
+### Debug lecturer UI preview
+
+```sh
+cargo run -- --lecturer-ui
+```
+
+Available only in debug builds. This opens sample lecturer screens for creating
+items, managing course content, marking assignments, and browsing the classlist.
+The preview attaches no live client, disables background requests and publishing,
+and keeps draft saves in memory. It does not change your student account or add
+any lecturer toggle to normal operation. Release builds reject `--lecturer-ui`.
+Do not combine it with login, cookie, or live-data flags.
+
 ### Sign-in & Session Cookie
 
 RustZone supports **1-click DMU SSO login** (NetIQ Access Manager + Microsoft
@@ -60,6 +72,68 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
 
 ## Features
 
+- **Lecturer mode and publishing**:
+  - Teaching roles are detected automatically per course from LearningZone's
+    enrollment `ClasslistRoleName` and standard LIS roles. Students have no
+    lecturer toggle, preview, or authoring controls. Unknown roles retain the
+    student interface.
+  - Teaching courses add **Create**, **Marking**, and **Classlist**
+    to the existing course navigation. These open directly in the course layout.
+    Create modules, HTML lessons, assignments, announcements, and quizzes.
+  - The quiz builder separates **Details**, **Questions**, **Settings**, and
+    **Preview**. A question list supports editing, reordering and deletion.
+    Each question type has its own editor: multiple choice, true/false,
+    multi-select, short answer, multi-short answer, fill in the blanks, matching,
+    ordering, written response, arithmetic, and significant figures.
+    Answer choices use separate rows and clickable correct-answer controls.
+    Matching pairs, ordered items, accepted answers, formula variables, grading
+    rules, hints, feedback, bonus flags and mandatory flags are preserved in drafts.
+    Unfinished question editors can be saved and reopened without publishing them.
+    Legacy multiple-choice drafts remain compatible.
+  - The [Brightspace question API](https://docs.valence.desire2learn.com/res/quiz.html)
+    documents create contracts for those eleven quiz types. Text/image information
+    blocks can be created in LearningZone; Likert questions are survey-only and
+    are not presented as publishable quiz questions here.
+  - **Publish to LearningZone** sends authenticated requests to the real course.
+    Lessons and modules are visible, assignments accept file submissions,
+    announcements are published, and quizzes activate after all questions are added.
+    Optional assessment due dates use UTC (`2026-12-18T17:00:00Z`).
+  - Quiz question creation requires LearningZone LE API 1.100 or later. Quizzes
+    default to one attempt and no time limit. Settings support 1–10 attempts or
+    unlimited attempts, an optional time limit, question shuffling, and a UTC due
+    date and time. Written responses require manual grading. Quiz results are not
+    automatically exported to a gradebook item, and new assignment scores are not
+    linked to one. Existing gradebook links are
+    preserved when editing assignments and quizzes.
+  - **Content** includes lecturer actions to add lessons and modules, edit items,
+    and show or hide them from students. New content can be created hidden.
+    Course tools provides assignment, quiz, and news management. Upload PDFs,
+    slides, images, and other resources into a module from Add > Files or a
+    lesson's Add resources action. Uploads can stay hidden from students. Edit titles,
+    descriptions/instructions, due dates, and visibility directly in LearningZone,
+    or delete an item after confirmation. Topic descriptions can be edited here;
+    use LearningZone’s content editor to replace an existing lesson file.
+    Updates preserve unedited restrictions, availability, submission rules,
+    rich text, and gradebook links, and detect changes made since loading the form.
+  - **Marking** loads individual and group submissions, including
+    comments and files. Open files in the native viewer or download them, enter
+    a numeric score and written feedback, then save draft feedback or publish it
+    to the learner. Existing rubric assessments and published status are preserved.
+    Anonymous assignment names come from the submissions API rather than the
+    classlist. Select-box grades and rubric editing remain in LearningZone.
+  - **Classlist** shows permitted course member details and supports local search
+    by name, role, email, or student ID. Classlists, quizzes, and submissions use
+    paginated API requests. All lecturer operations require a detected teaching
+    role and the corresponding server permissions.
+  - Publishing requires the signed-in user's server permissions. Permission and
+    session failures appear in the workspace. Requests are not retried automatically;
+    after a connection failure, check LearningZone before trying again. If quiz
+    creation partially succeeds, its ID is retained and the app directs you to
+    review it in LearningZone instead of creating it again.
+  - **Save local draft** / `Ctrl+S` saves private working copies under
+    `~/.local/state/rustzone/lecturer-drafts/`, separately by course. Closing keeps
+    unsaved text until the app exits; save before quitting. Drafts are saved before
+    publishing and retain the returned item ID to prevent publishing them twice.
 - **Native Document & Office Viewer (No LibreOffice Required)**:
   - **Pure-Rust Office rendering**: `DOCX` (via `docx-rs`), `PPTX` (native slide
     cards with embedded images & speaker notes), and `XLSX`/`XLS`/`ODS` (tabbed
@@ -160,3 +234,13 @@ bin/run --course COURSE_ID --page TOPIC_ID --scroll-check
 `vendor/xattr` preserves xattr 0.2.3 and its upstream licenses with a small Linux
 compatibility patch: use `ENODATA` instead of the removed libc `ENOATTR` alias.
 GPUI 0.2.2 depends on this version through `zed-async-tar`.
+
+Lecturer feedback supports file attachments through the paperclip control.
+Selected files upload when saving or publishing feedback. Draft feedback stays
+unpublished while its files are being attached; existing published feedback
+retains its published state. Failed attachment attempts are not retried automatically.
+
+Lecturer file pickers also accept drag and drop and Ctrl+V for copied files.
+Lesson, module and announcement drafts keep selected files until publication.
+Announcements publish after their attachments finish uploading. Assignments use
+the calendar and time picker; native assignment attachments are not offered.

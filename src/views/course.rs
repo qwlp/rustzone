@@ -9,10 +9,13 @@ use crate::{
     motion,
     theme::palette,
     ui::{
-        button, button_icon, caption, contrast_text, divider_subtle, font_mono, font_ui, glass_circle_button, glass_pill_button, glass_tokens, icon, icon_button, icon_control, pill,
-        r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
+        button, button_icon, caption, contrast_text, divider_subtle, font_mono, font_ui,
+        glass_circle_button, glass_pill_button, glass_tokens, icon, icon_button, icon_control,
+        pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
-    views::{display_file_title, feeds::format_compact_due, kind_icon_and_color, topic_icon_and_color},
+    views::{
+        display_file_title, feeds::format_compact_due, kind_icon_and_color, topic_icon_and_color,
+    },
 };
 use rune::{Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::Arc;
@@ -21,7 +24,11 @@ impl RustZone {
     pub fn course_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let Some(course) = &self.course else {
-            return col().w_full().h_full().center().child(caption("No course selected"));
+            return col()
+                .w_full()
+                .h_full()
+                .center()
+                .child(caption("No course selected"));
         };
         let course_id = course.id;
 
@@ -71,10 +78,11 @@ impl RustZone {
                         .on_press(|s: &mut RustZone| s.start_course_offline_sync()),
                 )
                 .child(
-                    icon_button("course/web", "external", "Open in LearningZone")
-                        .on_press(move |s: &mut RustZone| {
+                    icon_button("course/web", "external", "Open in LearningZone").on_press(
+                        move |s: &mut RustZone| {
                             s.open_url(&format!("/d2l/home/{course_id}"));
-                        }),
+                        },
+                    ),
                 )
         };
 
@@ -99,7 +107,34 @@ impl RustZone {
         };
 
         let (tab_key, tab_body) = match self.course_tab {
-            CourseTab::Content => ("course-tab/content", self.content_browser_view(is_mobile)),
+            CourseTab::Teaching(tab) => (
+                match tab {
+                    crate::lecturer_manage::ManageTab::Create => "course-tab/create",
+                    crate::lecturer_manage::ManageTab::Items => "course-tab/manage",
+                    crate::lecturer_manage::ManageTab::Marking => "course-tab/marking",
+                    crate::lecturer_manage::ManageTab::Classlist => "course-tab/classlist",
+                },
+                self.lecturer_page(viewport_w),
+            ),
+            CourseTab::Content => {
+                if self.has_teaching_access(course_id)
+                    && self.lecturer.content_mode != crate::lecturer::ContentMode::Browse
+                {
+                    (
+                        "course-tab/content-editor",
+                        if self.lecturer.content_mode == crate::lecturer::ContentMode::Upload {
+                            self.content_upload_page(viewport_w)
+                        } else {
+                            self.lecturer_page(viewport_w)
+                        },
+                    )
+                } else {
+                    (
+                        "course-tab/content",
+                        self.content_browser_view(is_mobile, viewport_w),
+                    )
+                }
+            }
             CourseTab::Activity => (
                 "course-tab/activity",
                 self.course_activity_view(course_id, is_mobile),
@@ -302,11 +337,7 @@ impl RustZone {
 
         let controls = if is_mobile {
             let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
-            let filter_label = self
-                .resource_filter
-                .as_deref()
-                .unwrap_or("All")
-                .to_owned();
+            let filter_label = self.resource_filter.as_deref().unwrap_or("All").to_owned();
             let control_w = ((viewport_w - 32.0 - 36.0 - 16.0) / 2.0).max(64.0);
             let filter_active = self.resource_filter.is_some();
             let filter_pill = motion::interactive(
@@ -360,7 +391,9 @@ impl RustZone {
                         },
                     ))
                     .child(
-                        text(filter_label).min_w(0.0).truncate()
+                        text(filter_label)
+                            .min_w(0.0)
+                            .truncate()
                             .font(font_ui(12.0, 600.0))
                             .color(if filter_active {
                                 rgb(p.accent)
@@ -371,28 +404,29 @@ impl RustZone {
             );
 
             let filter_pill = filter_pill.max_w(control_w).min_w(0.0).shrink();
-            let sort_pill = glass_pill_button(
-                "files/sort",
-                "sort",
-                self.state.resource_sort.label(),
-            ).max_w(control_w)
-            .on_press(|s: &mut RustZone| {
-                s.state.resource_sort = s.state.resource_sort.next();
-                s.state.save();
-                s.rebuild_rows();
-            });
+            let sort_pill =
+                glass_pill_button("files/sort", "sort", self.state.resource_sort.label())
+                    .max_w(control_w)
+                    .on_press(|s: &mut RustZone| {
+                        s.state.resource_sort = s.state.resource_sort.next();
+                        s.state.save();
+                        s.rebuild_rows();
+                    });
 
-            let dl_all_btn =
-                glass_circle_button("files/download-all", "download", "Download all")
-                    .on_press(|s: &mut RustZone| s.download_visible_resources());
+            let dl_all_btn = glass_circle_button("files/download-all", "download", "Download all")
+                .on_press(|s: &mut RustZone| s.download_visible_resources());
 
             row()
-                .w_full().flex_wrap()
+                .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    row().min_w(0.0).grow(1.0).flex_wrap()
+                    row()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .flex_wrap()
                         .items_center()
                         .gap(8.0)
                         .child(filter_pill)
@@ -472,7 +506,10 @@ impl RustZone {
 
                     let mut item_row = row()
                         .key(format!("file-row/{tid}"))
-                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
+                        .on_secondary_press_local(crate::context_menu::topic_handler(
+                            course_id,
+                            Arc::clone(&r.topic),
+                        ))
                         .has_popup(rune::HasPopup::Menu)
                         .w_full()
                         .px(12.0)
@@ -517,9 +554,7 @@ impl RustZone {
                                 .gap(6.0)
                                 .shrink_by(0.0)
                                 .child(if is_dl {
-                                    text("…")
-                                        .font(font_mono(11.0, 600.0))
-                                        .color(rgb(p.yellow))
+                                    text("…").font(font_mono(11.0, 600.0)).color(rgb(p.yellow))
                                 } else {
                                     text(r.kind.as_str())
                                         .font(font_mono(10.5, 600.0))
@@ -558,7 +593,11 @@ impl RustZone {
                     let is_file = r.topic.file();
                     let pin_btn = icon_control(
                         format!("file-pin/{tid}"),
-                        if is_pinned { "Unpin" } else { "Pin to dashboard" },
+                        if is_pinned {
+                            "Unpin"
+                        } else {
+                            "Pin to dashboard"
+                        },
                         icon(
                             if is_pinned { "star_filled" } else { "star" },
                             15.0,
@@ -602,8 +641,11 @@ impl RustZone {
                     let card = motion::interactive(
                         col()
                             .key(format!("file-grid/{tid}"))
-                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
-                        .has_popup(rune::HasPopup::Menu)
+                            .on_secondary_press_local(crate::context_menu::topic_handler(
+                                course_id,
+                                Arc::clone(&r.topic),
+                            ))
+                            .has_popup(rune::HasPopup::Menu)
                             .grow(1.0)
                             .min_w(0.0)
                             .padding(14.0)
@@ -728,7 +770,11 @@ impl RustZone {
                 let is_file = r.topic.file();
                 let pin_btn = icon_control(
                     format!("file-pin/{tid}"),
-                    if is_pinned { "Unpin" } else { "Pin to dashboard" },
+                    if is_pinned {
+                        "Unpin"
+                    } else {
+                        "Pin to dashboard"
+                    },
                     icon(
                         if is_pinned { "star_filled" } else { "star" },
                         14.5,
@@ -771,8 +817,11 @@ impl RustZone {
 
                 let mut item_row = row()
                     .key(format!("file-row/{tid}"))
-                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
-                        .has_popup(rune::HasPopup::Menu)
+                    .on_secondary_press_local(crate::context_menu::topic_handler(
+                        course_id,
+                        Arc::clone(&r.topic),
+                    ))
+                    .has_popup(rune::HasPopup::Menu)
                     .w_full()
                     .px(14.0)
                     .py(8.5)
@@ -881,17 +930,12 @@ impl RustZone {
             }
             let mut groups_col = col().w_full().gap(18.0);
             for (_key, folder_title, folder_parent, group_rows) in folder_groups {
-                let mut hdr_left = row()
-                    .items_center()
-                    .gap(8.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(folder_title)
-                            .font(font_ui(12.5, 600.0))
-                            .color(rgb(p.foreground))
-                            .truncate(),
-                    );
+                let mut hdr_left = row().items_center().gap(8.0).grow(1.0).min_w(0.0).child(
+                    text(folder_title)
+                        .font(font_ui(12.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .truncate(),
+                );
                 if !folder_parent.is_empty() {
                     hdr_left = hdr_left.child(
                         text(folder_parent)
@@ -929,7 +973,11 @@ impl RustZone {
                     let is_file = r.topic.file();
                     let pin_btn = icon_control(
                         format!("file-pin/{tid}"),
-                        if is_pinned { "Unpin" } else { "Pin to dashboard" },
+                        if is_pinned {
+                            "Unpin"
+                        } else {
+                            "Pin to dashboard"
+                        },
                         icon(
                             if is_pinned { "star_filled" } else { "star" },
                             14.5,
@@ -972,7 +1020,10 @@ impl RustZone {
 
                     let mut item_row = row()
                         .key(format!("file-row/{tid}"))
-                        .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(&r.topic)))
+                        .on_secondary_press_local(crate::context_menu::topic_handler(
+                            course_id,
+                            Arc::clone(&r.topic),
+                        ))
                         .has_popup(rune::HasPopup::Menu)
                         .w_full()
                         .px(14.0)
@@ -1067,8 +1118,16 @@ impl RustZone {
 
     fn course_activity_view(&self, course_id: u64, is_mobile: bool) -> El {
         let p = palette();
-        let posts = self.activity_cache.get(&course_id).cloned().unwrap_or_default();
-        let deadlines = self.deadlines_cache.get(&course_id).cloned().unwrap_or_default();
+        let posts = self
+            .activity_cache
+            .get(&course_id)
+            .cloned()
+            .unwrap_or_default();
+        let deadlines = self
+            .deadlines_cache
+            .get(&course_id)
+            .cloned()
+            .unwrap_or_default();
         let news: Vec<_> = self
             .news_cache
             .get(&course_id)
@@ -1119,7 +1178,10 @@ impl RustZone {
                     .w_full()
                     .py(56.0)
                     .center()
-                    .child(crate::ui::loading_state("spinner/activity", "Loading posts…"))
+                    .child(crate::ui::loading_state(
+                        "spinner/activity",
+                        "Loading posts…",
+                    ))
             } else {
                 col()
                     .w_full()
@@ -1153,15 +1215,13 @@ impl RustZone {
                         .pt(if ix == 0 { 0.0 } else { 6.0 })
                         .items_center()
                         .gap(8.0)
-                        .child(
-                            text(pretty_day)
-                                .font(font_ui(11.0, 700.0))
-                                .color(if is_today_grp {
-                                    rgb(p.accent)
-                                } else {
-                                    rgb(p.muted)
-                                }),
-                        ),
+                        .child(text(pretty_day).font(font_ui(11.0, 700.0)).color(
+                            if is_today_grp {
+                                rgb(p.accent)
+                            } else {
+                                rgb(p.muted)
+                            },
+                        )),
                 );
                 previous_day = day.to_owned();
             }
@@ -1371,11 +1431,7 @@ impl RustZone {
                                     );
                                 })
                                 .child(icon("book", 12.5, rgb(p.muted)))
-                                .child(
-                                    text("Open")
-                                        .font(font_ui(11.5, 500.0))
-                                        .color(rgb(p.muted)),
-                                ),
+                                .child(text("Open").font(font_ui(11.5, 500.0)).color(rgb(p.muted))),
                         )),
                 );
 
@@ -1876,7 +1932,10 @@ impl RustZone {
                     .w_full()
                     .py(64.0)
                     .center()
-                    .child(crate::ui::loading_state("spinner/quizzes", "Loading quizzes…")),
+                    .child(crate::ui::loading_state(
+                        "spinner/quizzes",
+                        "Loading quizzes…",
+                    )),
             );
         } else if let Some(items) = self.course_quizzes.get(&course_id)
             && !items.is_empty()

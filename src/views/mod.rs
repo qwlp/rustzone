@@ -1,8 +1,12 @@
 mod assignment;
-mod course;
+mod author_quiz;
 mod content;
+mod content_author;
+mod course;
 mod courses;
 mod feeds;
+mod lecturer;
+mod lecturer_manage;
 mod modals;
 mod onboarding;
 mod preview;
@@ -40,7 +44,6 @@ pub(super) fn topic_icon_and_color(topic: &crate::api::Topic, kind: &str) -> (&'
     }
 }
 
-
 pub(super) fn display_file_title(title: &str, kind: &str, is_file: bool) -> String {
     if is_file && !matches!(kind, "FILE" | "LINK" | "ASSIGNMENT" | "QUIZ") {
         let ext = format!(".{}", kind.to_ascii_lowercase());
@@ -65,4 +68,3 @@ pub(super) fn kind_icon_and_color(kind: &str) -> (&'static str, u32) {
         _ => ("file", p.accent),
     }
 }
-

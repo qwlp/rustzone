@@ -21,6 +21,7 @@ pub enum CliAction {
 
 pub fn parse_and_maybe_run() -> Result<CliAction> {
     let args: Vec<String> = std::env::args().collect();
+    let lecturer_ui = validate_lecturer_ui_flag(&args)?;
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             r#"RustZone — native LearningZone student client
@@ -44,7 +45,21 @@ Usage: rustzone [--cookie PATH] [--course ID] [--page ID]
 
 Keep the cookie file private. Refresh rereads it when your session changes."#
         );
+        #[cfg(debug_assertions)]
+        println!(
+            "\n--lecturer-ui       Preview lecturer screens with sample data; debug builds only, live requests disabled"
+        );
         return Ok(CliAction::Exit);
+    }
+    if lecturer_ui {
+        return Ok(CliAction::RunGui(CliOptions {
+            cookie: PathBuf::from("/nonexistent/rustzone-lecturer-ui-cookie"),
+            initial_course: None,
+            initial_page: None,
+            benchmark: false,
+            scroll_check: false,
+            onboarding: false,
+        }));
     }
 
     let cookie = args
@@ -93,7 +108,9 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
                 println!("Signed in and saved session cookie to {}", cookie.display());
             }
             crate::auth::LoginOutcome::InvalidCredentials => {
-                anyhow::bail!("Saved DMU credentials were rejected. Run --save-login to update them.");
+                anyhow::bail!(
+                    "Saved DMU credentials were rejected. Run --save-login to update them."
+                );
             }
             crate::auth::LoginOutcome::MfaRequired => {
                 anyhow::bail!("MFA approval required.");
@@ -145,6 +162,36 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
         scroll_check,
         onboarding,
     }))
+}
+
+pub(crate) fn validate_lecturer_ui_flag(args: &[String]) -> Result<bool> {
+    if !args.iter().any(|a| a == "--lecturer-ui") {
+        return Ok(false);
+    }
+    #[cfg(not(debug_assertions))]
+    anyhow::bail!(
+        "--lecturer-ui is available only in debug builds. Run: cargo run -- --lecturer-ui"
+    );
+    #[cfg(debug_assertions)]
+    {
+        anyhow::ensure!(
+            !args.iter().any(|a| matches!(
+                a.as_str(),
+                "--login"
+                    | "--save-login"
+                    | "--clear-login"
+                    | "--cookie"
+                    | "--check"
+                    | "--download-check"
+                    | "--html-check"
+                    | "--course"
+                    | "--page"
+                    | "--onboarding"
+            )),
+            "--lecturer-ui cannot be combined with account, session, or live-data actions."
+        );
+        Ok(true)
+    }
 }
 
 fn run_checks(args: &[String], cookie: &std::path::Path) -> Result<()> {

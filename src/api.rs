@@ -38,7 +38,13 @@ struct UploadReader<R, F> {
 impl<R: Read, F: FnMut(u64, Option<u64>)> UploadReader<R, F> {
     fn new(inner: R, total: u64, mut on_progress: F) -> Self {
         on_progress(0, Some(total));
-        Self { inner, on_progress, sent: 0, total, last_emit: std::time::Instant::now() }
+        Self {
+            inner,
+            on_progress,
+            sent: 0,
+            total,
+            last_emit: std::time::Instant::now(),
+        }
     }
 }
 
@@ -46,7 +52,9 @@ impl<R: Read, F: FnMut(u64, Option<u64>)> Read for UploadReader<R, F> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.sent += n as u64;
-        if n > 0 && (self.sent >= self.total || self.last_emit.elapsed() >= Duration::from_millis(45)) {
+        if n > 0
+            && (self.sent >= self.total || self.last_emit.elapsed() >= Duration::from_millis(45))
+        {
             (self.on_progress)(self.sent, Some(self.total));
             self.last_emit = std::time::Instant::now();
         }
@@ -90,6 +98,19 @@ struct Enrollment {
 #[serde(rename_all = "PascalCase")]
 struct Access {
     can_access: bool,
+    #[serde(default)]
+    classlist_role_name: Option<String>,
+    #[serde(default, rename = "LISRoles")]
+    lis_roles: Option<Vec<String>>,
+}
+
+impl Access {
+    fn is_lecturer(&self) -> bool {
+        self.classlist_role_name
+            .iter()
+            .chain(self.lis_roles.iter().flatten())
+            .any(|role| crate::lecturer::is_teaching_role(role))
+    }
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -117,6 +138,8 @@ pub struct Module {
     pub title: String,
     #[serde(default)]
     pub is_locked: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
     #[serde(default)]
     pub description: RichTextField,
     #[serde(default)]
@@ -191,6 +214,8 @@ pub struct Topic {
     pub type_identifier: String,
     #[serde(default)]
     pub is_locked: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
     #[serde(default)]
     pub last_modified_date: Option<String>,
     #[serde(default)]
@@ -756,9 +781,7 @@ fn format_unix_local(unix_secs: i64) -> Option<String> {
 #[cfg(target_os = "windows")]
 fn format_unix_local(unix_secs: i64) -> Option<String> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
-    };
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
     // Windows FILETIME counts 100ns intervals since 1601-01-01T00:00:00Z.
     const UNIX_TO_FILETIME_SECS: i64 = 11_644_473_600;
@@ -815,7 +838,6 @@ pub fn today_local_ymd() -> (i32, u32, u32) {
     (2026, 1, 1)
 }
 
-#[cfg(test)]
 fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
     let shifted = unix_secs + offset_secs;
     let days = shifted.div_euclid(86_400);
@@ -834,6 +856,14 @@ fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+pub(crate) fn utc_iso(unix_secs: i64) -> String {
+    format!(
+        "{}:{:02}Z",
+        format_unix_with_offset(unix_secs, 0).replace(' ', "T"),
+        unix_secs.rem_euclid(60)
+    )
 }
 
 pub fn format_iso_short(iso: &str) -> String {
@@ -953,6 +983,7 @@ pub fn strip_html_plain(html: &str) -> String {
 struct ClientCaches {
     oauth_token: Option<(String, std::time::Instant)>,
     whoami_id: Option<u64>,
+    lecturer_courses: std::collections::HashSet<u64>,
     actors: std::collections::HashMap<String, (String, Option<PathBuf>)>,
 }
 
@@ -1132,6 +1163,7 @@ impl Client {
 
     pub fn courses(&self) -> Result<Vec<Course>> {
         let mut courses = Vec::new();
+        let mut lecturer_courses = std::collections::HashSet::new();
         let mut bookmark: Option<String> = None;
         loop {
             let mut url = Url::parse(&format!(
@@ -1143,12 +1175,14 @@ impl Client {
                 url.query_pairs_mut().append_pair("bookmark", b);
             }
             let page: Page = self.json(url.as_str())?;
-            courses.extend(
-                page.items
-                    .into_iter()
-                    .filter(|e| e.access.can_access)
-                    .map(|e| e.org_unit),
-            );
+            for enrollment in page.items {
+                if enrollment.access.can_access {
+                    if enrollment.access.is_lecturer() {
+                        lecturer_courses.insert(enrollment.org_unit.id);
+                    }
+                    courses.push(enrollment.org_unit);
+                }
+            }
             if !page.paging_info.has_more_items {
                 break;
             }
@@ -1162,8 +1196,35 @@ impl Client {
             );
             bookmark = Some(next);
         }
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lecturer_courses = lecturer_courses;
         courses.sort_by(|a, b| b.year().cmp(&a.year()).then_with(|| a.name.cmp(&b.name)));
         Ok(courses)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_teaching_courses(ids: &[u64]) -> Self {
+        Self {
+            agent: ureq::Agent::new_with_defaults(),
+            cookie: String::new(),
+            lp: "1.49".into(),
+            le: "1.100".into(),
+            cache: PathBuf::from("/tmp/rustzone-lecturer-tests"),
+            caches: std::sync::Arc::new(std::sync::Mutex::new(ClientCaches {
+                lecturer_courses: ids.iter().copied().collect(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    pub fn is_lecturer(&self, course_id: u64) -> bool {
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lecturer_courses
+            .contains(&course_id)
     }
 
     pub fn toc(&self, id: u64) -> Result<Toc> {
@@ -1178,7 +1239,7 @@ impl Client {
         Ok(items)
     }
 
-    fn oauth_token(&self) -> Result<String> {
+    pub(crate) fn oauth_token(&self) -> Result<String> {
         if let Some((tok, fetched_at)) = &self
             .caches
             .lock()
@@ -1461,7 +1522,9 @@ impl Client {
     }
 
     pub fn assignment_detail_with_progress(
-        &self, course_id: u64, folder_id: u64,
+        &self,
+        course_id: u64,
+        folder_id: u64,
         mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<AssignmentDetail> {
         progress("Loading assignment instructions…", 0, 3);
@@ -1704,10 +1767,9 @@ impl Client {
             "Html": serde_json::Value::Null
         })
         .to_string();
-        let head = format!(
-            "--{boundary}\r\nContent-Type: application/json\r\n\r\n{comment_json}\r\n"
-        )
-        .into_bytes();
+        let head =
+            format!("--{boundary}\r\nContent-Type: application/json\r\n\r\n{comment_json}\r\n")
+                .into_bytes();
         total_len += head.len() as u64;
         parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(head)));
 
@@ -1731,9 +1793,7 @@ impl Client {
             total_len += header.len() as u64 + file_len + 2;
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(header)));
             parts.push_back(MultipartPart::File(file));
-            parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(
-                b"\r\n".to_vec(),
-            )));
+            parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(b"\r\n".to_vec())));
         }
         let tail = format!("--{boundary}--\r\n").into_bytes();
         total_len += tail.len() as u64;
@@ -2000,8 +2060,9 @@ impl Client {
     ) -> Result<()> {
         let url = Url::parse(BASE)?.join(source)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Could not create download directory {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Could not create download directory {}", parent.display())
+            })?;
         }
         let mut response = self.response(url.as_str())?;
         let is_html = response
@@ -2432,6 +2493,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lecturer_detection_reads_enrollment_access_metadata() {
+        for access in [
+            serde_json::json!({"CanAccess": true, "ClasslistRoleName": "Lecturer"}),
+            serde_json::json!({"CanAccess": true, "ClasslistRoleName": "Staff", "LISRoles": ["urn:lti:role:ims/lis/Instructor"]}),
+        ] {
+            assert!(
+                serde_json::from_value::<Access>(access)
+                    .unwrap()
+                    .is_lecturer()
+            );
+        }
+        for access in [
+            serde_json::json!({"CanAccess": true}),
+            serde_json::json!({"CanAccess": true, "ClasslistRoleName": null, "LISRoles": null}),
+            serde_json::json!({"CanAccess": true, "ClasslistRoleName": "Student", "LISRoles": ["Learner"]}),
+        ] {
+            assert!(
+                !serde_json::from_value::<Access>(access)
+                    .unwrap()
+                    .is_lecturer()
+            );
+        }
+    }
+
+    #[test]
     fn author_profile_uses_the_real_regular_thumbnail() {
         let actor = serde_json::json!({"entities": [
             {"rel": ["https://api.brightspace.com/rels/display-name"], "properties": {"name": " Paul Morrison "}},
@@ -2658,7 +2744,9 @@ mod tests {
         assert_eq!(subs[0].files[0].file_name, "Assessment Checklist.docx");
         assert_eq!(
             subs[0].files[0].download_url.as_deref(),
-            Some("/d2l/common/viewFile.d2lfile/Database/MTc2/Assessment%20Checklist.docx?ou=1548002")
+            Some(
+                "/d2l/common/viewFile.d2lfile/Database/MTc2/Assessment%20Checklist.docx?ou=1548002"
+            )
         );
         assert!(subs[0].files[0].size > 23_000);
 
@@ -2673,11 +2761,17 @@ mod tests {
             "09 November 2026 7:19 PM"
         );
         assert_eq!(
-            format_unix_with_offset(parse_iso_unix("2026-11-11T05:00:00.000Z").unwrap(), 7 * 3600),
+            format_unix_with_offset(
+                parse_iso_unix("2026-11-11T05:00:00.000Z").unwrap(),
+                7 * 3600
+            ),
             "2026-11-11 12:00"
         );
         assert_eq!(
-            format_unix_with_offset(parse_iso_unix("2026-12-08T16:59:00.000Z").unwrap(), 7 * 3600),
+            format_unix_with_offset(
+                parse_iso_unix("2026-12-08T16:59:00.000Z").unwrap(),
+                7 * 3600
+            ),
             "2026-12-08 23:59"
         );
     }
@@ -2717,8 +2811,9 @@ mod upload_progress_tests {
     fn streams_request_bytes_and_reports_initial_partial_and_complete_progress() {
         let body = b"multipart headers\r\nfile contents\r\n--boundary--";
         let mut updates = Vec::new();
-        let mut reader = UploadReader::new(&body[..], body.len() as u64,
-            |sent, total| updates.push((sent, total)));
+        let mut reader = UploadReader::new(&body[..], body.len() as u64, |sent, total| {
+            updates.push((sent, total))
+        });
         let mut first = [0; 8];
         reader.last_emit = std::time::Instant::now() - Duration::from_secs(1);
         reader.read_exact(&mut first).unwrap();
@@ -2729,7 +2824,10 @@ mod upload_progress_tests {
         drop(reader);
         assert_eq!(updates[0], (0, Some(body.len() as u64)));
         assert_eq!(updates[1], (8, Some(body.len() as u64)));
-        assert_eq!(updates.last(), Some(&(body.len() as u64, Some(body.len() as u64))));
+        assert_eq!(
+            updates.last(),
+            Some(&(body.len() as u64, Some(body.len() as u64)))
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::{
 };
 use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text, text_input};
 
-fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El) -> El {
+pub(super) fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'static, card: El) -> El {
     let dimmer = if cfg!(target_os = "android") {
         Color::BLACK.alpha(0.66)
     } else {
@@ -41,20 +41,63 @@ impl RustZone {
         let mut items = Vec::new();
 
         let builtins = [
-            ("Courses", "View all enrolled modules", "View", PaletteAction::View(View::Courses)),
-            ("Deadlines", "Upcoming assignments & quizzes", "View", PaletteAction::View(View::Deadlines)),
-            ("Announcements", "Course news feed", "View", PaletteAction::View(View::Announcements)),
-            ("Grades", "All grades overview", "View", PaletteAction::View(View::Grades)),
-            ("Refresh data", "Sync courses & content now", "Action", PaletteAction::Refresh),
-            ("Sign in with Browser", "Open DMU SSO sign-in popup", "Auth", PaletteAction::BrowserLogin),
-            ("Paste Session Cookie", "Manually update session cookie", "Auth", PaletteAction::CookieModal),
-            ("Settings", "Themes, font, keyring, cache", "App", PaletteAction::Settings),
-            ("Setup & Onboarding", "Guided DMU sign-in, keyring & theme setup", "App", PaletteAction::Onboarding),
+            (
+                "Courses",
+                "View all enrolled modules",
+                "View",
+                PaletteAction::View(View::Courses),
+            ),
+            (
+                "Deadlines",
+                "Upcoming assignments & quizzes",
+                "View",
+                PaletteAction::View(View::Deadlines),
+            ),
+            (
+                "Announcements",
+                "Course news feed",
+                "View",
+                PaletteAction::View(View::Announcements),
+            ),
+            (
+                "Grades",
+                "All grades overview",
+                "View",
+                PaletteAction::View(View::Grades),
+            ),
+            (
+                "Refresh data",
+                "Sync courses & content now",
+                "Action",
+                PaletteAction::Refresh,
+            ),
+            (
+                "Sign in with Browser",
+                "Open DMU SSO sign-in popup",
+                "Auth",
+                PaletteAction::BrowserLogin,
+            ),
+            (
+                "Paste Session Cookie",
+                "Manually update session cookie",
+                "Auth",
+                PaletteAction::CookieModal,
+            ),
+            (
+                "Settings",
+                "Themes, font, keyring, cache",
+                "App",
+                PaletteAction::Settings,
+            ),
+            (
+                "Setup & Onboarding",
+                "Guided DMU sign-in, keyring & theme setup",
+                "App",
+                PaletteAction::Onboarding,
+            ),
         ];
         for (title, sub, badge, action) in builtins {
-            if q.is_empty()
-                || title.to_lowercase().contains(&q)
-                || sub.to_lowercase().contains(&q)
+            if q.is_empty() || title.to_lowercase().contains(&q) || sub.to_lowercase().contains(&q)
             {
                 items.push(PaletteItem {
                     title: title.into(),
@@ -158,7 +201,10 @@ impl RustZone {
                                 )
                                 .child(caption(item.subtitle.clone())),
                         )
-                        .child(pill(item.badge.clone(), if active { p.accent } else { p.muted })),
+                        .child(pill(
+                            item.badge.clone(),
+                            if active { p.accent } else { p.muted },
+                        )),
                 ));
             }
         }
@@ -256,7 +302,13 @@ impl RustZone {
             0 => {
                 // ── Appearance Tab ───────────────────────────────────────────
                 let render_theme_tile =
-                    |key: String, label: String, bg: u32, acc: u32, grn: u32, active: bool, target: Option<String>| {
+                    |key: String,
+                     label: String,
+                     bg: u32,
+                     acc: u32,
+                     grn: u32,
+                     active: bool,
+                     target: Option<String>| {
                         motion::interactive(
                             row()
                                 .key(key)
@@ -323,8 +375,7 @@ impl RustZone {
                     None,
                 ));
                 for entry in self.available_themes.iter().filter(|e| e.builtin) {
-                    let active =
-                        self.state.theme_override.as_deref() == Some(entry.name.as_str());
+                    let active = self.state.theme_override.as_deref() == Some(entry.name.as_str());
                     builtin_tiles.push(render_theme_tile(
                         format!("theme/{}", entry.name),
                         entry.name.clone(),
@@ -358,15 +409,18 @@ impl RustZone {
                 }
 
                 // Optional Omarchy themes on disk
-                let omarchy_entries: Vec<_> =
-                    self.available_themes.iter().filter(|e| !e.builtin).collect();
+                let omarchy_entries: Vec<_> = self
+                    .available_themes
+                    .iter()
+                    .filter(|e| !e.builtin)
+                    .collect();
                 let omarchy_section = if !omarchy_entries.is_empty() {
                     let mut grid = col().w_full().gap(8.0);
                     for chunk in omarchy_entries.chunks(theme_cols) {
                         let mut r = row().w_full().gap(8.0);
                         for entry in chunk {
-                            let active = self.state.theme_override.as_deref()
-                                == Some(entry.name.as_str());
+                            let active =
+                                self.state.theme_override.as_deref() == Some(entry.name.as_str());
                             r = r.child(render_theme_tile(
                                 format!("theme/omarchy/{}", entry.name),
                                 entry.name.clone(),
@@ -761,13 +815,19 @@ impl RustZone {
                                 .w_full()
                                 .gap(8.0)
                                 .child(
-                                    button_icon("settings/browser-login", "external", sign_in_label)
-                                        .grow(1.0)
-                                        .justify_center()
-                                        .on_press(|s: &mut RustZone| {
+                                    button_icon(
+                                        "settings/browser-login",
+                                        "external",
+                                        sign_in_label,
+                                    )
+                                    .grow(1.0)
+                                    .justify_center()
+                                    .on_press(
+                                        |s: &mut RustZone| {
                                             s.settings_modal = false;
                                             s.start_browser_login(false);
-                                        }),
+                                        },
+                                    ),
                                 )
                                 .child(
                                     button_icon("settings/onboarding", "star", "Setup")
@@ -799,8 +859,12 @@ impl RustZone {
                                         .on_press(|s: &mut RustZone| s.open_onboarding()),
                                 )
                                 .child(
-                                    button_icon("settings/browser-login", "external", sign_in_label)
-                                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
+                                    button_icon(
+                                        "settings/browser-login",
+                                        "external",
+                                        sign_in_label,
+                                    )
+                                    .on_press(|s: &mut RustZone| s.start_browser_login(false)),
                                 ),
                         )
                 };
@@ -961,13 +1025,9 @@ impl RustZone {
                                                 .color(rgb(p.foreground)),
                                             )
                                             .child(
-                                                text(
-                                                    self.update_status
-                                                        .as_deref()
-                                                        .unwrap_or(
-                                                            "Check GitHub Releases for new versions",
-                                                        ),
-                                                )
+                                                text(self.update_status.as_deref().unwrap_or(
+                                                    "Check GitHub Releases for new versions",
+                                                ))
                                                 .w_full()
                                                 .font(font_ui(12.0, 400.0))
                                                 .color(rgb(p.muted))
@@ -1023,17 +1083,15 @@ impl RustZone {
                                         _ => None,
                                     });
                                     let frac = prog.and_then(|pr| pr.fraction);
-                                    col()
-                                        .w_full()
-                                        .gap(10.0)
-                                        .child(header)
-                                        .child(crate::ui::progress_card(
+                                    col().w_full().gap(10.0).child(header).child(
+                                        crate::ui::progress_card(
                                             "settings/update-progress",
                                             label,
                                             detail.as_deref(),
                                             frac,
                                             true,
-                                        ))
+                                        ),
+                                    )
                                 } else {
                                     header
                                 }
@@ -1312,11 +1370,11 @@ impl RustZone {
                     .child(
                         row()
                             .gap(6.0)
-                            .child(
-                                button_accent("note/save", "Save").on_press(|s: &mut RustZone| {
+                            .child(button_accent("note/save", "Save").on_press(
+                                |s: &mut RustZone| {
                                     s.save_and_close_note_editor();
-                                }),
-                            )
+                                },
+                            ))
                             .child(
                                 icon_button("note/close", "close", "Save & Close (Esc)")
                                     .on_press(|s: &mut RustZone| s.save_and_close_note_editor()),
@@ -1376,11 +1434,9 @@ impl RustZone {
                             .items_center()
                             .gap(8.0)
                             .child(kbd(format!("{}S to save", platform::MOD_PREFIX)))
-                            .child(
-                                button("note/clear", "Clear").on_press(|s: &mut RustZone| {
-                                    s.note_edit.clear();
-                                }),
-                            ),
+                            .child(button("note/clear", "Clear").on_press(|s: &mut RustZone| {
+                                s.note_edit.clear();
+                            })),
                     ),
             );
 
@@ -1438,14 +1494,26 @@ impl RustZone {
             ("R".into(), "Refresh current data"),
             ("y".into(), "Yank selected file to clipboard"),
             (format!("{m},"), "Open Settings"),
-            (format!("{m}+ / {m}- / {m}0"), "Zoom PDF or adjust UI font size"),
-            ("Ctrl + scroll wheel".into(), "Zoom UI (document zoom in PDF)"),
-            ("Right-click / press and hold".into(), "Context actions for files and courses"),
+            (
+                format!("{m}+ / {m}- / {m}0"),
+                "Zoom PDF or adjust UI font size",
+            ),
+            (
+                "Ctrl + scroll wheel".into(),
+                "Zoom UI (document zoom in PDF)",
+            ),
+            (
+                "Right-click / press and hold".into(),
+                "Context actions for files and courses",
+            ),
             (format!("{m}S"), "Save topic note"),
             ("j / k".into(), "Next / previous quiz question"),
             ("1 – 9".into(), "Select quiz option"),
             ("f".into(), "Flag quiz question"),
-            ("Esc / Backspace".into(), "Close modal, viewer, or return home"),
+            (
+                "Esc / Backspace".into(),
+                "Close modal, viewer, or return home",
+            ),
             ("?".into(), "Toggle this shortcuts panel"),
         ];
 

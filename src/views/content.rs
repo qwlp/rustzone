@@ -212,9 +212,8 @@ impl RustZone {
                                     let aspect = aspects.get(ix).copied().unwrap_or(1.414);
                                     pages.push((px, aspect));
                                     let done_n = pages.len();
-                                    let frac = 0.80
-                                        + 0.18
-                                            * (done_n as f32 / initial_end.max(1) as f32);
+                                    let frac =
+                                        0.80 + 0.18 * (done_n as f32 / initial_end.max(1) as f32);
                                     send_prog(
                                         "Rendering preview…".to_owned(),
                                         Some(format!("{done_n} / {initial_end} pages")),
@@ -285,8 +284,9 @@ impl RustZone {
         });
     }
 
-    pub fn content_browser_view(&self, is_mobile: bool) -> El {
+    pub fn content_browser_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
+        let show_inspector = !is_mobile && viewport_w >= 1100.0;
         let Some(toc) = &self.toc else {
             return col()
                 .w_full()
@@ -329,7 +329,11 @@ impl RustZone {
                         .child(icon(
                             "layers",
                             14.0,
-                            if all_active { rgb(p.accent) } else { rgb(p.muted) },
+                            if all_active {
+                                rgb(p.accent)
+                            } else {
+                                rgb(p.muted)
+                            },
                         ))
                         .child(
                             text("All Modules")
@@ -416,6 +420,9 @@ impl RustZone {
             .pt(if is_mobile { 12.0 } else { 16.0 })
             .pb(104.0)
             .gap(6.0);
+        if self.has_teaching_access(course_id) {
+            list_col = list_col.child(self.content_author_toolbar());
+        }
 
         if let Some(mid) = self.module
             && let Some(m) = toc.modules.iter().find_map(|m| m.find(mid))
@@ -543,6 +550,11 @@ impl RustZone {
                                                 .truncate(),
                                         ),
                                 )
+                                .child(self.content_author_actions(
+                                    crate::lecturer::Kind::Module,
+                                    sid,
+                                    sub.is_hidden,
+                                ))
                                 .child(
                                     row()
                                         .items_center()
@@ -556,15 +568,17 @@ impl RustZone {
                         let tid = topic.topic_id;
                         let kind = topic.kind();
                         let (ic, color) = topic_icon_and_color(topic, &kind);
-                        let done =
-                            topic.is_completed() || self.state.is_topic_completed(tid);
+                        let done = topic.is_completed() || self.state.is_topic_completed(tid);
                         let topic_open = Arc::clone(topic);
                         let title_note = topic.title.clone();
 
                         list_col = list_col.child(motion::interactive(
                             row()
                                 .key(format!("entry/topic/{tid}"))
-                                .on_secondary_press_local(crate::context_menu::topic_handler(course_id, Arc::clone(topic)))
+                                .on_secondary_press_local(crate::context_menu::topic_handler(
+                                    course_id,
+                                    Arc::clone(topic),
+                                ))
                                 .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(14.0)
@@ -590,7 +604,7 @@ impl RustZone {
                                 .hover_fill(rgb(p.raised))
                                 .cursor(Cursor::Pointer)
                                 .on_press(move |s: &mut RustZone| {
-                                    if is_mobile || s.content_selected == ix {
+                                    if is_mobile || !show_inspector || s.content_selected == ix {
                                         s.content_selected = ix;
                                         s.open_topic(Arc::clone(&topic_open));
                                     } else {
@@ -636,15 +650,22 @@ impl RustZone {
                                                 ),
                                         ),
                                 )
+                                .child(self.content_author_actions(
+                                    crate::lecturer::Kind::Lesson,
+                                    tid,
+                                    topic.is_hidden,
+                                ))
                                 .child(
                                     icon_button(
                                         format!("topic-note/{tid}"),
                                         "file_text",
                                         "Topic notes",
                                     )
-                                    .on_press(move |s: &mut RustZone| {
-                                        s.open_note_editor(course_id, tid, title_note.clone());
-                                    }),
+                                    .on_press(
+                                        move |s: &mut RustZone| {
+                                            s.open_note_editor(course_id, tid, title_note.clone());
+                                        },
+                                    ),
                                 ),
                         ));
                     }
@@ -675,7 +696,11 @@ impl RustZone {
             .child(list_col);
 
         // Right inspector / inline preview pane
-        let inspector = self.content_inspector_pane(&entries, course_id);
+        let inspector = if show_inspector {
+            self.content_inspector_pane(&entries, course_id)
+        } else {
+            el()
+        };
 
         row()
             .w_full()
@@ -796,26 +821,28 @@ impl RustZone {
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
                 );
                 if let Some(path) = cached_path {
-                    icon_tools = icon_tools.child(
-                        icon_button("inspector/copy", "copy", "Yank file to clipboard (y)").on_press(
-                            move |s: &mut RustZone| match platform::copy_file_to_clipboard(&path) {
-                                Ok(()) => s.push_toast("Yanked file to clipboard"),
-                                Err(e) => s.push_toast(format!("Copy failed: {e}")),
-                            },
-                        ),
-                    );
+                    icon_tools =
+                        icon_tools.child(
+                            icon_button("inspector/copy", "copy", "Yank file to clipboard (y)")
+                                .on_press(move |s: &mut RustZone| {
+                                    match platform::copy_file_to_clipboard(&path) {
+                                        Ok(()) => s.push_toast("Yanked file to clipboard"),
+                                        Err(e) => s.push_toast(format!("Copy failed: {e}")),
+                                    }
+                                }),
+                        );
                 }
 
-                let actions = row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(
-                        button_accent("inspector/open", "Open")
-                            .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open))),
-                    )
-                    .child(icon_tools);
+                let actions =
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(button_accent("inspector/open", "Open").on_press(
+                            move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)),
+                        ))
+                        .child(icon_tools);
 
                 let mut inner = col()
                     .w_full()
@@ -922,7 +949,8 @@ impl RustZone {
                             }
                             if pages.len() < *total {
                                 if *loading_more {
-                                    let detail = format!("{} of {} pages loaded", pages.len(), total);
+                                    let detail =
+                                        format!("{} of {} pages loaded", pages.len(), total);
                                     let frac = pages.len() as f32 / (*total).max(1) as f32;
                                     pages_col = pages_col.child(progress_card(
                                         format!("inline-pdf-more/{tid}"),
@@ -932,7 +960,8 @@ impl RustZone {
                                         true,
                                     ));
                                 } else {
-                                    scroll_load_threshold = Some((pages_total_h - 280.0).max(120.0));
+                                    scroll_load_threshold =
+                                        Some((pages_total_h - 280.0).max(120.0));
                                     let remaining = total.saturating_sub(pages.len());
                                     pages_col = pages_col.child(
                                         row()
@@ -1021,8 +1050,8 @@ impl RustZone {
                     scroll_col = scroll_col.on_scroll_offset(move |pos: ScrollPos| {
                         let visible_bottom = pos.offset[1] + pos.viewport[1];
                         if visible_bottom >= threshold_y && !fired.swap(true, Ordering::Relaxed) {
-                            let _ = tx_msg
-                                .try_send(AppMsg::ContentPreviewLoadMore { topic_id: tid });
+                            let _ =
+                                tx_msg.try_send(AppMsg::ContentPreviewLoadMore { topic_id: tid });
                             if let Some(w) = &waker {
                                 w();
                             }
