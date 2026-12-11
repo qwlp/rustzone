@@ -24,6 +24,7 @@ deckcraft-pdf = { git = "https://github.com/storytold/deckcraft", rev = "8413f81
 deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
 deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "8413f81acd098a969d60ea4eae54dcb2f6dff2bd" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false }
 html5ever = "0.27"
 image = { version = "0.25", default-features = false }
 markup5ever_rcdom = "0.3"

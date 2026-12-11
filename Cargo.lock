@@ -4963,6 +4963,17 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2#29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2"
 
 [[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2#29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2"
+dependencies = [
+ "icu_normalizer",
+ "rune",
+ "rune-motion",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "rune-media"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2#29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2"
@@ -5210,6 +5221,7 @@ dependencies = [
  "markup5ever_rcdom",
  "mupdf",
  "rune",
+ "rune-kit",
  "serde",
  "serde_json",
  "ureq",

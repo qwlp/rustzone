@@ -1,6 +1,8 @@
 //! A short, non-overshooting ease for whole-window wheel zoom.
 
 const DURATION: f32 = 0.12;
+pub const MIN: f32 = 0.5;
+pub const MAX: f32 = 2.5;
 
 pub struct UiZoom {
     value: f32,
@@ -20,7 +22,7 @@ impl UiZoom {
     /// Restore directly at the saved scale, without animating on startup.
     pub fn new(value: f32) -> Self {
         let value = if value.is_finite() {
-            value.clamp(0.5, 2.5)
+            value.clamp(MIN, MAX)
         } else {
             1.0
         };
@@ -37,6 +39,10 @@ impl UiZoom {
         self.value
     }
 
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
     pub fn retarget(&mut self, factor: f32) -> bool {
         if !factor.is_finite() || factor <= 0.0 || factor == 1.0 {
             return false;
@@ -48,7 +54,7 @@ impl UiZoom {
         } else {
             self.target
         };
-        let next = (base * factor).clamp(0.5, 2.5);
+        let next = (base * factor).clamp(MIN, MAX);
         if next == self.target {
             return false;
         }

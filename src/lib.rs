@@ -636,6 +636,7 @@ pub struct RustZone {
     pub year: Option<u32>,
     pub view: View,
     ui_zoom: zoom::UiZoom,
+    zoom_slider_draft: Option<f32>,
     preview_display: Arc<Mutex<(f32, f32)>>,
     pub course: Option<Course>,
     pub course_tab: CourseTab,
@@ -789,6 +790,7 @@ impl RustZone {
             year: None,
             view: View::Courses,
             ui_zoom: zoom::UiZoom::new(state.ui_zoom),
+            zoom_slider_draft: None,
             preview_display: Arc::new(Mutex::new((1080.0, 1.0))),
             course: None,
             course_tab: CourseTab::Activity,
@@ -1274,6 +1276,7 @@ impl RustZone {
     }
 
     pub fn open_settings(&mut self) {
+        self.zoom_slider_draft = None;
         self.font_dropdown_open = false;
         self.font_override_edit.clear();
         self.settings_modal = true;
@@ -3501,12 +3504,9 @@ impl RustZone {
             changed = true;
             if self.ui_zoom.is_animating() {
                 tx.wake_after(Duration::ZERO);
-            } else if self.state.ui_zoom != self.ui_zoom.value() {
+            } else {
                 // Write once after the ease finishes, never on each wheel/frame.
-                self.state.ui_zoom = self.ui_zoom.value();
-                if !self.is_demo_scene {
-                    self.state.save();
-                }
+                self.save_ui_zoom();
             }
         }
 
@@ -5751,6 +5751,16 @@ impl RustZone {
                 .motion(liquid_spring),
         )
         .child(tab_rows)
+    }
+
+    fn save_ui_zoom(&mut self) {
+        let scale = self.ui_zoom.value();
+        if self.state.ui_zoom != scale {
+            self.state.ui_zoom = scale;
+            if !self.is_demo_scene {
+                self.state.save();
+            }
+        }
     }
 
     fn adjust_ui_zoom(&mut self, factor: f32, tx: &mut Tx) {

@@ -256,6 +256,58 @@ impl RustZone {
         modal_backdrop("modal/palette", |s| s.palette_open = false, card)
     }
 
+    fn zoom_setting(&self) -> El {
+        let p = palette();
+        let percent = self
+            .zoom_slider_draft
+            .unwrap_or(self.ui_zoom.target() * 100.0);
+        let value_label = format!("{percent:.0}%");
+        let mut kit = rune_kit::Kit::neutral(contrast_text(p.background) == rgb(0xf8f8fa));
+        kit.c.bg_accent = rgb(p.accent);
+        kit.c.layer_03 = rgb(p.border);
+        kit.c.knob = rgb(p.foreground);
+
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("App zoom")
+                            .font(font_ui(13.0, 600.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(
+                        text(value_label.clone())
+                            .font(font_ui(12.5, 600.0))
+                            .color(rgb(p.foreground)),
+                    ),
+            )
+            .child(
+                rune_kit::Slider::new("settings/app-zoom", percent)
+                    .range(crate::zoom::MIN * 100.0..=crate::zoom::MAX * 100.0)
+                    .step(1.0)
+                    .fill()
+                    .label("App zoom")
+                    .hide_label()
+                    .value_text(value_label)
+                    .on_change_tx(|s: &mut RustZone, percent, done, tx| {
+                        // Keep the slider's layout stable until the pointer is released.
+                        s.zoom_slider_draft = (!done).then_some(percent);
+                        if done {
+                            s.ui_zoom = crate::zoom::UiZoom::new(percent / 100.0);
+                            s.save_ui_zoom();
+                            tx.instant();
+                        }
+                    })
+                    .on_cancel(|s: &mut RustZone| s.zoom_slider_draft = None)
+                    .build(&kit),
+            )
+    }
+
     pub fn settings_modal(&self, is_mobile: bool) -> El {
         let p = palette();
         let tab = self.settings_tab;
@@ -705,6 +757,8 @@ impl RustZone {
                     .w_full()
                     .padding(20.0)
                     .gap(16.0)
+                    .child(self.zoom_setting())
+                    .child(h_divider())
                     .child(
                         col()
                             .w_full()
@@ -1191,7 +1245,8 @@ impl RustZone {
             .key("modal/settings-card")
             .w_full()
             .max_w(660.0)
-            .h(540.0)
+            .h_full()
+            .max_h(540.0)
             .radius(r_lg())
             .continuous_corners()
             .clip_rounded(r_lg())
