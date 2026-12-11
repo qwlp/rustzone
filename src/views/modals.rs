@@ -281,9 +281,22 @@ impl RustZone {
                             .color(rgb(p.foreground)),
                     )
                     .child(
-                        text(value_label.clone())
-                            .font(font_ui(12.5, 600.0))
-                            .color(rgb(p.foreground)),
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(value_label.clone())
+                                    .font(font_ui(12.5, 600.0))
+                                    .color(rgb(p.foreground)),
+                            )
+                            .child(
+                                icon_button(
+                                    "settings/zoom-reset",
+                                    "refresh",
+                                    "Reset app zoom to 100%",
+                                )
+                                .on_press_tx(|s: &mut RustZone, tx| s.set_settings_zoom(1.0, tx)),
+                            ),
                     ),
             )
             .child(
@@ -296,16 +309,22 @@ impl RustZone {
                     .value_text(value_label)
                     .on_change_tx(|s: &mut RustZone, percent, done, tx| {
                         // Keep the slider's layout stable until the pointer is released.
-                        s.zoom_slider_draft = (!done).then_some(percent);
                         if done {
-                            s.ui_zoom = crate::zoom::UiZoom::new(percent / 100.0);
-                            s.save_ui_zoom();
-                            tx.instant();
+                            s.set_settings_zoom(percent / 100.0, tx);
+                        } else {
+                            s.zoom_slider_draft = Some(percent);
                         }
                     })
                     .on_cancel(|s: &mut RustZone| s.zoom_slider_draft = None)
                     .build(&kit),
             )
+    }
+
+    fn set_settings_zoom(&mut self, scale: f32, tx: &mut rune::Tx) {
+        self.zoom_slider_draft = None;
+        self.ui_zoom = crate::zoom::UiZoom::new(scale);
+        self.save_ui_zoom();
+        tx.instant();
     }
 
     pub fn settings_modal(&self, is_mobile: bool) -> El {
