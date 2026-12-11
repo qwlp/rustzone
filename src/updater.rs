@@ -8,8 +8,8 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELEASES_API_URL: &str = "https://api.github.com/repos/qwlp/rustzone/releases/latest";
-pub const RELEASES_PAGE_URL: &str = "https://github.com/qwlp/rustzone/releases/latest";
+const RELEASES_API_URL: &str = "https://api.github.com/repos/qwlsp/rustzone/releases/latest";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/qwlsp/rustzone/releases/latest";
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,10 +1,10 @@
 [package]
 name = "rustzone"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 description = "A native Rune student client for DMU LearningZone"
 license = "MIT"
-repository = "https://github.com/qwlp/rustzone"
+repository = "https://github.com/qwlsp/rustzone"
 
 [lib]
 name = "rustzone"
