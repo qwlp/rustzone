@@ -8,6 +8,7 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PACKAGE_UPDATE_MESSAGE: &str = "Updates are managed by your package provider.";
 const RELEASES_API_URL: &str = "https://api.github.com/repos/qwlsp/rustzone/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/qwlsp/rustzone/releases/latest";
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
@@ -114,8 +115,29 @@ fn http_agent(timeout_secs: u64) -> ureq::Agent {
         .into()
 }
 
+pub fn updates_managed_by_package() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::{
+            Foundation::APPMODEL_ERROR_NO_PACKAGE,
+            Storage::Packaging::Appx::GetCurrentPackageFullName,
+        };
+
+        let mut length = 0;
+        // A null buffer queries the required length. Allow the installer only for
+        // a process that Windows explicitly reports as having no package identity.
+        let status = unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) };
+        status != APPMODEL_ERROR_NO_PACKAGE
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Queries GitHub Releases for a newer version of RustZone and selects the matching platform asset.
 pub fn check_for_update() -> Result<UpdateCheckResult> {
+    ensure!(!updates_managed_by_package(), "{PACKAGE_UPDATE_MESSAGE}");
     let agent = http_agent(10);
     let mut resp = agent
         .get(RELEASES_API_URL)
@@ -260,6 +282,9 @@ pub fn download_and_install_with_progress(
 ) -> Result<InstallOutcome> {
     #[cfg(target_os = "windows")]
     {
+        if updates_managed_by_package() {
+            return Ok(InstallOutcome::ManualAction(PACKAGE_UPDATE_MESSAGE.into()));
+        }
         install_windows(info, on_progress)
     }
 

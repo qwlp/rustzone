@@ -1068,16 +1068,19 @@ impl RustZone {
                                 }),
                             ),
                     )
-                    .child(
-                        col()
+                    .child({
+                        let card = col()
                             .w_full()
                             .px(14.0)
                             .py(12.0)
                             .gap(10.0)
                             .radius(r_md())
                             .fill(rgb(p.background))
-                            .border(1.0, divider_subtle())
-                            .child({
+                            .border(1.0, divider_subtle());
+                        if crate::updater::updates_managed_by_package() {
+                            card.child(caption(crate::updater::PACKAGE_UPDATE_MESSAGE))
+                        } else {
+                            card.child({
                                 let update_info = row()
                                     .items_center()
                                     .gap(10.0)
@@ -1186,8 +1189,9 @@ impl RustZone {
                                         )
                                         .on_press(|s: &mut RustZone| s.toggle_auto_update_check()),
                                     ),
-                            ),
-                    )
+                            )
+                        }
+                    })
             }
         };
 

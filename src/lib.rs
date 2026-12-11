@@ -1068,7 +1068,7 @@ impl RustZone {
     }
 
     pub fn check_for_updates(&mut self, manual: bool) {
-        if self.update_checking || self.update_installing {
+        if updater::updates_managed_by_package() || self.update_checking || self.update_installing {
             return;
         }
         self.update_checking = true;

@@ -142,6 +142,17 @@ jobs:
             target/release/RustZone-*-x86_64-setup.exe
             target/release/RustZone-*-x86_64-portable.zip
 
+      - name: Package Microsoft Store MSIX
+        shell: pwsh
+        run: ./packaging/msix/package.ps1
+
+      - name: Upload Microsoft Store MSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustzone-microsoft-store-x86_64
+          path: target/release/RustZone-*-x86_64.msix
+          if-no-files-found: error
+
   android:
     name: Android (arm64-v8a + x86_64)
     runs-on: ubuntu-latest
@@ -188,6 +199,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: '!rustzone-microsoft-store-x86_64'
           path: dist
           merge-multiple: true
 

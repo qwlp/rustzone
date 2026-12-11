@@ -44,6 +44,26 @@ presentation. Background loading is reported separately.
   cd packaging && makepkg -si
   ```
 
+### Microsoft Store MSIX
+
+Run the **CI** workflow and download the `rustzone-microsoft-store-x86_64`
+artifact from the Windows job. The manifest uses RustZone's registered
+[Partner Center](https://partner.microsoft.com/dashboard) product identity.
+
+To build the same package locally on Windows x64 with the Windows SDK installed:
+
+```powershell
+cargo build --release --locked
+./packaging/msix/package.ps1
+```
+
+The script writes an unsigned MSIX to `target/release` and maps Cargo's version to
+`major.minor.patch.0`. Upload the MSIX in Partner Center. Microsoft signs the
+published package, and packaged installs receive updates through their package
+provider. For certification, include a privacy policy URL and give reviewers
+working test access to LearningZone in the certification notes. Explain
+`runFullTrust` as required to run the native Windows executable.
+
 ### Debug lecturer UI preview
 
 ```sh
