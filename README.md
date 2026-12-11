@@ -1,12 +1,15 @@
 # RustZone
 
-A native Rust/GPUI student client for DMU LearningZone. All course cards,
+A native DMU LearningZone client for students and lecturers, built in Rust with
+the Rune UI toolkit. All course cards,
 thumbnails, modules, resources, deadlines, announcements, activity feeds,
 assignments, and grades come from your signed-in LearningZone account. Normal operation uses no sample data. A debug-only lecturer UI preview is described below.
 
 The interface follows the active Omarchy palette, system monospace and prose
 fonts, and Hyprland corner radius, with a built-in Settings modal for theme
-overrides, UI font scaling (20 px by default), notification toggles, and storage management. It
+overrides, font sizing, notification toggles, and storage management.
+**Settings → Appearance → App zoom** scales the entire interface from 50% to
+250% and includes a reset to 100%. RustZone
 watches Omarchy's theme file for live updates without spawning idle background
 processes or modifying desktop configuration.
 
@@ -35,8 +38,8 @@ presentation. Background loading is reported separately.
 
 - `bin/install` builds and installs the binary, icon and **LearningZone**
   launcher entry under `~/.local`.
-- On Arch Linux / Omarchy, you can also install via the included
-  `packaging/PKGBUILD`:
+- On Arch Linux / Omarchy, install the prebuilt [`rustzone-bin`](https://aur.archlinux.org/packages/rustzone-bin)
+  package from the AUR, or build from the included `packaging/PKGBUILD`:
   ```sh
   cd packaging && makepkg -si
   ```
@@ -229,11 +232,7 @@ bin/run --course COURSE_ID --benchmark-frames
 bin/run --course COURSE_ID --page TOPIC_ID --scroll-check
 ```
 
-## Dependency Compatibility
-
-`vendor/xattr` preserves xattr 0.2.3 and its upstream licenses with a small Linux
-compatibility patch: use `ENODATA` instead of the removed libc `ENOATTR` alias.
-GPUI 0.2.2 depends on this version through `zed-async-tar`.
+## Lecturer Attachments
 
 Lecturer feedback supports file attachments through the paperclip control.
 Selected files upload when saving or publishing feedback. Draft feedback stays
