@@ -712,7 +712,11 @@ const CHROMIUM_EXIT_PROFILE_IN_USE: i32 = 21;
 
 enum MonitorResult {
     Outcome(LoginOutcome),
-    ProfileInUse,
+    RetryableStartupExit(std::process::ExitStatus),
+}
+
+fn should_retry_browser_startup(exit_code: Option<i32>, windows: bool) -> bool {
+    exit_code == Some(CHROMIUM_EXIT_PROFILE_IN_USE) || (windows && exit_code == Some(0))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -858,14 +862,15 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
             false,
         )? {
             MonitorResult::Outcome(outcome) => Ok(outcome),
-            MonitorResult::ProfileInUse => {
+            MonitorResult::RetryableStartupExit(status) => {
                 if silent {
                     return Ok(LoginOutcome::NeedsInteractive(
-                        "auth profile is in use by another browser process".into(),
+                        format!("headless browser exited during startup ({status})"),
                     ));
                 }
-                // Fallback to an isolated per-attempt profile when another browser process
-                // (e.g. Windows Edge Startup Boost) still holds `auth-profile\lockfile`.
+                // On Windows, Chromium can hand off the launch to an existing browser
+                // for this profile and exit successfully, leaving our debug port unopened.
+                // An isolated profile also avoids an explicit profile-in-use error.
                 let nonce = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis())
@@ -882,8 +887,8 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
                     true,
                 )? {
                     MonitorResult::Outcome(outcome) => Ok(outcome),
-                    MonitorResult::ProfileInUse => {
-                        bail!("Sign-in window closed before login completed (exit code: 21).")
+                    MonitorResult::RetryableStartupExit(status) => {
+                        bail!("The sign-in browser exited before connecting, even with a temporary profile ({status}).")
                     }
                 }
             }
@@ -996,8 +1001,8 @@ fn monitor_cdp_for_cookies(
     let start = Instant::now();
     let ws_url = loop {
         if let Some(status) = child.try_wait()? {
-            if status.code() == Some(CHROMIUM_EXIT_PROFILE_IN_USE) {
-                return Ok(MonitorResult::ProfileInUse);
+            if should_retry_browser_startup(status.code(), cfg!(target_os = "windows")) {
+                return Ok(MonitorResult::RetryableStartupExit(status));
             }
             if silent {
                 return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
@@ -1749,6 +1754,17 @@ impl CdpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_clean_browser_startup_exit_only_on_windows() {
+        assert!(should_retry_browser_startup(Some(0), true));
+        assert!(!should_retry_browser_startup(Some(0), false));
+        for windows in [true, false] {
+            assert!(should_retry_browser_startup(Some(21), windows));
+            assert!(!should_retry_browser_startup(Some(1), windows));
+            assert!(!should_retry_browser_startup(None, windows));
+        }
+    }
 
     #[test]
     fn filters_and_formats_learningzone_cookies() {

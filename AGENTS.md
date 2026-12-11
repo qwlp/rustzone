@@ -1,3 +1,3 @@
 # Repository instructions
 
-After making updates to the app, run `bin/install` before reporting the work as complete so the installed app includes the latest changes. Building alone is not sufficient. If installation fails or requires approval, report that clearly.
+RustZone is installed through the AUR. Do not run `bin/install` or reinstall the app after making changes. Use `cargo run` from the repository root to launch the development build when needed.
