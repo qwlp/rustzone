@@ -16,7 +16,7 @@ static PDF_IMAGE_CACHE: OnceLock<ImageCache> = OnceLock::new();
 
 /// Raw pixels show immediately; filtered mip levels replace them asynchronously.
 /// Pixels' live source wakes the windows displaying the page when mips are ready.
-fn pdf_pixels(width: u32, height: u32, rgba: Vec<u8>) -> Pixels {
+fn pdf_pixels(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Pixels {
     let bytes: Arc<[u8]> = rgba.into();
     let pixels = Pixels::from_shared(width, height, Arc::clone(&bytes));
     PDF_IMAGE_CACHE
@@ -32,9 +32,9 @@ pub const MAX_CACHED_PREVIEW_PAGES: usize = 16;
 #[cfg(not(target_os = "android"))]
 pub const MAX_CACHED_PREVIEW_PAGES: usize = 32;
 pub const MAX_CACHED_PREVIEW_BYTES: usize = if cfg!(target_os = "android") {
-    128 * 1024 * 1024
+    64 * 1024 * 1024
 } else {
-    384 * 1024 * 1024
+    192 * 1024 * 1024
 };
 
 pub fn preview_display_scale(display_scale: f32) -> f32 {
@@ -62,7 +62,14 @@ pub fn preview_target_width_px(viewport_w: f32, zoom: f32, display_scale: f32) -
     let density = preview_display_scale(display_scale);
     (preview_page_width(viewport_w, zoom, density) * density)
         .round()
-        .clamp(1.0, 8190.0)
+        .clamp(
+            1.0,
+            if cfg!(target_os = "android") {
+                2400.
+            } else {
+                8190.
+            },
+        )
 }
 
 pub fn preview_resolution_changed(rendered_width: f32, target_width: f32) -> bool {
@@ -76,7 +83,7 @@ fn bounded_raster_width(target: f32, aspect: f32) -> f32 {
     let max_side = 8190.0;
     let aspect = aspect.max(0.01);
     let max_pixels: f32 = if cfg!(target_os = "android") {
-        12_000_000.0
+        5_000_000.0
     } else {
         24_000_000.0
     };
@@ -116,9 +123,8 @@ pub fn compute_page_indicator(
     let visible_doc_h = (viewport_h - bottom_pad.max(0.0)).max(0.0);
     let probe_y = (offset_y.max(0.0) + frac * visible_doc_h).min((doc_h - 0.5).max(0.0));
     page_bottoms
-        .iter()
-        .position(|&b| probe_y < b)
-        .unwrap_or(total_pages - 1)
+        .partition_point(|&b| b <= probe_y)
+        .min(total_pages - 1)
 }
 
 /// Returns `(visible_range, desired_range)` as half-open page index ranges `[start, end)`.
@@ -134,13 +140,11 @@ pub fn compute_visible_and_desired_range(
     let top_y = offset_y.max(0.0);
     let bot_y = top_y + viewport_h.max(400.0);
     let first_vis = page_bottoms
-        .iter()
-        .position(|&b| top_y < b)
-        .unwrap_or(total_pages - 1);
+        .partition_point(|&b| b <= top_y)
+        .min(total_pages - 1);
     let last_vis = page_bottoms
-        .iter()
-        .position(|&b| bot_y < b)
-        .unwrap_or(total_pages - 1);
+        .partition_point(|&b| b <= bot_y)
+        .min(total_pages - 1);
     let vis_end = (last_vis + 1).min(total_pages);
     let want_start = first_vis.saturating_sub(1);
     let want_end = (last_vis + 3).min(total_pages);
@@ -197,10 +201,10 @@ impl PdfPageLayout {
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| {
-                let da = ((a.x0 + a.x1) * 0.5 - nx).powi(2)
-                    + (((a.y0 + a.y1) * 0.5 - ny) * 3.0).powi(2);
-                let db = ((b.x0 + b.x1) * 0.5 - nx).powi(2)
-                    + (((b.y0 + b.y1) * 0.5 - ny) * 3.0).powi(2);
+                let da =
+                    ((a.x0 + a.x1) * 0.5 - nx).powi(2) + (((a.y0 + a.y1) * 0.5 - ny) * 3.0).powi(2);
+                let db =
+                    ((b.x0 + b.x1) * 0.5 - nx).powi(2) + (((b.y0 + b.y1) * 0.5 - ny) * 3.0).powi(2);
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|(ix, _)| ix)
@@ -285,11 +289,17 @@ impl PdfPageLayout {
     }
 }
 
+pub mod archive;
+pub(crate) mod listing;
+pub mod media;
+
 pub fn is_previewable(kind: &str) -> bool {
-    matches!(
-        kind,
-        "PDF" | "DOCX" | "DOC" | "PPTX" | "PPT" | "XLSX" | "XLS" | "ODT" | "ODS" | "RTF"
-    )
+    media::supported(kind)
+        || listing::supports(kind)
+        || matches!(
+            kind,
+            "PDF" | "DOCX" | "DOC" | "PPTX" | "PPT" | "XLSX" | "XLS" | "ODT" | "ODS" | "RTF"
+        )
 }
 
 pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
@@ -325,6 +335,12 @@ pub enum PageDocument {
 
 impl PageSource {
     pub fn open(&self) -> Result<PageDocument> {
+        if !matches!(self, Self::Pdf(_)) {
+            static SCAN: std::sync::Once = std::sync::Once::new();
+            SCAN.call_once(|| {
+                deckcraft_fonts::FontDb::global().scan_in_background();
+            });
+        }
         let deck = match self {
             Self::Pdf(path) => return Ok(PageDocument::Pdf(path.clone())),
             Self::Pptx(path) => deckcraft_pptx::import(&fs::read(path)?)
@@ -337,6 +353,22 @@ impl PageSource {
 }
 
 impl PageDocument {
+    #[cfg(not(target_os = "android"))]
+    pub fn inline_page_count(&self) -> Result<usize> {
+        match self {
+            Self::Pdf(path) => {
+                init_pdf_worker()?;
+                Ok(MuDocument::open(path.as_path())?.page_count()?.max(0) as usize)
+            }
+            Self::Slides(slides) => Ok(slides.len()),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn inline_page_count(&self) -> Result<usize> {
+        self.aspects().map(|(count, _)| count)
+    }
+
     pub fn aspects(&self) -> Result<(usize, Vec<f32>)> {
         match self {
             Self::Pdf(path) => inspect_pdf_aspects(path),
@@ -347,7 +379,7 @@ impl PageDocument {
     // Text mode needs every page. Only the full reader requests this after first paint.
     pub fn layouts(&self, active: impl Fn() -> bool) -> Result<Vec<PdfPageLayout>> {
         match self {
-            Self::Pdf(path) => inspect_pdf_layouts(path).map(|(_, layouts)| layouts),
+            Self::Pdf(path) => inspect_pdf_layouts(path, active).map(|(_, layouts)| layouts),
             Self::Slides(s) => (0..s.len())
                 .map(|i| {
                     anyhow::ensure!(active(), "Preview closed");
@@ -443,6 +475,7 @@ pub fn prepare_pages(
     let path_lock = {
         let map = CONVERSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
         Arc::clone(
             guard
                 .entry(converted_pdf.clone())
@@ -454,7 +487,9 @@ pub fn prepare_pages(
         return Ok(PageSource::Pdf(converted_pdf));
     }
 
-    let pdf_bytes = {
+    let pdf_bytes = if listing::supports(kind) {
+        listing::render(source, kind)?
+    } else {
         let bytes =
             fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
         convert_document_to_pdf_bytes(&bytes, kind)?
@@ -474,18 +509,32 @@ pub fn prepare_pages(
     Ok(PageSource::Pdf(converted_pdf))
 }
 
+// PDF tasks run on dedicated threads. Each owns its native store, so closing
+// the reader and stopping its worker also releases cached fonts and images.
+#[cfg(not(target_os = "android"))]
+fn init_pdf_worker() -> Result<()> {
+    thread_local! { static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if !READY.get() {
+        mupdf::context::init_thread_context(Some(32 * 1024 * 1024))?;
+        READY.set(true);
+    }
+    Ok(())
+}
+
 /// Fast aspect-ratio-only inspection for inline thumbnails/previews (skips word/link extraction).
 #[cfg(not(target_os = "android"))]
 pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
-    let path_str = pdf_path.to_string_lossy();
-    let doc = MuDocument::open(&*path_str)
-        .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+    init_pdf_worker()?;
+    let doc =
+        MuDocument::open(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
     let total = doc
         .page_count()
         .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
         .max(0) as usize;
+    // Large documents receive exact bounds from background layout and
+    // completed rasters. Only sample cover and body before first paint.
     let mut aspects = Vec::with_capacity(total);
-    for ix in 0..total {
+    for ix in 0..if total > 6 { 2 } else { total } {
         let aspect = doc
             .load_page(ix as i32)
             .ok()
@@ -494,6 +543,7 @@ pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
             .unwrap_or(1.414);
         aspects.push(aspect);
     }
+    aspects.resize(total, aspects.last().copied().unwrap_or(1.414));
     Ok((total, aspects))
 }
 
@@ -511,17 +561,21 @@ pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
 /// using bundled MuPDF on desktop or Android's native `PdfRenderer` on Android.
 /// For very large PDFs (>100 pages), skips eager word extraction beyond page 100 to bound RAM.
 #[cfg(not(target_os = "android"))]
-pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>)> {
+fn inspect_pdf_layouts(
+    pdf_path: &Path,
+    active: impl Fn() -> bool,
+) -> Result<(usize, Vec<PdfPageLayout>)> {
     const MAX_EAGER_TEXT_PAGES: usize = 100;
-    let path_str = pdf_path.to_string_lossy();
-    let doc = MuDocument::open(&*path_str)
-        .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+    init_pdf_worker()?;
+    let doc =
+        MuDocument::open(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
     let total = doc
         .page_count()
         .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
         .max(0) as usize;
     let mut layouts = Vec::with_capacity(total);
     for ix in 0..total {
+        anyhow::ensure!(active(), "Preview closed");
         let Ok(page) = doc.load_page(ix as i32) else {
             layouts.push(PdfPageLayout {
                 aspect: 1.414,
@@ -613,8 +667,11 @@ pub fn render_page_to_gpu_image(
         .map_err(|e| anyhow::anyhow!("MuPDF to_pixmap failed: {e}"))?;
     let width = pixmap.width().max(1);
     let height = pixmap.height().max(1);
-    let rgba = pixmap.samples().to_vec();
-    Ok((pdf_pixels(width, height, rgba), (height as f32 / width as f32).clamp(0.35, 2.5)))
+    let rgba = pixmap.samples();
+    Ok((
+        pdf_pixels(width, height, rgba),
+        (height as f32 / width as f32).clamp(0.35, 2.5),
+    ))
 }
 
 /// Opens a PDF with MuPDF and streams rendered GPU `Pixels` for the requested page indices.
@@ -630,34 +687,49 @@ pub fn stream_pdf_page_indices(
     if page_indices.is_empty() || !should_continue() {
         return Ok(());
     }
-    let path_str = pdf_path.to_string_lossy();
-    let doc = MuDocument::open(&*path_str)
-        .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
-    let total = doc
-        .page_count()
-        .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
-        .max(0) as usize;
-    for &ix in page_indices {
-        if !should_continue() {
-            break;
-        }
-        if ix >= total {
-            continue;
-        }
-        if let Ok((img, aspect)) = render_page_to_gpu_image(&doc, ix, target_width_px)
-            && !on_page(ix, img, aspect)
-        {
-            break;
-        }
+    // Initialize the context first so the thread-local document drops before it.
+    init_pdf_worker()?;
+    thread_local! {
+        static OPEN: std::cell::RefCell<Option<(PathBuf,MuDocument)>>=const {std::cell::RefCell::new(None)};
     }
-    Ok(())
+    OPEN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|(path, _)| path != pdf_path) {
+            let doc = MuDocument::open(pdf_path)
+                .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+            *slot = Some((pdf_path.to_owned(), doc));
+        }
+        let (_, doc) = slot.as_ref().unwrap();
+        let total = doc
+            .page_count()
+            .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
+            .max(0) as usize;
+        for &ix in page_indices {
+            if !should_continue() {
+                break;
+            }
+            if ix >= total {
+                continue;
+            }
+            if let Ok((img, aspect)) = render_page_to_gpu_image(doc, ix, target_width_px)
+                && !on_page(ix, img, aspect)
+            {
+                break;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.
 #[cfg(target_os = "android")]
-pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>)> {
+fn inspect_pdf_layouts(
+    pdf_path: &Path,
+    active: impl Fn() -> bool,
+) -> Result<(usize, Vec<PdfPageLayout>)> {
     let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
     let total = aspects.len();
+    anyhow::ensure!(active(), "Preview closed");
     let layouts = aspects
         .into_iter()
         .map(|aspect| PdfPageLayout {
@@ -683,24 +755,20 @@ pub fn stream_pdf_page_indices(
     if page_indices.is_empty() || !should_continue() {
         return Ok(());
     }
-    let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
     for &ix in page_indices {
         if !should_continue() {
             break;
         }
-        let width_px = bounded_raster_width(
-            target_width_px,
-            aspects.get(ix).copied().unwrap_or(1.414),
-        ) as u32;
-        let rendered = crate::android_bridge::pdf_render_page(pdf_path, ix, width_px).or_else(
-            |_| {
+        // Kotlin applies the pixel limit using the actual open page dimensions.
+        let width_px = target_width_px.clamp(128., 2400.) as u32;
+        let rendered =
+            crate::android_bridge::pdf_render_page(pdf_path, ix, width_px).or_else(|_| {
                 if !should_continue() {
                     return Err(anyhow::anyhow!("cancelled"));
                 }
                 let fallback_w = (width_px / 2).max(512);
                 crate::android_bridge::pdf_render_page(pdf_path, ix, fallback_w)
-            },
-        );
+            });
         if let Ok((w, h, rgba)) = rendered {
             let aspect = (h.max(1) as f32 / w.max(1) as f32).clamp(0.35, 2.5);
             let img = pdf_pixels(w, h, rgba);
@@ -722,7 +790,10 @@ mod tests {
         assert_eq!(pixels.size(), (256, 256));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while pixels.with_rgba(|_, _, _| ()).is_some() {
-            assert!(std::time::Instant::now() < deadline, "PDF mipmaps did not finish");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PDF mipmaps did not finish"
+            );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(pixels.size(), (256, 256));
@@ -739,7 +810,11 @@ mod tests {
         assert_eq!(preview_target_width_px(2552.0, 0.25, 1.0), 638.0);
         for aspect in [0.5, 1.414, 4.0, 20.0] {
             let width = bounded_raster_width(8192.0, aspect);
-            let max_pixels = if cfg!(target_os = "android") { 12_000_000.0 } else { 24_000_000.0 };
+            let max_pixels = if cfg!(target_os = "android") {
+                5_000_000.0
+            } else {
+                24_000_000.0
+            };
             assert!(width <= 8192.0 && width * aspect <= 8192.0);
             assert!(width * width * aspect <= max_pixels);
         }
@@ -764,10 +839,14 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn pdf_raster_honors_high_resolution_beyond_the_old_point_scale_cap() {
-        let pdf = convert_document_to_pdf_bytes(br"{\rtf1\ansi Sharp small text at high DPI}", "RTF").unwrap();
-        let path = std::env::temp_dir().join(format!("rustzone-dpi-test-{}.pdf", std::process::id()));
+        let pdf =
+            convert_document_to_pdf_bytes(br"{\rtf1\ansi Sharp small text at high DPI}", "RTF")
+                .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("rustzone-dpi-test-{}.pdf", std::process::id()));
         fs::write(&path, pdf).unwrap();
-        let doc = MuDocument::open(path.to_str().unwrap()).unwrap();
+        init_pdf_worker().unwrap();
+        let doc = MuDocument::open(path.as_path()).unwrap();
         let (small, _) = render_page_to_gpu_image(&doc, 0, 638.0).unwrap();
         let (normal, _) = render_page_to_gpu_image(&doc, 0, 1200.0).unwrap();
         let (hidpi, _) = render_page_to_gpu_image(&doc, 0, 3600.0).unwrap();
@@ -784,7 +863,7 @@ mod tests {
         assert!(is_previewable("PDF"));
         assert!(is_previewable("PPTX"));
         assert!(is_previewable("DOCX"));
-        assert!(!is_previewable("ZIP"));
+        assert!(is_previewable("ZIP"));
         assert!(!is_previewable("HTML"));
 
         let layout = PdfPageLayout {
@@ -834,9 +913,35 @@ mod tests {
         let pdf_bytes = convert_document_to_pdf_bytes(rtf, "RTF").unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-"));
 
-        let tmp = std::env::temp_dir().join(format!("rustzone-rtf-test-{}.pdf", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("rustzone-rtf-test-{}.pdf", std::process::id()));
         fs::write(&tmp, &pdf_bytes).unwrap();
-        let (pages, layouts) = inspect_pdf_layouts(&tmp).unwrap();
+        assert!(inspect_pdf_layouts(&tmp, || false).is_err());
+        let (pages, layouts) = inspect_pdf_layouts(&tmp, || true).unwrap();
+        #[cfg(not(target_os = "android"))]
+        for _ in 0..3 {
+            let path = tmp.clone();
+            std::thread::spawn(move || {
+                for width in [96.0, 144.0] {
+                    let mut count = 0;
+                    stream_pdf_page_indices(
+                        &path,
+                        &[0],
+                        width,
+                        || true,
+                        |_, pixels, _| {
+                            assert_eq!(pixels.size().0, width as u32);
+                            count += 1;
+                            true
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(count, 1);
+                }
+            })
+            .join()
+            .unwrap();
+        }
         let _ = fs::remove_file(&tmp);
 
         assert_eq!(pages, 1);

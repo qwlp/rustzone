@@ -132,10 +132,7 @@ impl Client {
         let total = head.len() as u64 + length + tail.len() as u64;
         let mut body = Cursor::new(head).chain(file).chain(Cursor::new(tail));
         let token = self.oauth_token()?;
-        let xsrf: serde_json::Value = self.json("/d2l/lp/auth/xsrf-tokens")?;
-        let csrf = xsrf["referrerToken"]
-            .as_str()
-            .context("Missing CSRF token")?;
+        let csrf = self.csrf_token()?;
         let response = self
             .agent
             .post(format!(
@@ -144,15 +141,24 @@ impl Client {
             ))
             .header("Authorization", &format!("Bearer {token}"))
             .header("Cookie", &self.cookie)
-            .header("X-Csrf-Token", csrf)
-            .header("Origin", BASE)
+            .header("X-Csrf-Token", csrf.as_str())
+            .header("Origin", crate::instance::origin())
             .header("Referer", &format!("{BASE}/d2l/home/{course}"))
             .header(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .header("Content-Length", &total.to_string())
+            .config()
+            .timeout_global(None)
+            .timeout_resolve(Some(std::time::Duration::from_secs(45)))
+            .timeout_connect(Some(std::time::Duration::from_secs(45)))
+            .timeout_per_write(Some(std::time::Duration::from_secs(45)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(90)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(45)))
+            .build()
             .send(ureq::SendBody::from_reader(&mut body))?;
+        self.check_session_status(response.status().as_u16(), &csrf);
         ensure!(
             response.status().is_success(),
             "LearningZone rejected an announcement attachment (HTTP {})",

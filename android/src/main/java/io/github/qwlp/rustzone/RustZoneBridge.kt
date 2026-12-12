@@ -171,7 +171,10 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
     }
 
+    fun closePdf() = PdfRendererHelper.close()
+
     companion object {
+        @JvmStatic external fun nativeTrimMemory()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"
         private val nextNotificationId = AtomicInteger(1000)
 

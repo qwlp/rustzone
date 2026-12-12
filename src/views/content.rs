@@ -11,19 +11,16 @@ use crate::{
     },
     views::topic_icon_and_color,
 };
-use rune::{Color, Cursor, El, ScrollPos, SurfaceFit, col, el, row, text};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text};
+use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Clone)]
-pub enum Entry {
-    Module(Module),
+pub enum Entry<'a> {
+    Module(&'a Module),
     Topic(Arc<Topic>),
 }
 
-impl Entry {
+impl Entry<'_> {
     fn title(&self) -> &str {
         match self {
             Entry::Module(m) => &m.title,
@@ -32,14 +29,14 @@ impl Entry {
     }
 }
 
-fn entries_for(toc: &Toc, module_id: Option<u64>, query: &str) -> Vec<Entry> {
+fn entries_for<'a>(toc: &'a Toc, module_id: Option<u64>, query: &str) -> Vec<Entry<'a>> {
     let q = query.trim().to_lowercase();
     let mut out = Vec::new();
     if let Some(id) = module_id {
         if let Some(m) = toc.modules.iter().find_map(|m| m.find(id)) {
             for sub in &m.modules {
                 if q.is_empty() || sub.title.to_lowercase().contains(&q) {
-                    out.push(Entry::Module(sub.clone()));
+                    out.push(Entry::Module(sub));
                 }
             }
             for t in &m.topics {
@@ -51,11 +48,19 @@ fn entries_for(toc: &Toc, module_id: Option<u64>, query: &str) -> Vec<Entry> {
     } else {
         for m in &toc.modules {
             if q.is_empty() || m.title.to_lowercase().contains(&q) {
-                out.push(Entry::Module(m.clone()));
+                out.push(Entry::Module(m));
             }
         }
     }
     out
+}
+
+// Two HiDPI thumbnails fit in 16 MiB including mip levels for ordinary pages.
+// Check dimensions too, since PDFs can contain arbitrarily tall artwork.
+const INLINE_PAGES: usize = 2;
+fn inline_fits(px: &rune::Pixels) -> bool {
+    let (w, h) = px.size();
+    u64::from(w) * u64::from(h) <= 1_500_000
 }
 
 impl RustZone {
@@ -69,7 +74,21 @@ impl RustZone {
     }
 
     pub fn ensure_content_preview_for_selected(&mut self) {
-        if self.clearing_file_cache {
+        if cfg!(target_os = "android")
+            || self
+                .preview_display
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                < 1100.
+        {
+            self.clear_inline_previews();
+            return;
+        }
+        if self.clearing_file_cache
+            || self.course_tab != crate::CourseTab::Content
+            || self.doc_preview.is_some()
+        {
             return;
         }
         let Some(toc) = self.toc.clone() else {
@@ -84,7 +103,9 @@ impl RustZone {
             return;
         }
         let kind = topic.kind();
-        if !preview::is_previewable(&kind) && !office::is_native_office(&kind) {
+        if preview::media::supported(&kind)
+            || (!preview::is_previewable(&kind) && !office::is_native_office(&kind))
+        {
             return;
         }
         let rev = cache::topic_revision(&topic);
@@ -92,6 +113,7 @@ impl RustZone {
         if existing.is_none() && (!topic.file() || self.client.is_none()) {
             return;
         }
+        self.clear_inline_previews();
         self.content_preview_pending.insert(tid);
         self.content_preview_progress.insert(
             tid,
@@ -108,9 +130,12 @@ impl RustZone {
         let client = self.client.clone();
         let cache_limit = self.state.preview_cache_limit_mb;
         let gen_counter = Arc::clone(&self.content_preview_gen);
-        let my_gen = gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        self.spawn_bg(move |tx, waker| {
+        let my_gen = gen_counter.load(Ordering::Relaxed);
+        self.spawn_dedicated(move |tx, waker| {
             let send = |msg: AppMsg| {
+                if gen_counter.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
                 let _ = tx.send_blocking(msg);
                 if let Some(w) = &waker {
                     w();
@@ -168,7 +193,15 @@ impl RustZone {
                 }
             };
 
-            let result = if office::is_native_office(&kind) {
+            let result = if preview::listing::is_source(&kind) {
+                match std::fs::File::open(&local_path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(preview::listing::read_source)
+                {
+                    Ok(source) => ContentPreview::Source(source),
+                    Err(err) => ContentPreview::Error(err.to_string()),
+                }
+            } else if office::is_native_office(&kind) {
                 send_prog(format!("Parsing {} spreadsheet…", kind), None, Some(0.85));
                 match office::parse_office_file(&local_path, tid, &rev, &kind) {
                     Ok(wb) => ContentPreview::Workbook(wb),
@@ -188,9 +221,9 @@ impl RustZone {
                     let source =
                         preview::prepare_pages(&local_path, tid, &rev, &kind, cache_limit)?;
                     let doc = source.open()?;
-                    let (total, aspects) = doc.aspects()?;
+                    let total = doc.inline_page_count()?;
                     let mut pages = Vec::new();
-                    let initial_end = total.min(3);
+                    let initial_end = total.min(INLINE_PAGES);
                     send_prog(
                         format!("Rendering first {} pages…", initial_end.max(1)),
                         Some(format!("0 / {initial_end} pages")),
@@ -206,7 +239,10 @@ impl RustZone {
                             if !active() {
                                 return false;
                             }
-                            pages.push((px, aspects.get(ix).copied().unwrap_or(aspect)));
+                            if ix != pages.len() || !inline_fits(&px) {
+                                return false;
+                            }
+                            pages.push((px, aspect));
                             let done_n = pages.len();
                             let frac = 0.80 + 0.18 * (done_n as f32 / initial_end.max(1) as f32);
                             send_prog(
@@ -220,7 +256,7 @@ impl RustZone {
                     Ok(ContentPreview::Pages {
                         source,
                         pages,
-                        aspects,
+                        first: 0,
                         total,
                         loading_more: false,
                     })
@@ -234,48 +270,51 @@ impl RustZone {
         });
     }
 
-    pub fn load_more_content_preview_pages(&mut self, topic_id: u64) {
+    fn change_inline_pages(&mut self, topic_id: u64, start: usize) {
         let Some(ContentPreview::Pages {
             source,
-            pages,
-            aspects,
             total,
             loading_more,
+            ..
         }) = self.content_previews.get_mut(&topic_id)
         else {
             return;
         };
-        if *loading_more || pages.len() >= *total {
+        if *loading_more || start >= *total {
             return;
         }
         *loading_more = true;
-        let start = pages.len();
-        let end = (start + 4).min(*total);
+        let end = (*total).min(start + INLINE_PAGES);
         let source = source.clone();
-        let aspects = aspects.clone();
         let gen_counter = Arc::clone(&self.content_preview_gen);
         let my_gen = gen_counter.load(Ordering::Relaxed);
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_dedicated(move |tx, waker| {
             let mut batch = Vec::with_capacity(end.saturating_sub(start));
             if let Ok(doc) = source.open() {
                 let _ = doc.stream(
                     &(start..end).collect::<Vec<_>>(),
                     688.0,
                     || gen_counter.load(Ordering::Relaxed) == my_gen,
-                    |ix, px, _aspect| {
+                    |ix, px, aspect| {
                         if gen_counter.load(Ordering::Relaxed) != my_gen {
                             return false;
                         }
-                        let aspect = aspects.get(ix).copied().unwrap_or(1.414);
+                        if ix != start + batch.len() || !inline_fits(&px) {
+                            return false;
+                        }
                         batch.push((px, aspect));
                         true
                     },
                 );
             }
+            if gen_counter.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
             let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
                 topic_id,
                 pages: batch,
-                done: true,
+                generation: my_gen,
+                first: start,
             });
             if let Some(w) = &waker {
                 w();
@@ -612,7 +651,11 @@ impl RustZone {
                                         s.inspector_read = None;
                                         if s.content_preview_pending.contains(&tid) {
                                             s.inspector_read = Some(tid);
-                                        } else if s.content_previews.get(&tid).is_some_and(|p| !matches!(p, ContentPreview::Error(_))) {
+                                        } else if s
+                                            .content_previews
+                                            .get(&tid)
+                                            .is_some_and(|p| !matches!(p, ContentPreview::Error(_)))
+                                        {
                                             s.record_file_read(tid);
                                         }
                                     }
@@ -776,7 +819,7 @@ impl RustZone {
                 let topic_dl = Arc::clone(topic);
                 let title_note = topic.title.clone();
                 let rev = cache::topic_revision(topic);
-                let cached_path = self.downloads.get_existing(tid, &rev);
+                let cached_path = self.downloads.get_recorded(tid, &rev);
                 let note_preview = cache::load_topic_note(course_id, tid);
 
                 let topic_open_page = Arc::clone(topic);
@@ -825,7 +868,7 @@ impl RustZone {
                     )
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
                 );
-                if let Some(path) = cached_path {
+                if let Some(path) = cached_path.map(std::path::Path::to_owned) {
                     icon_tools =
                         icon_tools.child(
                             icon_button("inspector/copy", "copy", "Yank file to clipboard (y)")
@@ -908,11 +951,12 @@ impl RustZone {
                 }
 
                 // Inline PDF / Workbook preview if available
-                let mut scroll_load_threshold: Option<f32> = None;
+
                 if let Some(prev) = self.content_previews.get(&tid) {
                     match prev {
                         ContentPreview::Pages {
                             pages,
+                            first,
                             total,
                             loading_more,
                             ..
@@ -922,22 +966,27 @@ impl RustZone {
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .child(caption(format!(
-                                        "Showing {} of {} pages",
-                                        pages.len(),
-                                        total
-                                    )))
+                                    .child(caption(if pages.is_empty() {
+                                        format!("{total} pages")
+                                    } else {
+                                        format!(
+                                            "Pages {}–{} of {}",
+                                            first + 1,
+                                            first + pages.len(),
+                                            total
+                                        )
+                                    }))
                                     .child(if *loading_more {
                                         caption("Loading more…")
                                     } else {
                                         el()
                                     }),
                             );
-                            let mut pages_total_h = 180.0_f32;
+
                             for (ix, (px, aspect)) in pages.iter().enumerate() {
                                 let w = 344.0;
                                 let h = (w * aspect).clamp(160.0, 620.0);
-                                pages_total_h += h + 10.0;
+                                let ix = ix + first;
                                 let open_t = Arc::clone(&topic_open_page);
                                 pages_col = pages_col.child(
                                     el().key(format!("inline-pdf/{tid}/{ix}"))
@@ -952,48 +1001,43 @@ impl RustZone {
                                         }),
                                 );
                             }
-                            if pages.len() < *total {
-                                if *loading_more {
-                                    let detail =
-                                        format!("{} of {} pages loaded", pages.len(), total);
-                                    let frac = pages.len() as f32 / (*total).max(1) as f32;
-                                    pages_col = pages_col.child(progress_card(
-                                        format!("inline-pdf-more/{tid}"),
-                                        "Loading more pages…",
-                                        Some(&detail),
-                                        Some(frac),
-                                        true,
-                                    ));
-                                } else {
-                                    scroll_load_threshold =
-                                        Some((pages_total_h - 280.0).max(120.0));
-                                    let remaining = total.saturating_sub(pages.len());
-                                    pages_col = pages_col.child(
-                                        row()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(8.0)
-                                            .px(10.0)
-                                            .py(8.0)
-                                            .radius(r_sm())
-                                            .fill(tint(p.foreground, 0x06))
-                                            .border(1.0, divider_subtle())
-                                            .child(caption(format!(
-                                                "Scroll to load {remaining} more {}",
-                                                if remaining == 1 { "page" } else { "pages" }
-                                            )))
-                                            .child(
-                                                button(
-                                                    format!("inline-pdf-load/{tid}"),
-                                                    "Load more",
-                                                )
-                                                .on_press(move |s: &mut RustZone| {
-                                                    s.load_more_content_preview_pages(tid);
-                                                }),
-                                            ),
+                            let next = first + INLINE_PAGES;
+                            let previous = first.saturating_sub(INLINE_PAGES);
+                            if !*loading_more {
+                                let mut actions = row().w_full().items_center().justify_between();
+                                if *first > 0 {
+                                    actions = actions.child(
+                                        button(format!("inline-prev/{tid}"), "Previous").on_press(
+                                            move |s: &mut RustZone| {
+                                                s.change_inline_pages(tid, previous)
+                                            },
+                                        ),
                                     );
                                 }
+                                if next < *total && pages.len() == INLINE_PAGES {
+                                    actions = actions.child(
+                                        button(format!("inline-next/{tid}"), "Next").on_press(
+                                            move |s: &mut RustZone| {
+                                                s.change_inline_pages(tid, next)
+                                            },
+                                        ),
+                                    );
+                                }
+                                pages_col = pages_col.child(actions);
+                            }
+                            if pages.len() < (*total - first).min(INLINE_PAGES) {
+                                pages_col = pages_col.child(caption(
+                                    "Open the full document to see the remaining pages.",
+                                ));
+                            }
+                            if *total > pages.len() {
+                                let open = Arc::clone(&topic_open_page);
+                                pages_col = pages_col.child(
+                                    button(format!("inline-open/{tid}"), "Open full document")
+                                        .on_press(move |s: &mut RustZone| {
+                                            s.open_topic(Arc::clone(&open))
+                                        }),
+                                );
                             }
                             inner = inner.child(pages_col);
                         }
@@ -1006,13 +1050,16 @@ impl RustZone {
                                     .child(caption(format!("{} sheets", sheets.len()))),
                             );
                         }
-                        ContentPreview::Text(t) => {
-                            inner = inner.child(
-                                text(t.as_str())
-                                    .font(font_ui(12.0, 400.0))
-                                    .color(rgb(p.muted))
-                                    .max_lines(14),
-                            );
+                        ContentPreview::Source(source) => {
+                            inner = inner.child(super::preview::source_view(
+                                source,
+                                &topic.title,
+                                &kind,
+                                true,
+                            ));
+                            if source.truncated {
+                                inner = inner.child(caption("Showing the first 512 KiB."));
+                            }
                         }
                         ContentPreview::Error(e) => {
                             inner = inner.child(caption(format!("Preview error: {e}")));
@@ -1042,27 +1089,12 @@ impl RustZone {
                     inner = inner.child(caption("Click Open to view full content."));
                 }
 
-                let mut scroll_col = col()
+                let scroll_col = col()
                     .key("scroll/content-preview")
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
                     .scroll(scroll_spec());
-                if let Some(threshold_y) = scroll_load_threshold {
-                    let tx_msg = self.tx_msg.clone();
-                    let waker = self.waker.clone();
-                    let fired = Arc::new(AtomicBool::new(false));
-                    scroll_col = scroll_col.on_scroll_offset(move |pos: ScrollPos| {
-                        let visible_bottom = pos.offset[1] + pos.viewport[1];
-                        if visible_bottom >= threshold_y && !fired.swap(true, Ordering::Relaxed) {
-                            let _ =
-                                tx_msg.try_send(AppMsg::ContentPreviewLoadMore { topic_id: tid });
-                            if let Some(w) = &waker {
-                                w();
-                            }
-                        }
-                    });
-                }
                 pane = pane.child(scroll_col.child(inner));
             }
         }

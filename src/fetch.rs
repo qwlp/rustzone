@@ -15,6 +15,56 @@ use self::Resource::{Activity, Content, Deadlines, Grades, Image, News};
 
 type Job = (u64, Resource);
 
+// Atomic replacement makes the file modification time the last successful fetch.
+// Only grant freshness to entries which also deserialized successfully.
+impl CachedCourseHydration {
+    pub(super) fn collect_fresh(&mut self) {
+        let dir = cache::cache_dir().join("meta");
+        for (&id, path) in &self.images {
+            if api::cache_fresh(path, 86400) {
+                self.fresh.insert((id, Image));
+            }
+        }
+        let mut mark = |id, kind, name: &str, seconds| {
+            if api::cache_fresh(&dir.join(format!("{name}-{id}.json")), seconds) {
+                self.fresh.insert((id, kind));
+            }
+        };
+        for &id in self.news.keys() {
+            mark(id, News, "news", 600);
+        }
+        for &id in self.deadlines.keys() {
+            mark(id, Deadlines, "deadlines", 600);
+        }
+        for &id in self.grades.keys() {
+            mark(id, Grades, "grades", 1800);
+        }
+        for &id in self.content.keys() {
+            mark(id, Content, "toc", 3600);
+        }
+    }
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+pub(super) struct Pool(async_channel::Sender<Task>);
+impl Pool {
+    pub(super) fn new(size: usize) -> Self {
+        let (tx, rx) = async_channel::unbounded::<Task>();
+        for _ in 0..size {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
+                while let Ok(task) = rx.recv_blocking() {
+                    task();
+                }
+            });
+        }
+        Self(tx)
+    }
+    pub(super) fn submit(&self, task: impl FnOnce() + Send + 'static) {
+        let _ = self.0.try_send(Box::new(task));
+    }
+}
+
 impl Resource {
     fn name(self) -> &'static str {
         match self {
@@ -27,7 +77,12 @@ impl Resource {
         }
     }
 
-    fn fetch(self, client: &Client, course: &Course) -> Option<AppMsg> {
+    fn fetch(
+        self,
+        client: &Client,
+        course: &Course,
+        batch: Option<&api::CalendarBatch>,
+    ) -> Option<AppMsg> {
         let id = course.id;
         Some(match self {
             Activity => {
@@ -38,25 +93,26 @@ impl Resource {
             Image => AppMsg::CourseImage(id, client.image(course).ok()?),
             News => {
                 let news = client.news(id).ok()?;
-                cache::save_news(id, &news);
                 AppMsg::NewsLoaded(id, news)
             }
             Deadlines => {
-                let items = client.deadlines(id);
-                if items.is_empty() {
+                let (items, complete) = client.deadlines_batch(id, batch);
+                // A successful empty result clears removed deadlines and gets
+                // the normal TTL. A partial response must not overwrite a
+                // complete snapshot or mark a failed endpoint fresh on disk.
+                if complete {
+                    cache::save_deadlines(id, &items);
+                } else if items.is_empty() {
                     return None;
                 }
-                cache::save_deadlines(id, &items);
                 AppMsg::DeadlinesLoaded(id, items)
             }
             Grades => {
                 let grades = client.grades(id).ok()?;
-                cache::save_grades(id, &grades);
                 AppMsg::GradesLoaded(id, grades)
             }
             Content => {
                 let toc = client.toc(id).ok()?;
-                cache::save_toc(id, &toc);
                 AppMsg::ContentLoaded(id, Arc::new(toc))
             }
         })
@@ -66,6 +122,10 @@ impl Resource {
 #[derive(Default)]
 pub(super) struct Queue {
     pub listing: bool,
+    pub startup: bool,
+    pub awaiting_cache: bool,
+    calendar: Option<Arc<api::CalendarBatch>>,
+    pub fresh: HashSet<Job>,
     pub refreshing: bool,
     pending: VecDeque<Job>,
     active: Vec<Job>,
@@ -108,7 +168,7 @@ impl Queue {
         // Reserve a separate lane for the feed when background transfers are busy.
         let index = self.pending.iter().position(|(_, kind)| {
             if *kind == Activity {
-                !self.active.iter().any(|j| j.1 == Activity)
+                self.active.iter().filter(|j| j.1 == Activity).count() < 2
             } else {
                 self.active.iter().filter(|j| j.1 != Activity).count() < 3
             }
@@ -134,16 +194,21 @@ impl Queue {
 
 impl RustZone {
     pub(super) fn queue_refresh(&mut self) {
+        let startup = std::mem::take(&mut self.fetches.startup);
         // Populate visible cards across courses before fetching deeper content.
         for kind in [Image, News, Deadlines, Grades, Content] {
-            for c in &self.courses {
+            for c in &self.visible_courses_cache {
+                if startup && self.fetches.fresh.contains(&(c.id, kind)) {
+                    continue;
+                }
                 match kind {
-                    Image if c.image_url.is_empty() || self.images.contains_key(&c.id) => continue,
+                    Image if c.image_url.is_empty() => continue,
                     Grades if c.year().is_none() => continue,
                     _ => self.fetches.enqueue((c.id, kind), false),
                 }
             }
         }
+        self.fetches.fresh.clear();
         self.fetches.prioritize(&self.visible_courses_cache);
         if self.view == View::Course
             && let Some(c) = &self.course
@@ -154,6 +219,14 @@ impl RustZone {
                 .make_contiguous()
                 .sort_by_key(|j| (j.0 != c.id, j.1 != Activity));
         }
+        let ids = self
+            .fetches
+            .pending
+            .iter()
+            .filter(|job| job.1 == Deadlines)
+            .map(|job| job.0)
+            .collect();
+        self.fetches.calendar = Some(Arc::new(api::CalendarBatch::new(ids)));
         self.fetches.refreshing =
             !self.fetches.pending.is_empty() || !self.fetches.active.is_empty();
         self.run_fetches();
@@ -167,6 +240,20 @@ impl RustZone {
             self.fetches.enqueue((id, kind), true);
         }
         self.run_fetches();
+    }
+
+    pub(crate) fn open_notifications(&mut self) {
+        self.notification_limit = 8;
+        self.notification_grades = false;
+        if self.client.is_some() && !self.offline {
+            for c in &self.courses {
+                if c.year().is_some() || self.course.as_ref().is_some_and(|v| v.id == c.id) {
+                    self.fetches.enqueue((c.id, Activity), false);
+                    self.fetches.enqueue((c.id, Grades), false);
+                }
+            }
+            self.run_fetches();
+        }
     }
 
     pub fn fetch_all_grades(&mut self) {
@@ -190,8 +277,19 @@ impl RustZone {
                 continue;
             };
             let client = client.clone();
-            self.spawn_bg(move |tx, waker| {
-                let result = kind.fetch(&client, &course);
+            let tx = self.tx_msg.clone();
+            let waker = self.waker.clone();
+            let batch = if kind == Deadlines {
+                self.fetches.calendar.clone()
+            } else {
+                None
+            };
+            if !self.fetches.pending.iter().any(|job| job.1 == Deadlines) {
+                self.fetches.calendar = None;
+            }
+            static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+            POOL.get_or_init(|| Pool::new(5)).submit(move || {
+                let result = kind.fetch(&client, &course, batch.as_deref());
                 let success = result.is_some();
                 if let Some(msg) = result {
                     let _ = tx.send_blocking(msg);
@@ -252,11 +350,13 @@ mod tests {
         queue.enqueue((4, Activity), true);
         assert_eq!(queue.start(), Some((4, Activity)));
         queue.enqueue((3, Activity), true);
+        assert_eq!(queue.start(), Some((3, Activity)));
+        queue.enqueue((2, Activity), true);
         assert_eq!(queue.start(), None);
         queue.finish((2, News), false);
         assert_eq!(queue.start(), Some((4, News)));
         queue.finish((4, Activity), true);
-        assert_eq!(queue.start(), Some((3, Activity)));
+        assert_eq!(queue.start(), Some((2, Activity)));
     }
 
     #[test]

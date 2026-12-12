@@ -139,7 +139,8 @@ for ABI in "${ABIS[@]}"; do
   export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 
   echo "Building librustzone.so for $ABI ($TARGET, $PROFILE)..."
-  cargo build --lib --locked --target "$TARGET" "${CARGO_PROFILE_ARGS[@]}"
+  cargo rustc --lib --crate-type cdylib --locked --target "$TARGET" "${CARGO_PROFILE_ARGS[@]}" -- \
+    -C link-arg=-Wl,-z,max-page-size=16384
 
   SO_PATH="$ROOT/target/$TARGET/$PROFILE/librustzone.so"
   if [ ! -f "$SO_PATH" ]; then
@@ -152,6 +153,11 @@ for ABI in "${ABIS[@]}"; do
     exit 1
   fi
 
+  # Both ELF segment alignment and the ZIP entry offset must support 16 KiB pages.
+  "$NDK_BIN/llvm-readelf" -lW "$SO_PATH" | awk '
+    $1 == "LOAD" { count++; if ($NF != "0x4000" && $NF != "0x10000") bad=1 }
+    END { exit (!count || bad) }
+  ' || { echo "error: native library is not 16 KiB compatible" >&2; exit 1; }
   mkdir -p "$OUT/apk/lib/$ABI"
   cp "$SO_PATH" "$OUT/apk/lib/$ABI/librustzone.so"
 done
@@ -171,13 +177,15 @@ if ! (unzip -l "$OUT/classes.jar" || true) | grep -q 'kotlin/jvm/internal/Intrin
   exit 1
 fi
 
-"$BUILD_TOOLS/d8" \
+# Keep the entire app and Rune JNI surface, shrink only unused library code.
+# R8 ships inside recent Android SDK build tools.
+java -cp "$BUILD_TOOLS/lib/d8.jar" com.android.tools.r8.R8 \
   --lib "$ANDROID_JAR" \
   --min-api 26 \
+  --pg-conf "$ROOT/android/shrink.pro" \
   --output "$OUT/dex" \
   "$OUT/classes.jar"
 
-# Prepare staged AndroidManifest.xml with version from Cargo.toml
 MANIFEST="$OUT/AndroidManifest.xml"
 sed -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"${VERSION}\"/" \
     -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"${VERSION_CODE}\"/" \
@@ -212,9 +220,10 @@ echo "Packaging APK..."
   -o "$OUT/unaligned.apk"
 
 cp "$OUT/dex"/classes*.dex "$OUT/apk/"
-(cd "$OUT/apk" && zip -q -r "$OUT/unaligned.apk" classes*.dex lib)
+(cd "$OUT/apk" && zip -q "$OUT/unaligned.apk" classes*.dex && zip -q -0 -r "$OUT/unaligned.apk" lib)
 
-"$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
+"$BUILD_TOOLS/zipalign" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT/aligned.apk"
 
 # Sign APK (release keystore if env vars are provided, otherwise debug keystore)
 SIGN_ARGS=()
@@ -267,6 +276,7 @@ fi
 APK="$ROOT/target/android/RustZone-${VERSION}-${ABI_MODE}.apk"
 "$BUILD_TOOLS/apksigner" sign "${SIGN_ARGS[@]}" --out "$APK" "$OUT/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify "$APK"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
 
 echo "Built APK: $APK"
 ls -lh "$APK"

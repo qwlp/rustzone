@@ -322,28 +322,55 @@ impl RustZone {
         };
         let date_panel = self.quiz_calendar();
         let time_panel = self.quiz_time_picker();
-        col().w_full().child(
-            row()
-                .w_full()
-                .gap(14.0)
-                .wrap()
-                .child(self.quiz_setting_dropdown(
-                    "due_date",
-                    "Due date",
-                    "calendar",
-                    &date_label,
-                    date_panel,
-                    true,
-                ))
-                .child(self.quiz_setting_dropdown(
-                    "due_time",
-                    "Time (UTC)",
-                    "clock",
-                    time_label,
-                    time_panel,
-                    !date.is_empty(),
-                )),
-        )
+        col()
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .gap(14.0)
+                    .wrap()
+                    .child(self.quiz_setting_dropdown(
+                        "due_date",
+                        "Due date",
+                        "calendar",
+                        &date_label,
+                        date_panel,
+                        true,
+                    ))
+                    .child(self.quiz_setting_dropdown(
+                        "due_time",
+                        "Time (UTC)",
+                        "clock",
+                        time_label,
+                        time_panel,
+                        !date.is_empty(),
+                    )),
+            )
+            .gap(12.)
+            .child(field(
+                self,
+                Scope::Settings,
+                "start",
+                "Available from (UTC)",
+                "2026-12-01T09:00:00Z",
+                1,
+            ))
+            .child(field(
+                self,
+                Scope::Settings,
+                "end",
+                "Available until (UTC)",
+                "2026-12-31T17:00:00Z",
+                1,
+            ))
+            .child(field(
+                self,
+                Scope::Settings,
+                "grade_item",
+                "Gradebook item ID",
+                "Unlinked",
+                1,
+            ))
     }
 
     fn quiz_settings_panel(&self) -> El {

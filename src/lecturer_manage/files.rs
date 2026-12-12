@@ -1,0 +1,156 @@
+use super::*;
+
+impl RustZone {
+    pub fn download_all_submissions(&self) {
+        let m = &self.lecturer.manage;
+        let (Some(client), Some(folder)) = (self.client.clone(), m.folder.as_ref()) else {
+            return;
+        };
+        let course = self.lecturer.course_id;
+        let id = folder.id;
+        let entries = m.entries.clone();
+        self.spawn_bg(move |tx, waker| {
+            let result = client.save_submissions(course, id, &entries);
+            let _ = tx.send_blocking(crate::AppMsg::Toast(
+                result.unwrap_or_else(|e| format!("Download failed: {e}")),
+            ));
+            if let Some(w) = waker {
+                w()
+            }
+        });
+    }
+}
+
+impl Client {
+    fn save_submissions(
+        &self,
+        course: u64,
+        folder: u64,
+        entries: &[MarkingEntry],
+    ) -> Result<String> {
+        self.require_teaching(course)?;
+        let base = crate::cache::downloads_dir();
+        std::fs::create_dir_all(&base)?;
+        let dir = base.join(format!(
+            "Submissions-{course}-{folder}-{}",
+            crate::api::now_unix_secs()
+        ));
+        std::fs::create_dir(&dir)?;
+        crate::api::private_dir(&dir)?;
+        let (mut saved, mut failed) = (0, 0);
+        for entry in entries {
+            for sub in &entry.submissions {
+                let prefix = format!(
+                    "{}-{}",
+                    crate::cache::sanitize_name(&entry.name, "Student", 60),
+                    sub.id
+                );
+                if !sub.comment_text.is_empty() {
+                    std::fs::write(dir.join(format!("{prefix}-comment.txt")), &sub.comment_text)?;
+                    saved += 1;
+                }
+                for file in &sub.files {
+                    let url = self.submission_file_url(course, folder, sub.id, file.file_id);
+                    let target = dir.join(format!(
+                        "{prefix}-{}-{}",
+                        file.file_id,
+                        crate::cache::sanitize_name(&file.file_name, "file", 100)
+                    ));
+                    if self
+                        .download_url_to_with_progress(&url, &target, 0o600, false, |_, _| {})
+                        .is_ok()
+                    {
+                        saved += 1
+                    } else {
+                        failed += 1
+                    }
+                }
+            }
+        }
+        Ok(format!(
+            "Saved {saved} files to {}. {failed} failed.",
+            dir.display()
+        ))
+    }
+}
+
+impl RustZone {
+    pub fn move_content(&mut self, first: bool) {
+        let m = &self.lecturer.manage;
+        let Some(item) = m
+            .selected
+            .as_ref()
+            .filter(|i| matches!(i.kind, Kind::Lesson | Kind::Module))
+        else {
+            return;
+        };
+        let id = item.id;
+        let position = if first { "first" } else { "last" };
+        self.run_lecturer_management(true, move |client, course| {
+            client.require_teaching(course)?;
+            let path = format!(
+                "/d2l/api/le/{}/{course}/content/order/objectId/{id}?position={position}",
+                client.le
+            );
+            client.author_request(course, "POST", &path, "application/json", vec![])?;
+            Ok(ManageData::ContentAction(format!(
+                "Moved to {position} position."
+            )))
+        });
+    }
+
+    pub fn choose_replacement(&mut self, tx: &mut rune::Tx) {
+        let course = self.lecturer.course_id;
+        let Some(item) = self.lecturer.manage.selected.as_ref() else {
+            return;
+        };
+        let id = item.id;
+        tx.pick_files(
+            rune::FileDialogOptions::default(),
+            move |s: &mut RustZone, res, _| {
+                let Ok(Some(handles)) = res else { return };
+                let m = &mut s.lecturer.manage;
+                if s.lecturer.course_id != course
+                    || m.selected
+                        .as_ref()
+                        .is_none_or(|i| i.id != id || i.kind != Kind::Lesson)
+                {
+                    return;
+                }
+                if handles.len() != 1 {
+                    m.error = Some("Choose a single replacement file.".into());
+                    return;
+                }
+                match crate::lecturer_files::materialize_file(&handles[0]) {
+                    Ok(path) => m.replacement = Some(path),
+                    Err(e) => m.error = Some(e.to_string()),
+                }
+            },
+        );
+    }
+
+    pub fn replace_lesson(&mut self) {
+        let m = &mut self.lecturer.manage;
+        let Some(item) = m.selected.as_ref().filter(|i| i.kind == Kind::Lesson) else {
+            return;
+        };
+        let id = item.id;
+        let Some(path) = m.replacement.take() else {
+            return;
+        };
+        self.run_lecturer_management(true,move|client,course|{
+            client.require_teaching(course)?;
+            let name=path.file_name().and_then(|v|v.to_str()).context("Invalid file name")?;
+            ensure!(!name.contains(['"','\\','\r','\n']),"Rename this file before uploading.");
+            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+            let boundary=format!("RustZone{nonce}");
+            let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+            let file=std::fs::File::open(&path)?;
+            ensure!(file.metadata()?.len()<=128*1024*1024,"The replacement file exceeds 128 MiB.");
+            std::io::copy(&mut &file,&mut body)?;
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            client.author_request(course,"PUT",&format!("/d2l/api/le/{}/{course}/content/topics/{id}/file",client.le),&format!("multipart/form-data; boundary={boundary}"),body)?;
+            Ok(ManageData::ContentAction("Lesson file replaced.".into()))
+        });
+    }
+}

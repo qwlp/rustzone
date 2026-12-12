@@ -109,7 +109,16 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
-codesign --force --deep --sign "$SIGN_ID" "$APP"
+SIGN_OPTIONS=()
+if [[ "$SIGN_ID" != "-" ]]; then
+  SIGN_OPTIONS=(--options runtime --timestamp)
+fi
+codesign --force --deep "${SIGN_OPTIONS[@]}" --sign "$SIGN_ID" "$APP"
+if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+  ditto -c -k --keepParent "$APP" "$TMP_DIR/RustZone.zip"
+  xcrun notarytool submit "$TMP_DIR/RustZone.zip" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP"
+fi
 echo "Bundled $APP (v${VERSION}, ${ARCH}, signed with '${SIGN_ID}')"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then

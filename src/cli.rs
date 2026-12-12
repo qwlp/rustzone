@@ -1,5 +1,5 @@
 use crate::{
-    api::{BASE, Client, Course, Module, Topic},
+    api::{Client, Course, Module, Topic},
     cache, reader,
 };
 use anyhow::Result;
@@ -223,8 +223,10 @@ fn run_checks(args: &[String], cookie: &std::path::Path) -> Result<()> {
             {
                 let path = client.download(topic)?;
                 let html = std::fs::read_to_string(path)?;
-                let document =
-                    reader::Document::parse(&html, url::Url::parse(BASE)?.join(&topic.url)?);
+                let document = reader::Document::parse(
+                    &html,
+                    url::Url::parse(crate::instance::origin())?.join(&topic.url)?,
+                );
                 anyhow::ensure!(
                     !document.blocks.is_empty(),
                     "HTML resource did not contain readable content"

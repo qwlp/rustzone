@@ -8,9 +8,15 @@ RustZone is an independent desktop client for De Montfort University’s Learnin
 
 RustZone connects to DMU’s LearningZone and its sign-in providers to authenticate you, retrieve information available to your account, and carry out actions you take in the app. This can include your profile, course materials, announcements, grades, feedback, and submissions. If you submit work, upload a file, or make changes using lecturer tools, RustZone sends the relevant content to LearningZone. DMU and its service providers handle that information under their own privacy policies.
 
+If you configure another Brightspace institution, RustZone uses that institution and its sign-in providers. Posting a discussion reply and joining a group send those actions to the configured institution.
+
+On Linux, hosted Brightspace actions can open in a temporary WebKit window. RustZone passes the current institution’s session to that local window through a private pipe. Each Panopto window uses its own session. When WebKit is unavailable, the system browser handles these links.
+
 ## Data on your device
 
 RustZone stores a local sign-in session and may retain a dedicated browser profile for sign-in. It also stores settings, cached course information, downloaded files, previews, local notes, and drafts. If you choose to save your DMU credentials, RustZone uses your operating system’s credential storage where supported.
+
+The notification panel stores local read markers and grade change detection times. RustZone stores pending read acknowledgements with learner and course identifiers to retry on refresh. If you configure a shared study directory, your chosen file sync service may transfer notes, draft text, attachment paths and completion marks. Grade exports and bulk downloads can contain private student information. Store them in a location approved by your institution.
 
 You can clear saved credentials and cached previews in Settings. Saved sessions and other local data can be removed by deleting RustZone’s local app data. Files you saved elsewhere can be deleted separately. Removing local data leaves records already held by LearningZone in your university account. For access to or deletion of those records, contact DMU.
 

@@ -11,6 +11,30 @@ use std::{
     time::Duration,
 };
 
+type TrimTarget = (async_channel::Sender<crate::AppMsg>, rune::Waker);
+static TRIM: Mutex<Option<TrimTarget>> = Mutex::new(None);
+pub fn register_trim(tx: async_channel::Sender<crate::AppMsg>, wake: rune::Waker) {
+    *TRIM.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, wake));
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeTrimMemory(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    if let Some((tx, wake)) = TRIM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = tx.try_send(crate::AppMsg::TrimMemory);
+        wake();
+    }
+    std::thread::spawn(close_pdf);
+}
+
+pub fn close_pdf() {
+    let _ = with_bridge(|env, bridge| {
+        env.call_method(bridge, "closePdf", "()V", &[])?;
+        Ok(())
+    });
+}
+
 struct BridgeState {
     vm: JavaVM,
     bridge_obj: GlobalRef,
@@ -86,7 +110,9 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeInit<'l
 
 /// Called from Kotlin when `WebLoginActivity` finishes with either a cookie header or an error/cancellation.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLoginResult<'local>(
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLoginResult<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     cookie_header: JString<'local>,
@@ -107,10 +133,7 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLo
             .unwrap_or_default()
     };
 
-    let tx = login_waiter_slot()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take());
+    let tx = login_waiter_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(tx) = tx {
         if !cookie.trim().is_empty() {
             let _ = tx.send(Ok(cookie));
@@ -138,9 +161,7 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnSilen
     let status_str: String = if status.is_null() {
         String::new()
     } else {
-        env.get_string(&status)
-            .map(Into::into)
-            .unwrap_or_default()
+        env.get_string(&status).map(Into::into).unwrap_or_default()
     };
     let cookie: String = if cookie_header.is_null() {
         String::new()
@@ -200,8 +221,7 @@ fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) ->
         (state.vm.get_java_vm_pointer(), state.bridge_obj.clone())
     };
     // SAFETY: `vm_ptr` comes from the live process-wide `JavaVM` stored in `BRIDGE`.
-    let vm = unsafe { JavaVM::from_raw(vm_ptr) }
-        .context("Failed to acquire JavaVM handle")?;
+    let vm = unsafe { JavaVM::from_raw(vm_ptr) }.context("Failed to acquire JavaVM handle")?;
     let mut env = vm
         .attach_current_thread()
         .context("Failed to attach thread to Android JVM")?;
@@ -417,7 +437,10 @@ pub fn pdf_render_page(
     pdf_path: &Path,
     page_index: usize,
     target_width_px: u32,
-) -> Result<(u32, u32, Vec<u8>)> {
+) -> Result<(u32, u32, std::sync::Arc<[u8]>)> {
+    // Kotlin reuses the staging buffer. Hold this lock through the Rust copy.
+    static RENDER: Mutex<()> = Mutex::new(());
+    let _guard = RENDER.lock().unwrap_or_else(|e| e.into_inner());
     let path_str = pdf_path
         .to_str()
         .ok_or_else(|| anyhow!("Invalid UTF-8 PDF path"))?;
@@ -448,15 +471,17 @@ pub fn pdf_render_page(
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
         let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-        if len - 8 != expected {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if len - 8 < expected {
             bail!(
                 "Rendered PDF buffer size mismatch: got {}, expected {}",
                 len - 8,
                 expected
             );
         }
-        let rgba = bytes[8..].to_vec();
+        let rgba = std::sync::Arc::from(&bytes[8..8 + expected]);
         Ok((width, height, rgba))
     })
 }

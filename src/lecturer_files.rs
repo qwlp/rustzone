@@ -103,16 +103,22 @@ impl Client {
         let length = head.len() as u64 + size + tail.len() as u64;
         let mut body = Cursor::new(head).chain(file).chain(Cursor::new(tail));
         let token = self.oauth_token()?;
-        let xsrf: Value = self.json("/d2l/lp/auth/xsrf-tokens")?;
-        let csrf = xsrf["referrerToken"]
-            .as_str()
-            .context("Missing CSRF token")?;
+        let csrf = self.csrf_token()?;
         let mut response = self.agent.post(format!("{BASE}/d2l/api/le/{}/{course}/content/modules/{module}/structure/?renameFileIfExists=true", self.le))
             .header("Cookie", &self.cookie).header("Authorization", &format!("Bearer {token}"))
-            .header("X-Csrf-Token", csrf).header("Origin", BASE).header("Referer", &format!("{BASE}/d2l/home/{course}"))
+            .header("X-Csrf-Token", csrf.as_str()).header("Origin", crate::instance::origin()).header("Referer", &format!("{BASE}/d2l/home/{course}"))
             .header("Content-Type", &format!("multipart/mixed; boundary={boundary}"))
-            .header("Content-Length", &length.to_string()).send(ureq::SendBody::from_reader(&mut body))
+            .header("Content-Length", &length.to_string()).config()
+            .timeout_global(None)
+            .timeout_resolve(Some(std::time::Duration::from_secs(45)))
+            .timeout_connect(Some(std::time::Duration::from_secs(45)))
+            .timeout_per_write(Some(std::time::Duration::from_secs(45)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(90)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(45)))
+            .build()
+            .send(ureq::SendBody::from_reader(&mut body))
             .context("Upload connection failed. Check LearningZone before selecting this file again; it may already have uploaded.")?;
+        self.check_session_status(response.status().as_u16(), &csrf);
         ensure!(
             response.status().is_success(),
             "LearningZone rejected the file upload (HTTP {}).",

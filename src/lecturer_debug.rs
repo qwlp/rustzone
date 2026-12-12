@@ -61,13 +61,13 @@ pub fn items(kind: Kind) -> Vec<ManagedItem> {
 }
 
 pub fn entries() -> Vec<MarkingEntry> {
-    (1..=3).map(|i| MarkingEntry {id: 9000 + i, entity_type: "user".into(), name: format!("Sample learner {i:03}"),
+    (1..=3).map(|i| MarkingEntry {edited_rubrics:None,id: 9000 + i, entity_type: "user".into(), name: format!("Sample learner {i:03}"),
         feedback: json!({"Score": if i == 1 {Some(78.0)} else {None},
             "Feedback": {"Text": if i == 1 {"Clear design and good test coverage. Explain fragmentation in more detail."} else {""}, "Html": null},
             "RubricAssessments": [], "IsGraded": i == 1, "GradedSymbol": null}),
         submissions: vec![crate::api::SubmissionRecord {id: 8000 + i,
             submission_date: Some("2026-12-09T13:20:00Z".into()), comment_text: "Source code and report attached.".into(),
-            files: vec![crate::api::SubmissionFile {file_id: 7000 + i, file_name: "allocator-report.pdf".into(), size: 204_800, download_url: None}]}]
+            files: vec![crate::api::SubmissionFile {file_id: 7000 + i, file_name: "allocator-report.pdf".into(), size: 204_800, download_url: None, turnitin: None}]}]
     }).collect()
 }
 
@@ -620,6 +620,132 @@ mod tests {
     }
 
     #[test]
+    fn notification_paging_keeps_the_first_row_in_place() {
+        let mut state = app();
+        state.notification_limit = 2;
+        state.news_cache.clear();
+        state.grades_cache.clear();
+        state.activity_cache.insert(101, (0..5).map(|i| crate::api::ActivityPost {
+            id: i.to_string(), published: None, text: format!("Message {i}"),
+            author: "Tutor".into(), author_image: None, html: String::new(), attachments: vec![],
+        }).collect());
+        let mut rt = rune::Runtime::new(state, crate::view, (390., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let first = rt.find("notifications/post/101/0/0").unwrap();
+        let (x, y) = rt.find("notifications/more").unwrap();
+        assert!((x-195.).abs()<2.);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert_eq!(rt.find("notifications/post/101/0/0"), Some(first));
+        assert!(rt.find("notifications/post/101/4/0").is_some());
+        assert!(rt.find("notifications/more").is_none());
+    }
+
+    #[test]
+    fn notifications_route_to_the_module_and_collapse_duplicate_posts() {
+        use crate::{CourseTab, api};
+        let when = "2026-12-11T12:32:00Z";
+        let stamp = api::parse_iso_unix(when).unwrap();
+        let post = |id: &str, body: &str| api::ActivityPost {
+            id: id.into(), published: Some(when.into()), text: body.into(),
+            author: "Tutor".into(), author_image: None, html: String::new(), attachments: vec![],
+        };
+        let posts = api::unique_posts(vec![post("a", "Lab update"), post("b", "Lab  update"), post("c", "Lab update tomorrow")]);
+        assert_eq!(posts.len(), 2);
+        for (target, key) in [(CourseTab::Activity, "post/101/a"), (CourseTab::Grades, "grade/101/42")] {
+            let mut state = app();
+            state.course_tab = CourseTab::Tools;
+            state.activity_cache.insert(101, posts.clone());
+            state.grades_cache.insert(101, vec![serde_json::from_value(serde_json::json!({
+                "GradeObjectIdentifier":"42", "GradeObjectName":"Lab", "DisplayedGrade":"82%", "LastModified":when
+            })).unwrap()]);
+            state.notification_limit = 8;
+            state.notification_grades = target == CourseTab::Grades;
+            let mut rt = rune::Runtime::new(state, crate::view, (1024., 760.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let (x,y) = rt.find(&format!("notifications/{key}/{stamp}")).unwrap();
+            rt.pointer_down(x,y);
+            rt.pointer_up(x,y);
+            rt.frame(0.3);
+            assert_eq!(rt.state.notification_limit, 0);
+            assert_eq!(rt.state.course_tab, target);
+            assert!(rt.state.reader.is_none());
+            assert!(rt.state.state.read_notifications.contains(&format!("{key}/{stamp}")));
+        }
+    }
+
+    #[test]
+    fn bell_opens_and_dismisses_over_the_current_course() {
+        for width in [360., 1024.] {
+            let mut state = app();
+            state.course_tab = crate::CourseTab::Tools;
+            let mut rt = rune::Runtime::new(state, crate::view, (width, 760.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let bell = rt.elements().iter().find(|e| e.key.as_deref() == Some("header/notifications")).unwrap().rect;
+            let (x,y) = (bell[0]+17.,bell[1]+17.);
+            rt.pointer_down(x,y);
+            rt.pointer_up(x,y);
+            rt.frame(0.3);
+            let card = rt.elements().iter().find(|e| e.key.as_deref() == Some("notifications/card")).unwrap().rect;
+            assert!(card[0] >= 0. && card[0]+card[2] <= width && card[1]+card[3] < 760.);
+            rt.pointer_down(card[0] + 20., card[1] + 20.);
+            rt.pointer_up(card[0] + 20., card[1] + 20.);
+            rt.frame(0.4);
+            assert!(rt.state.notification_limit > 0);
+            let (x, y) = rt.find("header/settings").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.6);
+            assert_eq!(rt.state.notification_limit, 0);
+            assert!(!rt.state.settings_modal);
+            assert_eq!(rt.state.course_tab, crate::CourseTab::Tools);
+        }
+    }
+
+    #[test]
+    fn tools_are_separate_from_activity_and_fit_the_viewport() {
+        for width in [360., 780., 1240.] {
+            let mut state = app();
+            state.course_tab = crate::CourseTab::Activity;
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (width, 900.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.find("tool/Discussions").is_none());
+            rt.update(|s, _| s.set_course_tab(crate::CourseTab::Tools));
+            rt.frame(0.5);
+            let mut tiles: Vec<[f32; 4]> = Vec::new();
+            for key in [
+                "tool/Discussions",
+                "tool/Course updates",
+                "tool/Groups",
+                "tool/Checklists",
+                "tool/Surveys",
+                "tool/Rubrics",
+                "tool/gradebook",
+                "tool/manage-quizzes",
+            ] {
+                let rect = rt
+                    .elements()
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    rect[0] >= 0. && rect[0] + rect[2] <= width + 0.1 && rect[2] > width * 0.2,
+                    "{width} {key} {rect:?}"
+                );
+                assert!(
+                    rect[1] + rect[3] < 820. && rect[3] >= 108.,
+                    "{width} {key} {rect:?}"
+                );
+                assert!(tiles.iter().all(|r| rect[0] >= r[0]+r[2] || rect[1] >= r[1]+r[3]));
+                tiles.push(rect);
+            }
+        }
+    }
+
+    #[test]
     fn teaching_tabs_fit_course_navigation_on_narrow_and_wide_windows() {
         for width in [390.0, 780.0, 1240.0] {
             let mut rt = rune::Runtime::new(
@@ -651,6 +777,7 @@ mod tests {
             for key in [
                 "cmnav/activity",
                 "cmnav/content",
+                "cmnav/tools",
                 "cmnav/create",
                 "cmnav/marking",
                 "cmnav/classlist",

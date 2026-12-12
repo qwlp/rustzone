@@ -13,6 +13,65 @@ overrides, font sizing, notification toggles, and storage management.
 watches Omarchy's theme file for live updates without spawning idle background
 processes or modifying desktop configuration.
 
+## Course tools
+
+Select **Tools** in the floating course bar or press `6`. Discussions supports
+reading topics and posting named replies. Groups lists visible members and lets
+you confirm enrolment where the server offers it. Course updates shows
+Brightspace counts such as unread feedback. Checklists and surveys are read-only.
+Choose an assignment under Rubrics to see its criteria and levels.
+
+Quiz attempts support independent text blanks and select controls for matching
+and ordering. The exact controls depend on the HTML served by your institution.
+
+Teaching accounts also get gradebook items with class grades and per-item CSV
+export, plus quiz questions, attempt summaries and special access. Existing quiz
+prompts and points can be edited on supported servers. Fill-in-the-blank prompts
+retain their original structure. Special access supports individual time limits.
+
+The top-bar bell shows recent Activity Feed posts, announcements and feedback.
+Select the award icon to filter for grades and feedback. Posts open the module’s
+Activity tab and scores open Grades. Read status is local. RustZone uses grade
+modification or release dates when available, otherwise it shows the time it
+detected a change. Existing undated scores appear without a timestamp.
+Click outside the panel or press Escape to close it.
+
+On Linux, RustZone uses a separate WebKit window for hosted Panopto recordings
+and Brightspace actions. Install Python 3, PyGObject and WebKitGTK 4.1 to use it.
+Other platforms and installations without WebKit use the browser. Panopto may
+require a separate sign-in.
+
+- Use Post or the comment icon in Activity to open the course feed.
+- After creating an assignment or while editing one, choose Attach brief,
+  then edit the assignment in Brightspace to upload the file.
+- Use the edit icon beside a completed quiz attempt to open Manage Quizzes.
+  Select Grade and the indicated learner and attempt.
+
+Check the selected item and finish each action in Brightspace. Refresh RustZone
+after saving.
+
+## Optional desktop configuration
+
+The default is DMU. For another institution, use its HTTPS Brightspace origin,
+the sign-in path on that origin and the institution's Activity Feed region.
+
+```sh
+RUSTZONE_BASE=https://courses.example.edu RUSTZONE_SSO_PATH=/d2l/home RUSTZONE_ACTIVITY_REGION=eu-west-1 cargo run
+```
+
+Each non-default host has separate session, cache and browser profile directories.
+Sign in interactively. Saved DMU credentials and DMU autofill are disabled for
+other hosts. Only use a cookie file issued for the configured institution.
+
+Set `RUSTZONE_STUDY_DIR` to an absolute path in a private synced folder to store
+Markdown notes, lecturer drafts and completion marks under `RustZone/<host>`.
+Your own sync provider transfers those files. Use separate folders for separate
+accounts. Existing local notes and drafts stay in their original location.
+Completion marks load on startup. Avoid simultaneous edits across devices.
+Paths to attached files in drafts still refer to the original device.
+File-read updates that fail are queued locally and retried on refresh for the
+same learner. Publishing, quiz submission and grading are never queued.
+
 ## Run & Install
 
 ```sh
@@ -25,16 +84,19 @@ The scripts build and run the optimized **release** profile. For development,
 app debug checks enabled. The first run rebuilds the engine; subsequent app
 changes use the usual incremental development build.
 
-Cached course cards appear without waiting for course metadata or the credential
-keyring; those load in the background alongside the live sync. To print startup
-timings (milliseconds since process entry) to stderr, run:
+Cached course cards appear before course metadata loads. RustZone loads the
+visible courses first and checks saved credentials when sign-in needs them.
+To print startup timings in milliseconds, run
 
 ```sh
-RUSTZONE_STARTUP_TIMING=1 bin/run
+RUSTZONE_STARTUP_TIMING=1 cargo run
 ```
 
 The first UI timing measures construction of the interface, before compositor
-presentation. Background loading is reported separately.
+presentation. Background loading is reported separately. On Linux, run
+`bin/benchmark --runs 4` to exercise the dashboard with an isolated sample
+profile. See the [performance checks](PERFORMANCE.md) for the measurements,
+cache windows and memory budgets.
 
 - `bin/install` builds and installs the binary, icon and **LearningZone**
   launcher entry under `~/.local`.
@@ -45,6 +107,35 @@ presentation. Background loading is reported separately.
   ```
 
 ### Microsoft Store MSIX
+
+For an existing free Store listing, CI can submit the Windows package for
+certification after the GitHub release succeeds. Blacksmith builds the MSIX.
+A separate GitHub-hosted Windows job downloads the artifact from the same run.
+
+1. Follow [Microsoft's Partner Center setup](https://learn.microsoft.com/en-us/windows/apps/publish/msstore-dev-cli/github-actions).
+   Associate your Entra tenant, register an app, then add it under Partner Center
+   **Account settings → User management → Microsoft Entra applications** with
+   the Manager role.
+2. Create the GitHub Actions environment `microsoft-store` under **Settings →
+   Environments**. Restrict deployments to selected tags matching `v*`.
+   Add these environment secrets.
+
+   | Secret | Value |
+   | --- | --- |
+   | `MSSTORE_TENANT_ID` | Entra directory (tenant) ID |
+   | `MSSTORE_CLIENT_ID` | Entra application (client) ID |
+   | `MSSTORE_CLIENT_SECRET` | Client secret value from Certificates & secrets |
+   | `MSSTORE_SELLER_ID` | Partner Center seller ID under Account settings → Legal info → Developer |
+
+3. To enable submissions, set the **repository variable** `MSSTORE_PRODUCT_ID`
+   under **Settings → Secrets and variables → Actions → Variables** to RustZone's
+   Store ID from Product identity. Remove this variable to disable submissions.
+
+Push a stable `vX.Y.Z` tag matching the Cargo version and higher than the last
+Store version. The job submits the MSIX automatically. Check certification
+status in Partner Center. Manual workflow runs skip Store submission.
+
+#### Manual packaging
 
 Run the **CI** workflow and download the `rustzone-microsoft-store-x86_64`
 artifact from the Windows job. The manifest uses RustZone's registered
@@ -124,18 +215,19 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
   - Quiz question creation requires LearningZone LE API 1.100 or later. Quizzes
     default to one attempt and no time limit. Settings support 1–10 attempts or
     unlimited attempts, an optional time limit, question shuffling, and a UTC due
-    date and time. Written responses require manual grading. Quiz results are not
-    automatically exported to a gradebook item, and new assignment scores are not
-    linked to one. Existing gradebook links are
-    preserved when editing assignments and quizzes.
+    date and time. Written responses require manual grading. Assignment and quiz forms accept
+    UTC start and end dates and an optional gradebook item ID. Find IDs in
+    **Tools → Gradebook**. Quiz auto-export remains off by default.
   - **Content** includes lecturer actions to add lessons and modules, edit items,
     and show or hide them from students. New content can be created hidden.
     Course tools provides assignment, quiz, and news management. Upload PDFs,
     slides, images, and other resources into a module from Add > Files or a
     lesson's Add resources action. Uploads can stay hidden from students. Edit titles,
     descriptions/instructions, due dates, and visibility directly in LearningZone,
-    or delete an item after confirmation. Topic descriptions can be edited here;
-    use LearningZone’s content editor to replace an existing lesson file.
+    or delete an item after confirmation. Move modules or lessons to the start or end
+    of their sibling list, or replace a file topic with a local file up to
+    128 MiB. Release conditions can be viewed and removed. Add a topic
+    completion prerequisite using its topic ID.
     Updates preserve unedited restrictions, availability, submission rules,
     rich text, and gradebook links, and detect changes made since loading the form.
   - **Marking** loads individual and group submissions, including
@@ -143,7 +235,9 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
     a numeric score and written feedback, then save draft feedback or publish it
     to the learner. Existing rubric assessments and published status are preserved.
     Anonymous assignment names come from the submissions API rather than the
-    classlist. Select-box grades and rubric editing remain in LearningZone.
+    classlist. Download all submissions from the assignment list. Existing
+    grade symbols, rubric criterion scores and comments can be edited.
+    Review the overall grade separately before publishing.
   - **Classlist** shows permitted course member details and supports local search
     by name, role, email, or student ID. Classlists, quizzes, and submissions use
     paginated API requests. All lecturer operations require a detected teaching
@@ -158,7 +252,7 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
     unsaved text until the app exits; save before quitting. Drafts are saved before
     publishing and retain the returned item ID to prevent publishing them twice.
 - **Native Document & Office Viewer (No LibreOffice Required)**:
-  - **Pure-Rust Office rendering**: `DOCX` (via `docx-rs`), `PPTX` (native slide
+  - **Pure-Rust Office rendering**: `DOCX` (via WordCraft), `PPTX` (native slide
     cards with embedded images & speaker notes), and `XLSX`/`XLS`/`ODS` (tabbed
     spreadsheets via `calamine`) open instantaneously with selectable, copyable
     text (`Click` / `Shift+Click` / `Ctrl+A` / `Ctrl+C`) and in-document search.
@@ -167,6 +261,12 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
     on-demand page loading beyond 40 pages, **Text View** toggle, zoom controls
     (`Ctrl+±`/`0`), and yellow in-page search highlights (`/` or `Ctrl+F`,
     `Enter`/`n`/`N`).
+- **Source files, archives and media**
+  - Preview up to 128 KiB of UTF-8 text, code and archive listings. ZIP, TAR
+    and TAR.GZ previews have an extract action in the viewer toolbar. Extraction
+    accepts regular files up to 512 MiB total and 10,000 entries.
+  - Open local MP4, WebM, MP3 and other media in the viewer. Playback
+    depends on the platform codecs. Use the ten-second controls to seek.
 - **Native HTML Reader**:
   - Toggle between prose sans-serif and monospace fonts, plus zoom (`Ctrl+±`/`0`).
   - Highlighted in-page search (`Enter`/`Shift+Enter`, `n`/`N`), one-click
@@ -195,8 +295,10 @@ Manual **Paste Cookie from Clipboard** and `--cookie PATH` (or legacy
 - **Deadlines & Calendar Export (`D`)**:
   - Grouped by urgency (**Overdue**, **Due within 48h**, **This week**,
     **Upcoming**, **No due date**) with **All / Assignments / Quizzes** filters
-    and one-click **Export .ics** to `~/Downloads/LearningZone/deadlines.ics`.
-- **Announcements (`A`), Activity Feed (`2`), & All Grades (`G`)**:
+    and an **Events** filter. Calendar items cover the previous 30 days and
+    next 365 days. Recurring occurrences require LE 1.94 or newer.
+    **Export .ics** writes `~/Downloads/LearningZone/rustzone-deadlines.ics`.
+- **Announcements (`A`), Activity Feed (`1`), & All Grades (`G`)**:
   - Global announcements feed with **NEW** badges and "Mark as read", per-course
     Activity Feed, per-course Grade Summary bar, and a cross-course **All Grades**
     view with overall average.

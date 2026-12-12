@@ -22,6 +22,14 @@ object PdfRendererHelper {
     private var cachedPfd: ParcelFileDescriptor? = null
     private var cachedRenderer: PdfRenderer? = null
 
+    private var staging: ByteBuffer? = null
+
+    @Synchronized
+    fun close() {
+        closeCachedLocked()
+        staging = null
+    }
+
     private fun closeCachedLocked() {
         try {
             cachedRenderer?.close()
@@ -120,10 +128,13 @@ object PdfRendererHelper {
             renderer.openPage(pageIndex).use { page ->
                 val srcW = page.width.coerceAtLeast(1)
                 val srcH = page.height.coerceAtLeast(1)
-                val dstW = targetWidthPx.coerceIn(128, 2400)
+                val aspect = srcH.toDouble() / srcW
+                val dstW = minOf(targetWidthPx.coerceIn(128, 2400),
+                    kotlin.math.sqrt(5_000_000.0 / aspect).toInt(),
+                    (4096.0 / aspect).toInt()).coerceAtLeast(1)
                 val dstH = ((dstW.toLong() * srcH.toLong()) / srcW.toLong())
                     .toInt()
-                    .coerceIn(128, 4096)
+                    .coerceIn(1, 4096)
 
                 val bitmap = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
                 try {
@@ -136,8 +147,10 @@ object PdfRendererHelper {
                     )
 
                     val pixelBytes = dstW * dstH * 4
-                    val out = ByteBuffer.allocateDirect(8 + pixelBytes)
-                        .order(ByteOrder.LITTLE_ENDIAN)
+                    val out = staging?.takeIf { it.capacity() >= 8 + pixelBytes }
+                        ?: ByteBuffer.allocateDirect(8 + pixelBytes)
+                            .order(ByteOrder.LITTLE_ENDIAN).also { staging = it }
+                    out.clear()
                     out.putInt(dstW)
                     out.putInt(dstH)
                     bitmap.copyPixelsToBuffer(out)

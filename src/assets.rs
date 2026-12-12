@@ -25,6 +25,22 @@ pub static ICON_BACK: Icon = Icon::svg(
     "back",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /></svg>"#,
 );
+pub static ICON_DISCUSSION: Icon = Icon::svg(
+    "discussion",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 4zM8 8h9M8 12h6"/></svg>"#,
+);
+pub static ICON_PEOPLE: Icon = Icon::svg(
+    "people",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="4"/><path d="M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M16 4a4 4 0 0 1 0 8M18 14a5 5 0 0 1 4 5v2"/></svg>"#,
+);
+pub static ICON_VOLUME: Icon = Icon::svg(
+    "volume",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-5v16l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></svg>"#,
+);
+pub static ICON_NEWS: Icon = Icon::svg(
+    "news",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 21h14a2 2 0 0 0 2-2V3H7v16a2 2 0 0 1-4 0V8h4M11 7h6M11 12h6M11 17h4"/></svg>"#,
+);
 pub static ICON_BELL: Icon = Icon::svg(
     "bell",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0" /> <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" /></svg>"#,
@@ -305,6 +321,10 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "arrow" => &ICON_ARROW,
         "award" => &ICON_AWARD,
         "back" => &ICON_BACK,
+        "discussion" => &ICON_DISCUSSION,
+        "people" => &ICON_PEOPLE,
+        "volume" => &ICON_VOLUME,
+        "news" => &ICON_NEWS,
         "bell" => &ICON_BELL,
         "book" => &ICON_BOOK,
         "brand" => &ICON_BRAND,

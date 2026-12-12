@@ -12,9 +12,17 @@ use std::{
 };
 use url::Url;
 
+mod calendar;
+pub(crate) use calendar::CalendarBatch;
 mod transfer;
 
-pub const BASE: &str = "https://learningzone.dmu.ac.uk";
+pub struct InstanceOrigin;
+pub const BASE: InstanceOrigin = InstanceOrigin;
+impl std::fmt::Display for InstanceOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::instance::origin())
+    }
+}
 
 fn set_read_flag(progress: &mut serde_json::Value, user: u64, topic: u64) -> Result<bool> {
     ensure!(
@@ -35,6 +43,7 @@ static DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceL
 fn lock_download_target(target: &Path) -> Arc<Mutex<()>> {
     let map = DOWNLOAD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, lock| Arc::strong_count(lock) > 1);
     Arc::clone(
         guard
             .entry(target.to_path_buf())
@@ -259,9 +268,7 @@ impl Topic {
     pub fn file(&self) -> bool {
         self.type_identifier == "File"
             && (self.url.starts_with("/content/")
-                || self
-                    .url
-                    .starts_with("https://learningzone.dmu.ac.uk/content/"))
+                || self.url.starts_with(&format!("{BASE}/content/")))
     }
     pub fn kind(&self) -> String {
         if self.dropbox_folder_id().is_some() {
@@ -271,6 +278,9 @@ impl Topic {
             return "LINK".into();
         }
         let path = self.url.split(['?', '#']).next().unwrap_or(&self.url);
+        if path.to_ascii_lowercase().ends_with(".tar.gz") {
+            return "TAR.GZ".into();
+        }
         path.rsplit('.')
             .next()
             .filter(|s| s.len() <= 6)
@@ -324,6 +334,37 @@ pub struct ActivityPost {
     pub attachments: Vec<ActivityAttachment>,
 }
 
+/// Brightspace can publish copies with distinct article IDs. Collapse only
+/// matching author, full content and files within the same displayed minute.
+pub(crate) fn unique_posts(mut posts: Vec<ActivityPost>) -> Vec<ActivityPost> {
+    let mut ids = std::collections::HashSet::new();
+    let mut copies = std::collections::HashSet::new();
+    posts.retain_mut(|post| {
+        if !post.id.is_empty() && !ids.insert(post.id.clone()) {
+            return false;
+        }
+        if post.text.trim().is_empty() && !post.html.is_empty() {
+            post.text = strip_html_plain(&post.html);
+        }
+        let Some(time) = post.published.as_deref().and_then(parse_iso_unix) else {
+            return true;
+        };
+        let body = &post.text;
+        let files = post
+            .attachments
+            .iter()
+            .map(|a| a.url.clone())
+            .collect::<Vec<_>>();
+        copies.insert((
+            time / 60,
+            post.author.clone(),
+            body.split_whitespace().collect::<Vec<_>>().join(" "),
+            files,
+        ))
+    });
+    posts
+}
+
 fn actor_profile(value: &serde_json::Value) -> (String, Option<String>) {
     fn related<'a>(value: &'a serde_json::Value, relation: &str) -> Option<&'a serde_json::Value> {
         value.get("entities")?.as_array()?.iter().find(|entity| {
@@ -372,6 +413,16 @@ pub struct SubmissionFile {
     pub size: u64,
     #[serde(default)]
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub turnitin: Option<Turnitin>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Turnitin {
+    pub similarity: Option<u8>,
+    pub report_url: Option<String>,
+    pub grading_url: Option<String>,
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -401,7 +452,13 @@ pub struct AssignmentDetail {
     pub submissions_rule: String,
     pub submitted: bool,
     pub score: Option<String>,
+    #[serde(default)]
+    pub feedback_date: Option<String>,
+    #[serde(default)]
+    pub feedback_page: Option<String>,
     pub feedback_text: Option<String>,
+    #[serde(default)]
+    pub rubrics: Vec<crate::rubric::Report>,
     #[serde(default)]
     pub feedback_attachments: Vec<FeedbackAttachment>,
     pub submissions: Vec<SubmissionRecord>,
@@ -453,7 +510,7 @@ impl AssignmentDetail {
         let text = if text.is_empty() {
             crate::reader::Document::parse(
                 rich_text["Html"].as_str().unwrap_or_default(),
-                Url::parse(BASE).expect("valid LearningZone URL"),
+                Url::parse(crate::instance::origin()).expect("valid LearningZone URL"),
             )
             .to_markdown()
         } else {
@@ -496,6 +553,10 @@ impl AssignmentDetail {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct GradeValue {
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub released_date: Option<String>,
     #[serde(default)]
     pub grade_object_identifier: String,
     #[serde(default)]
@@ -551,6 +612,7 @@ impl GradeValue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DeadlineKind {
+    Event,
     Assignment,
     Quiz,
 }
@@ -560,12 +622,15 @@ impl DeadlineKind {
         match self {
             Self::Assignment => "ASSIGNMENT",
             Self::Quiz => "QUIZ",
+            Self::Event => "EVENT",
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Deadline {
+    #[serde(default)]
+    pub end_date: Option<String>,
     pub id: u64,
     pub course_id: u64,
     pub kind: DeadlineKind,
@@ -733,17 +798,37 @@ pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> Strin
             .unwrap_or("LearningZone");
         let summary = format!("[{}] {} — {}", d.kind.label(), d.title, course_name);
         out.push_str("BEGIN:VEVENT\r\n");
+        let occurrence = if d.kind == DeadlineKind::Event {
+            format!("-{due}")
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "UID:rustzone-{}-{}-{}@learningzone.dmu.ac.uk\r\n",
+            "UID:rustzone-{}-{}-{}{occurrence}@{}\r\n",
             d.course_id,
             d.kind.label().to_lowercase(),
-            d.id
+            d.id,
+            crate::instance::host()
         ));
-        out.push_str(&format!("DTSTART:{due}\r\n"));
-        out.push_str(&format!("DTEND:{due}\r\n"));
+        if let Some(stamp) = iso_to_ics_utc(&utc_iso(now_unix_secs())) {
+            out.push_str(&format!("DTSTAMP:{stamp}\r\n"))
+        }
+        let all_day =
+            d.kind == DeadlineKind::Event && d.due_date.as_ref().is_some_and(|s| s.len() == 10);
+        let date_line = |key: &str, value: &str| {
+            if all_day {
+                format!("{key};VALUE=DATE:{}\r\n", &value[..8])
+            } else {
+                format!("{key}:{value}\r\n")
+            }
+        };
+        out.push_str(&date_line("DTSTART", &due));
+        if let Some(end) = d.end_date.as_deref().and_then(iso_to_ics_utc) {
+            out.push_str(&date_line("DTEND", &end))
+        }
         out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&summary)));
         out.push_str(&format!("URL:{}\r\n", ics_escape(&d.url)));
-        out.push_str("BEGIN:VALARM\r\nTRIGGER:-PT24H\r\nACTION:DISPLAY\r\nDESCRIPTION:Deadline due in 24 hours\r\nEND:VALARM\r\n");
+        out.push_str("BEGIN:VALARM\r\nTRIGGER:-PT24H\r\nACTION:DISPLAY\r\nDESCRIPTION:Scheduled in 24 hours\r\nEND:VALARM\r\n");
         out.push_str("END:VEVENT\r\n");
     }
     out.push_str("END:VCALENDAR\r\n");
@@ -1001,8 +1086,11 @@ pub fn strip_html_plain(html: &str) -> String {
 
 #[derive(Default)]
 struct ClientCaches {
+    csrf: Arc<Mutex<Option<(String, std::time::Instant)>>>,
     oauth_token: Option<(String, std::time::Instant)>,
+    token_lock: Arc<Mutex<()>>,
     whoami_id: Option<u64>,
+    quiz_lists: HashMap<u64, (std::time::Instant, Arc<str>)>,
     lecturer_courses: std::collections::HashSet<u64>,
     actors: std::collections::HashMap<String, (String, Option<PathBuf>)>,
 }
@@ -1030,8 +1118,29 @@ fn open_with_mode(opts: &mut fs::OpenOptions, _mode: u32) -> &mut fs::OpenOption
     opts
 }
 
+fn retry_delay(resp: &ureq::http::Response<ureq::Body>, attempt: u32) -> Duration {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_millis(250 << attempt))
+}
+
+pub(crate) fn cache_fresh(path: &Path, seconds: u64) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(seconds))
+}
+
 impl Client {
     pub fn connect(cookie_file: &Path) -> Result<Self> {
+        Self::connect_reusing(cookie_file, None)
+    }
+
+    pub fn connect_reusing(cookie_file: &Path, previous: Option<Self>) -> Result<Self> {
         let raw = fs::read_to_string(cookie_file).with_context(|| {
             if cfg!(target_os = "android") {
                 "Sign in to DMU LearningZone to load your courses.".to_owned()
@@ -1055,6 +1164,11 @@ impl Client {
             !cookie.is_empty() && !cookie.contains(['\n', '\r']) && cookie.contains('='),
             "Session file must contain a single Cookie request-header value."
         );
+        if let Some(client) = previous
+            && client.cookie == cookie
+        {
+            return Ok(client);
+        }
         let cache = crate::cache::cache_dir();
         private_dir(&cache)?;
         let agent = ureq::Agent::config_builder()
@@ -1094,7 +1208,7 @@ impl Client {
     }
 
     fn response(&self, path: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        self.request(path, false, None)
+        self.request(path, false, None, None)
             .map(|(response, _)| response)
     }
 
@@ -1103,12 +1217,13 @@ impl Client {
         path: &str,
         download: bool,
         range: Option<(&str, &str)>,
+        validator: Option<&str>,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
-        let mut url = Url::parse(BASE)?.join(path)?;
+        let mut url = Url::parse(crate::instance::origin())?.join(path)?;
         for _ in 0..6 {
             ensure!(
                 url.scheme() == "https"
-                    && url.host_str() == Some("learningzone.dmu.ac.uk")
+                    && url.host_str() == Some(crate::instance::host())
                     && url.port_or_known_default() == Some(443),
                 "Refusing to send session cookies outside LearningZone."
             );
@@ -1121,6 +1236,9 @@ impl Client {
                     .header("Cookie", &self.cookie)
                     .header("User-Agent", "RustZone/0.2 (student desktop client)")
                     .header("Referer", &format!("{BASE}/d2l/home"));
+                if let Some(etag) = validator {
+                    request = request.header("If-None-Match", etag);
+                }
                 if download {
                     request = request
                         .header("Accept-Encoding", "identity")
@@ -1140,7 +1258,13 @@ impl Client {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
-                            std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+                            let delay = retry_delay(&resp, attempt);
+                            if delay > Duration::from_secs(30) {
+                                response = Some(resp);
+                                break;
+                            }
+                            drop(resp);
+                            std::thread::sleep(delay);
                             continue;
                         }
                         response = Some(resp);
@@ -1166,6 +1290,7 @@ impl Client {
             };
             match response.status().as_u16() {
                 200..=299 => return Ok((response, url)),
+                304 if validator.is_some() => return Ok((response, url)),
                 301..=399 => {
                     let location = response
                         .headers()
@@ -1197,6 +1322,30 @@ impl Client {
                 "LearningZone did not return the expected data. Your session may have expired."
             )
         })
+    }
+
+    pub(crate) fn quiz_list<T: DeserializeOwned>(&self, id: u64) -> Result<T> {
+        let cached = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiz_lists
+            .get(&id)
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+            .map(|(_, text)| Arc::clone(text));
+        if let Some(text) = cached {
+            return Ok(serde_json::from_str(&text)?);
+        }
+        let text = self.get_text(&format!("/d2l/api/le/{}/{id}/quizzes/", self.le))?;
+        let result = serde_json::from_str(&text)?;
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        caches
+            .quiz_lists
+            .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+        caches
+            .quiz_lists
+            .insert(id, (std::time::Instant::now(), text.into()));
+        Ok(result)
     }
 
     pub(crate) fn get_text(&self, path: &str) -> Result<String> {
@@ -1272,19 +1421,97 @@ impl Client {
             .contains(&course_id)
     }
 
+    fn metadata<T: Serialize + DeserializeOwned>(
+        &self,
+        name: &str,
+        id: u64,
+        route: &str,
+    ) -> Result<T> {
+        let file = self.cache.join("meta").join(format!("{name}-{id}.json"));
+        let path = format!("/d2l/api/le/{}/{id}/{route}", self.le);
+        crate::cache::revalidate(&file, &path, |tag| {
+            let (mut response, _) = self.request(&path, false, None, tag)?;
+            if response.status().as_u16() == 304 {
+                return Ok(None);
+            }
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            Ok(Some((response.body_mut().read_json()?, etag)))
+        })
+    }
+
     pub fn toc(&self, id: u64) -> Result<Toc> {
-        self.json(&format!("/d2l/api/le/{}/{id}/content/toc", self.le))
+        self.metadata("toc", id, "content/toc")
     }
 
     pub fn news(&self, course_id: u64) -> Result<Vec<NewsItem>> {
-        let mut items: Vec<NewsItem> =
-            self.json(&format!("/d2l/api/le/{}/{course_id}/news/", self.le))?;
+        let mut items: Vec<NewsItem> = self.metadata("news", course_id, "news/")?;
         items.retain(|n| !n.is_hidden);
         items.sort_by(|a, b| b.start_date.cmp(&a.start_date));
         Ok(items)
     }
 
+    // The token belongs to this cookie-bound client. Concurrent operations
+    // share a single lookup, without holding the general client cache lock.
+    pub(crate) fn csrf_token(&self) -> Result<String> {
+        let slot = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .csrf
+            .clone();
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((token, at)) = slot.as_ref()
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(token.clone());
+        }
+        #[derive(Deserialize)]
+        struct Tokens {
+            #[serde(rename = "referrerToken")]
+            token: String,
+        }
+        let Tokens { token } = self.json("/d2l/lp/auth/xsrf-tokens")?;
+        ensure!(!token.is_empty(), "Missing LearningZone CSRF token");
+        *slot = Some((token.clone(), std::time::Instant::now()));
+        Ok(token)
+    }
+
+    // Do not replay submissions or other mutations after rejection.
+    pub(crate) fn check_session_status(&self, status: u16, token: &str) {
+        if matches!(status, 401 | 403 | 302 | 303) {
+            let slot = self
+                .caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .csrf
+                .clone();
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(t, _)| t == token) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_quizzes(&self, course: u64) {
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiz_lists
+            .remove(&course);
+    }
+
     pub(crate) fn oauth_token(&self) -> Result<String> {
+        let lock = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .token_lock
+            .clone();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((tok, fetched_at)) = &self
             .caches
             .lock()
@@ -1295,26 +1522,22 @@ impl Client {
             return Ok(tok.clone());
         }
         #[derive(Deserialize)]
-        struct XsrfTokens {
-            #[serde(rename = "referrerToken")]
-            referrer_token: String,
-        }
-        #[derive(Deserialize)]
         struct OAuthToken {
             access_token: String,
         }
-        let xsrf: XsrfTokens = self.json("/d2l/lp/auth/xsrf-tokens")?;
+        let csrf = self.csrf_token()?;
         let mut resp = self
             .agent
             .post(&format!("{BASE}/d2l/lp/auth/oauth2/token"))
             .header("Cookie", &self.cookie)
             .header("User-Agent", "RustZone/0.2 (student desktop client)")
             .header("Referer", &format!("{BASE}/d2l/home"))
-            .header("Origin", BASE)
-            .header("X-Csrf-Token", &xsrf.referrer_token)
+            .header("Origin", crate::instance::origin())
+            .header("X-Csrf-Token", csrf.as_str())
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send("scope=*:*:*")
             .context("Failed to request Brightspace OAuth token")?;
+        self.check_session_status(resp.status().as_u16(), &csrf);
         ensure!(
             resp.status().as_u16() == 200,
             "Brightspace OAuth token request returned HTTP {}",
@@ -1342,7 +1565,7 @@ impl Client {
         Ok(())
     }
 
-    fn whoami_user_id(&self) -> Option<u64> {
+    pub(crate) fn whoami_user_id(&self) -> Option<u64> {
         if let Some(uid) = self
             .caches
             .lock()
@@ -1365,30 +1588,90 @@ impl Client {
         Some(uid)
     }
 
+    // Activity endpoints use bearer auth on a different host. Do not forward
+    // LearningZone cookies or follow redirects to other origins.
+    fn activity_get(
+        &self,
+        url: &str,
+        auth: &str,
+        accept: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        for attempt in 0..3 {
+            let response = self
+                .agent
+                .get(url)
+                .header("Authorization", auth)
+                .header("Accept", accept)
+                .header("User-Agent", "RustZone/0.2 (student desktop client)")
+                .call();
+            let delay = match response {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if attempt == 2 || !matches!(status, 429 | 500 | 502 | 503 | 504) {
+                        return Ok(resp);
+                    }
+                    let delay = retry_delay(&resp, attempt);
+                    if delay > Duration::from_secs(30) {
+                        return Ok(resp);
+                    }
+                    delay
+                }
+                Err(e) if attempt == 2 => return Err(e.into()),
+                Err(_) => Duration::from_millis(250 << attempt),
+            };
+            std::thread::sleep(delay);
+        }
+        unreachable!()
+    }
+
     /// Fetches Brightspace's Course Activity Feed (`prd.activityfeed.eu-west-1.brightspace.com`),
     /// resolving author display names and extracting downloadable attachments.
     pub fn activity_feed(&self, course_id: u64) -> Result<Vec<ActivityPost>> {
         let token = self.oauth_token()?;
         let auth = format!("Bearer {token}");
         let url = format!(
-            "https://prd.activityfeed.eu-west-1.brightspace.com/api/v1/d2l:orgUnit:{course_id}/article"
+            "https://prd.activityfeed.{}.brightspace.com/api/v1/d2l:orgUnit:{course_id}/article",
+            crate::instance::region()
         );
-        let mut resp = self
-            .agent
-            .get(&url)
-            .header("Authorization", &auth)
-            .header("Accept", "application/activity+json, application/json")
-            .header("User-Agent", "RustZone/0.2 (student desktop client)")
-            .call()
-            .context("Failed to fetch Brightspace Activity Feed")?;
-        if resp.status().as_u16() != 200 {
-            return Ok(Vec::new());
-        }
+        let mut resp =
+            self.activity_get(&url, &auth, "application/activity+json, application/json")?;
+        ensure!(
+            resp.status().as_u16() == 200,
+            "Activity feed returned HTTP {}",
+            resp.status()
+        );
         let val: serde_json::Value = resp.body_mut().read_json()?;
         let Some(items) = val.get("orderedItems").and_then(|v| v.as_array()) else {
             return Ok(Vec::new());
         };
 
+        let unknown = {
+            let cache = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+            items
+                .iter()
+                .filter_map(|i| i["actor"].as_str())
+                .filter(|url| !url.is_empty() && !cache.actors.contains_key(*url))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        // Bound parallelism even when a feed contains many distinct authors.
+        for group in unknown.chunks(3) {
+            std::thread::scope(|scope| {
+                for &url in group {
+                    let auth = &auth;
+                    scope.spawn(move || {
+                        if let Some(actor) = self.resolve_actor(url, auth) {
+                            self.caches
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .actors
+                                .insert(url.to_owned(), actor);
+                        }
+                    });
+                }
+            });
+        }
         let mut posts = Vec::new();
         for item in items {
             let id = item
@@ -1401,30 +1684,14 @@ impl Client {
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned);
             let actor_url = item.get("actor").and_then(|v| v.as_str()).unwrap_or("");
-            let (author, author_image) = if !actor_url.is_empty() {
-                let cached = self
-                    .caches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .actors
-                    .get(actor_url)
-                    .cloned();
-                if let Some(cached) = cached {
-                    cached
-                } else {
-                    let resolved = self
-                        .resolve_actor(actor_url, &auth)
-                        .unwrap_or_else(|| ("Course Update".into(), None));
-                    self.caches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .actors
-                        .insert(actor_url.to_owned(), resolved.clone());
-                    resolved
-                }
-            } else {
-                ("Course Update".into(), None)
-            };
+            let (author, author_image) = self
+                .caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .actors
+                .get(actor_url)
+                .cloned()
+                .unwrap_or_else(|| ("Course Update".into(), None));
 
             let obj = item.get("object");
             let html = obj
@@ -1450,7 +1717,7 @@ impl Client {
                         .and_then(|arr| {
                             arr.iter()
                                 .filter_map(|l| l.get("href").and_then(|h| h.as_str()))
-                                .find(|h| h.starts_with("https://learningzone.dmu.ac.uk/content/"))
+                                .find(|h| h.starts_with(&format!("{BASE}/content/")))
                                 .or_else(|| {
                                     arr.iter()
                                         .filter_map(|l| l.get("href").and_then(|h| h.as_str()))
@@ -1487,7 +1754,7 @@ impl Client {
             }
         }
         posts.sort_by(|a, b| b.published.cmp(&a.published));
-        Ok(posts)
+        Ok(unique_posts(posts))
     }
 
     fn resolve_actor(&self, actor_url: &str, auth: &str) -> Option<(String, Option<PathBuf>)> {
@@ -1496,13 +1763,32 @@ impl Client {
         if parsed.scheme() != "https" || !host.ends_with(".brightspace.com") {
             return None;
         }
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        actor_url.hash(&mut hash);
+        let user = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .whoami_id;
+        let file = self.cache.join("meta").join(format!(
+            "actor-{}-{:x}.json",
+            user.unwrap_or_default(),
+            hash.finish()
+        ));
+        if user.is_some()
+            && cache_fresh(&file, 86400)
+            && let Some((name, image)) = crate::cache::read_json::<(String, Option<PathBuf>)>(&file)
+            && image.as_ref().is_none_or(|p| p.is_file())
+        {
+            return Some((name, image));
+        }
         let mut resp = self
-            .agent
-            .get(actor_url)
-            .header("Authorization", auth)
-            .header("Accept", "application/vnd.siren+json, application/json")
-            .header("User-Agent", "RustZone/0.2 (student desktop client)")
-            .call()
+            .activity_get(
+                actor_url,
+                auth,
+                "application/vnd.siren+json, application/json",
+            )
             .ok()?;
         if resp.status().as_u16() != 200 {
             return None;
@@ -1510,6 +1796,9 @@ impl Client {
         let val: serde_json::Value = resp.body_mut().read_json().ok()?;
         let (name, image_url) = actor_profile(&val);
         let image = image_url.and_then(|url| self.actor_image(&url, auth).ok());
+        if user.is_some() {
+            let _ = crate::cache::write_json_atomic(&file, &(&name, &image));
+        }
         Some((name, image))
     }
 
@@ -1531,12 +1820,7 @@ impl Client {
         if target.is_file() {
             return Ok(target);
         }
-        let mut response = self
-            .agent
-            .get(source)
-            .header("Authorization", auth)
-            .header("Accept", "image/*")
-            .call()?;
+        let mut response = self.activity_get(source, auth, "image/*")?;
         ensure!(
             response.status().as_u16() == 200
                 && response
@@ -1569,10 +1853,7 @@ impl Client {
     }
 
     pub fn grades(&self, course_id: u64) -> Result<Vec<GradeValue>> {
-        self.json(&format!(
-            "/d2l/api/le/{}/{course_id}/grades/values/myGradeValues/",
-            self.le
-        ))
+        self.metadata("grades", course_id, "grades/values/myGradeValues/")
     }
 
     /// Fetches full Brightspace Dropbox/Assignment details + the student's own submission history.
@@ -1587,10 +1868,32 @@ impl Client {
         mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<AssignmentDetail> {
         progress("Loading assignment instructions…", 0, 3);
-        let folder: serde_json::Value = self.json(&format!(
+        let root = format!(
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}",
             self.le
-        ))?;
+        );
+        let (folder, submissions_json, history, list) = std::thread::scope(|scope| {
+            let subs = scope.spawn(|| {
+                self.json::<Vec<serde_json::Value>>(&format!("{root}/submissions/mysubmissions/"))
+            });
+            let history = scope.spawn(|| {
+                self.get_text(&format!(
+                    "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
+                ))
+            });
+            let list = scope.spawn(|| {
+                self.get_text(&format!(
+                    "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
+                ))
+            });
+            (
+                self.json::<serde_json::Value>(&root),
+                subs.join().unwrap(),
+                history.join().unwrap(),
+                list.join().unwrap(),
+            )
+        });
+        let folder = folder?;
         let name = folder
             .get("Name")
             .and_then(|v| v.as_str())
@@ -1660,15 +1963,14 @@ impl Client {
         };
         let mut submissions = Vec::new();
         progress("Loading submission history…", 1, 3);
-        let mut got_mysubmissions = false;
-        if let Ok(subs_json) = self.json::<Vec<serde_json::Value>>(&format!(
-            "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
-            self.le
-        )) && let Some(entry) = subs_json.first()
+        let mut got_feedback = false;
+        if let Ok(subs_json) = submissions_json
+            && let Some(entry) = subs_json.first()
         {
-            got_mysubmissions = true;
             if let Some(fb) = entry.get("Feedback").filter(|v| !v.is_null()) {
+                got_feedback = true;
                 let entity = &entry["Entity"];
+                feedback.rubrics = self.rubric_reports(course_id, folder_id, fb);
                 feedback.read_feedback_object(
                     fb,
                     entity["EntityType"].as_str(),
@@ -1706,6 +2008,7 @@ impl Client {
                                     .to_owned(),
                                 size: f.get("Size").and_then(|v| v.as_u64()).unwrap_or(0),
                                 download_url: None,
+                                turnitin: None,
                             });
                         }
                     }
@@ -1717,38 +2020,57 @@ impl Client {
                     });
                 }
             }
-            submitted = !submissions.is_empty()
-                || entry.get("Status").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
-        }
-
-        // Brightspace tenants often return 403 Not Authorized on GET .../submissions/mysubmissions/
-        // for students. Fall back to the student submission history page and the student feedback API.
-        progress("Loading feedback and grades…", 2, 3);
-        if !got_mysubmissions {
-            progress("Loading submission history from LearningZone…", 2, 3);
-            if let Ok(html) = self.get_text(&format!(
-                "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
-            )) {
-                submissions = parse_submission_history_html(&html);
-            }
-            progress("Loading feedback and grades…", 2, 3);
-            if let Some(uid) = self.whoami_user_id()
-                && let Ok(fb) = self.json::<serde_json::Value>(&format!(
-                    "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/feedback/user/{uid}",
-                    self.le
-                ))
-            {
-                feedback.read_feedback_object(
-                    &fb,
-                    Some("User"),
-                    Some(uid),
-                    &self.le,
-                    score_denominator,
+            submitted = entry["Status"].as_u64().is_some_and(|v| v > 0)
+                || matches!(
+                    entry["Status"].as_str(),
+                    Some("Submitted" | "Published" | "1" | "2" | "3")
                 );
-            }
-            submitted = !submissions.is_empty() || feedback.score.is_some();
         }
 
+        // A successful API response can still omit attempts, files or Turnitin metadata.
+        progress("Loading submission history from LearningZone…", 2, 3);
+        if let Ok(html) = history {
+            merge_submission_reports(&mut submissions, &parse_submission_history_html(&html));
+        }
+        progress("Loading feedback and grades…", 2, 3);
+        if !got_feedback
+            && let Some(uid) = self.whoami_user_id()
+            && let Ok(fb) = self.json::<serde_json::Value>(&format!(
+                "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/feedback/user/{uid}",
+                self.le
+            ))
+        {
+            feedback.rubrics = self.rubric_reports(course_id, folder_id, &fb);
+            feedback.read_feedback_object(
+                &fb,
+                Some("User"),
+                Some(uid),
+                &self.le,
+                score_denominator,
+            );
+        }
+
+        let mut feedback_page = None;
+        let mut feedback_date = None;
+        // Feedback may be the only page that includes a submission table.
+        if let Ok(list) = list {
+            let dom = folder_dom(&list);
+            if let Some((sent, score)) = folder_status(&dom).remove(&folder_id) {
+                submitted |= sent;
+                feedback.score = feedback.score.or(score);
+            }
+            if let Some(path) = feedback_link_dom(&dom, course_id, folder_id) {
+                if let Ok(page) = self.get_text(&path) {
+                    feedback_date = feedback_timestamp(&page);
+                    merge_submission_reports(
+                        &mut submissions,
+                        &parse_submission_history_html(&page),
+                    );
+                }
+                feedback_page = Some(path);
+            }
+        }
+        submitted |= !submissions.is_empty() || feedback.score.is_some();
         Ok(AssignmentDetail {
             id: folder_id,
             course_id,
@@ -1761,7 +2083,10 @@ impl Client {
             submissions_rule,
             submitted,
             score: feedback.score,
+            feedback_date,
+            feedback_page,
             feedback_text: feedback.feedback_text,
+            rubrics: feedback.rubrics,
             feedback_attachments: feedback.feedback_attachments,
             submissions,
         })
@@ -1778,12 +2103,7 @@ impl Client {
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
         ensure!(!files.is_empty(), "Select at least one file to submit.");
-        #[derive(Deserialize)]
-        struct XsrfTokens {
-            #[serde(rename = "referrerToken")]
-            referrer_token: String,
-        }
-        let xsrf: XsrfTokens = self.json("/d2l/lp/auth/xsrf-tokens")?;
+        let csrf = self.csrf_token()?;
         let boundary = format!(
             "RustZoneSubmitBoundary{:x}",
             std::time::SystemTime::now()
@@ -1869,15 +2189,24 @@ impl Client {
             .header("Cookie", &self.cookie)
             .header("User-Agent", "RustZone/0.2 (student desktop client)")
             .header("Referer", &format!("{BASE}/d2l/home/{course_id}"))
-            .header("Origin", BASE)
-            .header("X-Csrf-Token", &xsrf.referrer_token)
+            .header("Origin", crate::instance::origin())
+            .header("X-Csrf-Token", csrf.as_str())
             .header(
                 "Content-Type",
                 &format!("multipart/mixed; boundary={boundary}"),
             )
             .header("Content-Length", &total_len.to_string())
+            .config()
+            .timeout_global(None)
+            .timeout_resolve(Some(std::time::Duration::from_secs(45)))
+            .timeout_connect(Some(std::time::Duration::from_secs(45)))
+            .timeout_per_write(Some(std::time::Duration::from_secs(45)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(90)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(45)))
+            .build()
             .send(ureq::SendBody::from_reader(&mut reader))
             .context("Failed to upload assignment submission")?;
+        self.check_session_status(resp.status().as_u16(), &csrf);
         let status = resp.status().as_u16();
         ensure!(
             (200..=299).contains(&status),
@@ -1887,45 +2216,71 @@ impl Client {
     }
 
     pub fn deadlines(&self, course_id: u64) -> Vec<Deadline> {
-        let mut items = Vec::new();
-        let status_map = self
-            .get_text(&format!(
-                "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
-            ))
-            .map(|html| parse_folders_list_status_html(&html))
-            .unwrap_or_default();
-        if let Ok(folders) = self.json::<Vec<DropboxFolder>>(&format!(
-            "/d2l/api/le/{}/{course_id}/dropbox/folders/",
-            self.le
-        )) {
-            for folder in folders.into_iter().filter(|f| !f.is_hidden) {
-                let (submitted, score) = status_map
-                    .get(&folder.id)
-                    .map(|(s, sc)| (Some(*s), sc.clone()))
-                    .unwrap_or((None, None));
-                items.push(Deadline {
-                    id: folder.id,
-                    course_id,
-                    kind: DeadlineKind::Assignment,
-                    title: folder.name,
-                    due_date: folder.due_date,
-                    url: format!(
-                        "/d2l/lms/dropbox/user/folder_submit_files.d2l?db={}&ou={course_id}",
-                        folder.id
-                    ),
-                    submitted,
-                    score,
-                });
+        self.deadlines_batch(course_id, None).0
+    }
+
+    pub(crate) fn deadlines_batch(
+        &self,
+        course_id: u64,
+        batch: Option<&CalendarBatch>,
+    ) -> (Vec<Deadline>, bool) {
+        let (mut items, folders_ok, quizzes, calendar) = std::thread::scope(|scope| {
+            let quizzes = scope.spawn(|| self.quiz_list::<QuizPage>(course_id));
+            let calendar = scope.spawn(|| self.calendar_events(course_id, batch));
+            let mut items = Vec::new();
+            let folders = self.json::<Vec<DropboxFolder>>(&format!(
+                "/d2l/api/le/{}/{course_id}/dropbox/folders/",
+                self.le
+            ));
+            let mut folders_ok = folders.is_ok();
+            if let Ok(folders) = folders
+                && folders.iter().any(|f| !f.is_hidden)
+            {
+                let status_map = self
+                    .get_text(&format!(
+                        "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
+                    ))
+                    .map(|html| parse_folders_list_status_html(&html))
+                    .unwrap_or_else(|_| {
+                        folders_ok = false;
+                        Default::default()
+                    });
+                for folder in folders.into_iter().filter(|f| !f.is_hidden) {
+                    let (submitted, score) = status_map
+                        .get(&folder.id)
+                        .map(|(s, sc)| (Some(*s), sc.clone()))
+                        .unwrap_or((None, None));
+                    items.push(Deadline {
+                        id: folder.id,
+                        course_id,
+                        kind: DeadlineKind::Assignment,
+                        end_date: None,
+                        title: folder.name,
+                        due_date: folder.due_date,
+                        url: format!(
+                            "/d2l/lms/dropbox/user/folder_submit_files.d2l?db={}&ou={course_id}",
+                            folder.id
+                        ),
+                        submitted,
+                        score,
+                    });
+                }
             }
-        }
-        if let Ok(page) =
-            self.json::<QuizPage>(&format!("/d2l/api/le/{}/{course_id}/quizzes/", self.le))
-        {
+            (
+                items,
+                folders_ok,
+                quizzes.join().unwrap(),
+                calendar.join().unwrap(),
+            )
+        });
+        let complete = folders_ok && quizzes.is_ok() && calendar.is_some();
+        if let Ok(page) = quizzes {
             for quiz in page.objects.into_iter().filter(|q| q.is_active) {
                 items.push(Deadline {
                     id: quiz.quiz_id,
                     course_id,
                     kind: DeadlineKind::Quiz,
+                    end_date: None,
                     title: quiz.name,
                     due_date: quiz.due_date,
                     url: format!(
@@ -1937,21 +2292,47 @@ impl Client {
                 });
             }
         }
+        if let Some(calendar) = calendar {
+            calendar.merge(course_id, &mut items);
+        }
         items.sort_by(|a, b| match (&a.due_date, &b.due_date) {
             (Some(da), Some(db)) => da.cmp(db),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => a.title.cmp(&b.title),
         });
-        items
+        (items, complete)
     }
 
     pub fn image(&self, course: &Course) -> Result<PathBuf> {
         let target = self.cache.join(format!("course-{}.image", course.id));
-        if target.exists() {
+        if cache_fresh(&target, 86400) {
             return Ok(target);
         }
-        let mut response = self.response(&course.image_url)?;
+        let validator_path = target.with_extension("etag");
+        let validator = target
+            .is_file()
+            .then(|| crate::cache::read_json::<(String, String)>(&validator_path))
+            .flatten()
+            .filter(|(url, _)| *url == course.image_url);
+        let (mut response, _) = self.request(
+            &course.image_url,
+            false,
+            None,
+            validator.as_ref().map(|(_, tag)| tag.as_str()),
+        )?;
+        if response.status().as_u16() == 304 {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&target) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+                return Ok(target);
+            }
+            response = self.response(&course.image_url)?;
+        }
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned);
         ensure!(
             response
                 .headers()
@@ -1972,7 +2353,11 @@ impl Client {
             let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
             file.write_all(&bytes)?;
             drop(file);
+            let _ = fs::remove_file(&validator_path);
             crate::cache::rename_replacing(&temp, &target)?;
+            if let Some(tag) = etag {
+                let _ = crate::cache::write_json_atomic(&validator_path, &(&course.image_url, tag));
+            }
             Ok(())
         })();
         if write_res.is_err() {
@@ -2075,9 +2460,7 @@ impl Client {
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf> {
         ensure!(
-            (url.starts_with("/d2l/api/le/")
-                && (url.contains("/feedback/") || url.contains("/submissions/")))
-                || url.starts_with("/d2l/common/viewFile.d2lfile/"),
+            is_assignment_file_url(url),
             "Unsupported assignment file URL"
         );
         let clean_name = crate::cache::sanitize_name(name, "attachment", 140);
@@ -2109,7 +2492,7 @@ impl Client {
         }
     }
 
-    fn download_url_to_with_progress(
+    pub(crate) fn download_url_to_with_progress(
         &self,
         source: &str,
         target: &Path,
@@ -2117,14 +2500,14 @@ impl Client {
         allow_html: bool,
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
-        let url = Url::parse(BASE)?.join(source)?;
+        let url = Url::parse(crate::instance::origin())?.join(source)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!("Could not create download directory {}", parent.display())
             })?;
         }
         let started = std::time::Instant::now();
-        let (mut response, resolved) = self.request(url.as_str(), true, None)?;
+        let (mut response, resolved) = self.request(url.as_str(), true, None, None)?;
         if transfer::diagnostics() {
             eprintln!(
                 "Download headers in {:?}, redirected={}",
@@ -2169,12 +2552,12 @@ impl Client {
                 &mut file,
                 &temp,
                 |bytes, tag| {
-                    self.request(resolved.as_str(), true, Some((bytes, tag)))
+                    self.request(resolved.as_str(), true, Some((bytes, tag)), None)
                         .map(|(part, _)| part)
                 },
                 on_progress,
             )?;
-            file.sync_all()?;
+            file.flush()?;
             drop(file);
             crate::cache::rename_replacing(&temp, target)
                 .with_context(|| format!("Could not save downloaded file {}", target.display()))?;
@@ -2277,6 +2660,133 @@ fn parse_human_size(text: &str) -> u64 {
     (num * mult).round().max(0.0) as u64
 }
 
+pub(crate) fn is_assignment_file_url(url: &str) -> bool {
+    (url.starts_with("/d2l/api/le/")
+        && (url.contains("/feedback/") || url.contains("/submissions/")))
+        || url.starts_with("/d2l/common/viewFile.d2lfile/")
+}
+
+fn merge_submission_reports(submissions: &mut Vec<SubmissionRecord>, history: &[SubmissionRecord]) {
+    for record in history {
+        let Some(sub) = submissions.iter_mut().find(|s| s.id == record.id) else {
+            submissions.push(record.clone());
+            continue;
+        };
+        if sub.submission_date.is_none() {
+            sub.submission_date.clone_from(&record.submission_date);
+        }
+        if sub.files.is_empty() {
+            sub.files.clone_from(&record.files);
+            continue;
+        }
+        for found in &record.files {
+            let mut matches = sub
+                .files
+                .iter_mut()
+                .filter(|f| f.file_name == found.file_name);
+            let Some(file) = matches.next() else {
+                sub.files.push(found.clone());
+                continue;
+            };
+            if matches.next().is_some()
+                || record
+                    .files
+                    .iter()
+                    .filter(|f| f.file_name == found.file_name)
+                    .count()
+                    > 1
+            {
+                continue;
+            }
+            if file.size == 0 {
+                file.size = found.size;
+            }
+            // The student-facing history can provide a direct file link even
+            // when the API also reports an ID. Keep the ID for other actions.
+            if file.download_url.is_none()
+                && found
+                    .download_url
+                    .as_deref()
+                    .is_some_and(is_assignment_file_url)
+            {
+                file.download_url.clone_from(&found.download_url);
+            }
+            if let Some(info) = &found.turnitin {
+                let old = file.turnitin.get_or_insert_default();
+                old.similarity = info.similarity.or(old.similarity);
+                old.pending = old.similarity.is_none() && (old.pending || info.pending);
+                if info.grading_url.is_some() {
+                    old.grading_url.clone_from(&info.grading_url);
+                }
+                if info.report_url.is_some() {
+                    old.report_url.clone_from(&info.report_url);
+                }
+            }
+        }
+    }
+}
+
+fn folder_dom(html: &str) -> markup5ever_rcdom::RcDom {
+    use html5ever::{parse_document, tendril::TendrilSink};
+    parse_document(markup5ever_rcdom::RcDom::default(), Default::default()).one(html)
+}
+
+fn feedback_link(html: &str, course: u64, folder: u64) -> Option<String> {
+    feedback_link_dom(&folder_dom(html), course, folder)
+}
+
+fn feedback_link_dom(dom: &markup5ever_rcdom::RcDom, course: u64, folder: u64) -> Option<String> {
+    use markup5ever_rcdom::NodeData;
+    let base = Url::parse(crate::instance::origin()).ok()?;
+    let mut nodes = vec![dom.document.clone()];
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.children.borrow().iter().cloned());
+        if let NodeData::Element { name, attrs, .. } = &node.data
+            && name.local.as_ref() == "a"
+            && let Some(attr) = attrs
+                .borrow()
+                .iter()
+                .find(|a| a.name.local.as_ref() == "href")
+            && let Ok(link) = base.join(&attr.value)
+            && link.origin() == base.origin()
+            && link.path().starts_with("/d2l/lms/dropbox/user/")
+            && link.path().contains("feedback")
+            && link
+                .query_pairs()
+                .any(|(k, v)| k == "db" && v == folder.to_string())
+            && link
+                .query_pairs()
+                .any(|(k, v)| k == "ou" && v == course.to_string())
+        {
+            return Some(link[url::Position::BeforePath..url::Position::AfterQuery].to_string());
+        }
+    }
+    None
+}
+
+fn feedback_timestamp(html: &str) -> Option<String> {
+    let text = strip_html_plain(html);
+    let (_, after) = text.split_once("Feedback Date")?;
+    // Inline labels can run directly into the time, e.g. "AMAttached Files".
+    let value = after.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+    let (prefix, rest) = value.split_once(':')?;
+    let minutes = rest.get(..2)?;
+    if prefix.len() > 40
+        || !prefix.ends_with(|c: char| c.is_ascii_digit())
+        || !minutes.as_bytes().iter().all(u8::is_ascii_digit)
+        || minutes.parse::<u8>().ok()? >= 60
+    {
+        return None;
+    }
+    let suffix = rest[2..].trim_start().get(..2).unwrap_or_default();
+    let period = if suffix.eq_ignore_ascii_case("am") || suffix.eq_ignore_ascii_case("pm") {
+        format!(" {suffix}")
+    } else {
+        String::new()
+    };
+    Some(format!("{prefix}:{minutes}{period}"))
+}
+
 /// Parses Brightspace's student submission history HTML page (`/d2l/lms/dropbox/user/folders_history.d2l`)
 /// into `SubmissionRecord`s when `GET .../submissions/mysubmissions/` returns HTTP 403.
 pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord> {
@@ -2303,7 +2813,10 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
 
     fn collect_text(node: &Handle, out: &mut String) {
         match &node.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Text { contents } => {
+                out.push_str(&contents.borrow());
+                out.push(' ');
+            }
             NodeData::Element { .. } | NodeData::Document => {
                 for child in node.children.borrow().iter() {
                     collect_text(child, out);
@@ -2356,38 +2869,126 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
     let mut tables = Vec::new();
     find_tables(&dom.document, &mut tables);
 
-    let target = tables.into_iter().find(|t| {
-        attr(t, "summary").is_some_and(|s| s.to_ascii_lowercase().contains("submission"))
-            || clean_text(t).contains("Submission ID")
-    });
-    let Some(table) = target else {
-        return Vec::new();
-    };
-
+    // An outer layout table can contain the same text as the actual history table.
     let mut rows = Vec::new();
-    collect_rows(&table, &mut rows);
+    for table in tables {
+        let mut candidates = Vec::new();
+        collect_rows(&table, &mut candidates);
+        let header = candidates.iter().any(|tr| {
+            tr.children.borrow().iter().any(|cell| {
+                matches!(elem_name(cell), Some("th" | "td"))
+                    && clean_text(cell).to_ascii_lowercase().trim_end_matches(':')
+                        == "submission id"
+            })
+        });
+        if header
+            || attr(&table, "summary")
+                .is_some_and(|s| s.to_ascii_lowercase().contains("submission"))
+        {
+            rows.extend(candidates);
+        }
+    }
 
+    fn safe_link(cell: &Handle) -> Option<String> {
+        let mut links = Vec::new();
+        find_links(cell, &mut links);
+        links.into_iter().find_map(|(href, _)| {
+            let base = Url::parse(crate::instance::origin()).ok()?;
+            let url = base.join(&href).ok()?;
+            let host = url.domain()?;
+            (url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && ((url.origin() == base.origin()
+                    && url.path().starts_with("/d2l/")
+                    && !href.starts_with('#'))
+                    || host == "turnitin.com"
+                    || host.ends_with(".turnitin.com")
+                    || host == "turnitinuk.com"
+                    || host.ends_with(".turnitinuk.com")))
+            .then(|| url.into())
+        })
+    }
+    fn percent(value: &str) -> Option<u8> {
+        let before = value.split_once('%')?.0.trim_end();
+        let n = before
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<u8>()
+            .ok()?;
+        (n <= 100).then_some(n)
+    }
     let mut submissions: Vec<SubmissionRecord> = Vec::new();
+    let mut headings = Vec::<String>::new();
     for tr in rows {
         let cells: Vec<Handle> = tr
             .children
             .borrow()
             .iter()
-            .filter(|c| elem_name(c) == Some("td"))
+            .filter(|c| matches!(elem_name(c), Some("td" | "th")))
             .cloned()
             .collect();
-        if cells.len() < 3 {
+        if cells.len() < 2 {
             continue;
         }
-        let id_str = clean_text(&cells[0]);
-        let date_str = clean_text(&cells[2]);
-        let cell_text = clean_text(&cells[1]);
+        let labels: Vec<_> = cells
+            .iter()
+            .map(|c| clean_text(c).to_ascii_lowercase())
+            .collect();
+        if labels
+            .iter()
+            .any(|v| v.trim_end_matches(':') == "submission id")
+            || cells.iter().all(|c| elem_name(c) == Some("th"))
+        {
+            headings = labels;
+            continue;
+        }
+        let index = |needle: &str| headings.iter().position(|v| v.contains(needle));
+        let offset = usize::from(
+            cells.len() + 1 == headings.len()
+                && index("submission id") == Some(0)
+                && !submissions.is_empty()
+                && labels[0].parse::<u64>().is_err(),
+        );
+        let cell = |i: usize| cells.get(i.checked_sub(offset)?);
+        let id_str = cell(index("submission id").unwrap_or(0))
+            .map(clean_text)
+            .unwrap_or_default();
+        let Some(file_cell) = cell(index("submission(s)").unwrap_or(1)) else {
+            continue;
+        };
+        let date_str = index("date submitted")
+            .or_else(|| index("submission date"))
+            .or_else(|| index("submitted on"))
+            .and_then(cell)
+            .or_else(|| cells.last())
+            .map(clean_text)
+            .filter(|v| !v.contains('%') && v.chars().any(|c| c.is_ascii_digit()))
+            .unwrap_or_default();
+        let similarity = index("similarity")
+            .or_else(|| index("originality"))
+            .or_else(|| index("turnitin"))
+            .and_then(cell)
+            .or_else(|| {
+                cells
+                    .iter()
+                    .skip(2 - offset)
+                    .find(|c| percent(&clean_text(c)).is_some())
+            });
+        let inline = index("inline feedback")
+            .or_else(|| index("online grading"))
+            .and_then(cell);
+        let cell_text = clean_text(file_cell);
         let size = parse_human_size(&cell_text);
 
         let mut links = Vec::new();
-        find_links(&cells[1], &mut links);
+        find_links(file_cell, &mut links);
         let mut files = Vec::new();
         for (href, label) in links {
+            let href = href
+                .strip_prefix(crate::instance::origin())
+                .unwrap_or(&href)
+                .to_owned();
             if !href.starts_with("/d2l/") {
                 continue;
             }
@@ -2410,10 +3011,26 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
                 file_name: decoded_name,
                 size,
                 download_url: Some(href),
+                turnitin: None,
             });
         }
-
-        if let Ok(sub_id) = id_str.parse::<u64>() {
+        if let [file] = files.as_mut_slice()
+            && (similarity.is_some() || inline.is_some())
+        {
+            let status = similarity.map(clean_text).unwrap_or_default();
+            let similarity_score = percent(&status);
+            file.turnitin = Some(Turnitin {
+                similarity: similarity_score,
+                report_url: similarity.and_then(safe_link),
+                grading_url: inline.and_then(safe_link),
+                pending: similarity_score.is_none()
+                    && status.to_ascii_lowercase().contains("pending"),
+            });
+        }
+        let number = id_str
+            .trim_start_matches("Submission ID")
+            .trim_start_matches([' ', ':', '#']);
+        if let Ok(sub_id) = number.parse::<u64>() {
             submissions.push(SubmissionRecord {
                 id: sub_id,
                 submission_date: (!date_str.is_empty()).then_some(date_str),
@@ -2435,8 +3052,11 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
 pub(crate) fn parse_folders_list_status_html(
     html: &str,
 ) -> std::collections::HashMap<u64, (bool, Option<String>)> {
-    use html5ever::{parse_document, tendril::TendrilSink};
-    use markup5ever_rcdom::{Handle, NodeData, RcDom};
+    folder_status(&folder_dom(html))
+}
+
+fn folder_status(dom: &markup5ever_rcdom::RcDom) -> HashMap<u64, (bool, Option<String>)> {
+    use markup5ever_rcdom::{Handle, NodeData};
 
     fn elem_name(node: &Handle) -> Option<&str> {
         match &node.data {
@@ -2504,7 +3124,6 @@ pub(crate) fn parse_folders_list_status_html(
         }
     }
 
-    let dom = parse_document(RcDom::default(), Default::default()).one(html);
     let mut trs = Vec::new();
     collect_trs(&dom.document, &mut trs);
 
@@ -2724,6 +3343,17 @@ mod tests {
     }
 
     #[test]
+    fn csrf_is_scoped_to_client_and_rejection_invalidates_only_matching_token() {
+        let client = Client::test_with_teaching_courses(&[]);
+        let slot = client.caches.lock().unwrap().csrf.clone();
+        *slot.lock().unwrap() = Some(("current".into(), std::time::Instant::now()));
+        client.check_session_status(403, "expired");
+        assert_eq!(client.clone().csrf_token().unwrap(), "current");
+        client.check_session_status(403, "current");
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn parses_news_grades_and_deadlines_schemas() {
         let news: Vec<NewsItem> = serde_json::from_str(
             r#"[{"Id":1,"Title":"Welcome","Body":{"Text":"Hello","Html":"<p>Hello</p>"},"StartDate":"2026-10-01T09:00:00.000Z","IsPublished":true,"IsHidden":false}]"#,
@@ -2774,6 +3404,7 @@ mod tests {
             id,
             course_id: 1,
             kind: DeadlineKind::Assignment,
+            end_date: None,
             title: title.into(),
             due_date: due.map(str::to_owned),
             url: "https://learningzone.dmu.ac.uk/d2l/lms/dropbox/1".into(),
@@ -2804,6 +3435,111 @@ mod tests {
         assert!(ics.contains("SUMMARY:[ASSIGNMENT] Essay\\, Part 1 — Algorithms"));
         assert!(ics.contains("TRIGGER:-PT24H"));
         assert!(!ics.contains("Open Exercise"));
+    }
+
+    #[test]
+    fn feedback_time_stops_before_inline_attachment_controls() {
+        assert_eq!(feedback_timestamp("<span>Feedback Date</span><span>28 October 2026 10:48 AM</span><span>Attached Files Download All Files</span>").as_deref(), Some("28 October 2026 10:48 AM"));
+        assert_eq!(
+            feedback_timestamp("Feedback Date 28 October 2026 16:48Attached Files").as_deref(),
+            Some("28 October 2026 16:48")
+        );
+    }
+
+    #[test]
+    fn feedback_page_matches_course_and_assignment_and_keeps_file_id_and_link() {
+        let html =
+            r#"<a href="/d2l/lms/dropbox/user/folder_feedback.d2l?db=77&amp;ou=12">Feedback</a>"#;
+        assert!(feedback_link(html, 13, 77).is_none());
+        assert!(feedback_link(html, 12, 7).is_none());
+        assert_eq!(
+            feedback_link(html, 12, 77).as_deref(),
+            Some("/d2l/lms/dropbox/user/folder_feedback.d2l?db=77&ou=12")
+        );
+        assert_eq!(
+            feedback_timestamp("<div>Feedback Date</div><div>08 December 2025 8:34 AM</div>")
+                .as_deref(),
+            Some("08 December 2025 8:34 AM")
+        );
+        let mut records = vec![SubmissionRecord {
+            id: 123,
+            files: vec![SubmissionFile {
+                file_id: 7,
+                file_name: "report.pdf".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let html = r#"<table><tr><th>Submission ID</th><th>Submission(s)</th><th>Turnitin Similarity</th><th>Date Submitted</th></tr><tr><td>123</td><td><a href="/d2l/common/viewFile.d2lfile/report.pdf">report.pdf</a></td><td>Pending</td><td>15 November 2025</td></tr></table>"#;
+        merge_submission_reports(&mut records, &parse_submission_history_html(html));
+        assert_eq!(records[0].files[0].file_id, 7);
+        assert_eq!(
+            records[0].files[0].download_url.as_deref(),
+            Some("/d2l/common/viewFile.d2lfile/report.pdf")
+        );
+        assert!(records[0].files[0].turnitin.as_ref().unwrap().pending);
+    }
+
+    #[test]
+    fn feedback_recovers_empty_and_partial_submission_history() {
+        let page = r#"<table><tr><td><table><tr><th>Submission ID</th><th>Submission(s)</th><th>Turnitin Similarity</th><th>Date Submitted</th></tr>
+        <tr><th>Submission ID: 123</th><td><a href="/d2l/common/viewFile.d2lfile/essay.pdf">Essay</a></td><td>21 % Similar 21 % No Report</td><td>15 November 2025</td></tr>
+        <tr><td>122</td><td><a href="/d2l/common/viewFile.d2lfile/draft.pdf">Draft</a></td><td>Pending</td><td>14 November 2025</td></tr></table></td></tr></table>"#;
+        let records = parse_submission_history_html(page);
+        for mut subs in [
+            vec![],
+            vec![SubmissionRecord {
+                id: 123,
+                ..Default::default()
+            }],
+        ] {
+            merge_submission_reports(&mut subs, &records);
+            merge_submission_reports(&mut subs, &records);
+            assert_eq!(subs.len(), 2);
+            assert_eq!(subs[0].files.len(), 1);
+            assert_eq!(
+                subs[0].files[0].turnitin.as_ref().unwrap().similarity,
+                Some(21)
+            );
+            assert_eq!(subs[0].submission_date.as_deref(), Some("15 November 2025"));
+        }
+    }
+
+    #[test]
+    fn turnitin_history_separates_file_reports_and_submission_dates() {
+        let html = r#"<table><tr><th>Submission ID</th><th>Submission(s)</th><th>Turnitin® Similarity</th><th>Inline Feedback</th><th>Date Submitted</th></tr>
+            <tr><td rowspan="2">609245</td><td><a href="/d2l/common/viewFile.d2lfile/Final%20DPIA.docx">Report</a></td>
+            <td><a href="/d2l/Turnitin/report">21 % Similar 21 % No Report</a></td>
+            <td><a href="https://ev.turnitinuk.com/grade">View Turnitin Online Grading</a></td>
+            <td>15 November 2025 8:36 PM</td></tr>
+            <tr><td><a href="/d2l/common/viewFile.d2lfile/Other.pdf">Other</a></td>
+            <td>0 %</td><td><a href="javascript:void(0)">Grade</a></td><td></td></tr>
+            <tr><td>12</td><td><a href="/d2l/common/viewFile.d2lfile/Third.pdf">Third</a></td>
+            <td>No Report</td><td><a href="https://turnitin.com.invalid/report">View</a></td><td>16 November 2025</td></tr></table>"#;
+        let subs = parse_submission_history_html(html);
+        assert_eq!(subs.len(), 2);
+        assert_eq!(
+            subs[0].submission_date.as_deref(),
+            Some("15 November 2025 8:36 PM")
+        );
+        let first = subs[0].files[0].turnitin.as_ref().unwrap();
+        assert_eq!(first.similarity, Some(21));
+        assert!(
+            first
+                .report_url
+                .as_deref()
+                .unwrap()
+                .ends_with("/d2l/Turnitin/report")
+        );
+        assert_eq!(
+            first.grading_url.as_deref(),
+            Some("https://ev.turnitinuk.com/grade")
+        );
+        let second = subs[0].files[1].turnitin.as_ref().unwrap();
+        assert_eq!(second.similarity, Some(0));
+        assert!(second.grading_url.is_none());
+        let third = subs[1].files[0].turnitin.as_ref().unwrap();
+        assert!(third.similarity.is_none() && third.grading_url.is_none());
     }
 
     #[test]

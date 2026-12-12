@@ -73,12 +73,6 @@ pub fn find_secret_tool() -> Option<PathBuf> {
     fixed.is_file().then_some(fixed)
 }
 
-#[cfg(target_os = "macos")]
-fn find_security_tool() -> Option<PathBuf> {
-    let fixed = PathBuf::from("/usr/bin/security");
-    fixed.is_file().then_some(fixed)
-}
-
 pub fn keyring_available() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -86,7 +80,7 @@ pub fn keyring_available() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        find_security_tool().is_some()
+        true
     }
     #[cfg(target_os = "windows")]
     {
@@ -137,9 +131,12 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Stores DMU credentials in the system keyring (`secret-tool` on Linux, Keychain `security` on macOS).
-/// The secret is passed on stdin and never appears on the command line.
+/// Stores credentials in the system keyring without placing secrets on the command line.
 pub fn save_credentials(username: &str, password: &str) -> Result<()> {
+    ensure!(
+        crate::instance::dmu(),
+        "Use interactive browser sign-in for this institution."
+    );
     let username = username.trim();
     ensure!(!username.is_empty(), "DMU username cannot be empty.");
     ensure!(!password.is_empty(), "DMU password cannot be empty.");
@@ -155,30 +152,11 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let tool = find_security_tool()
-            .context("`/usr/bin/security` is not available; cannot access macOS Keychain.")?;
-        let hex_payload = hex_encode(payload.as_bytes());
-        let mut child = Command::new(tool)
-            .arg("-i")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Failed to run macOS security tool")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            writeln!(
-                stdin,
-                "add-generic-password -U -a {KEYRING_KIND} -s {KEYRING_APP} -l \"RustZone DMU LearningZone\" -X {hex_payload}"
-            )?;
-        }
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "Failed to save credentials to macOS Keychain: {}",
-                stderr.trim()
-            );
-        }
+        security_framework::passwords::set_generic_password(
+            KEYRING_APP,
+            KEYRING_KIND,
+            payload.as_bytes(),
+        )?;
         Ok(())
     }
 
@@ -253,6 +231,9 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
 }
 
 pub fn load_credentials() -> Option<SavedCredentials> {
+    if !crate::instance::dmu() {
+        return None;
+    }
     #[cfg(target_os = "android")]
     {
         let raw = crate::android_bridge::load_credentials()?;
@@ -262,32 +243,14 @@ pub fn load_credentials() -> Option<SavedCredentials> {
 
     #[cfg(target_os = "macos")]
     {
-        let tool = find_security_tool()?;
-        let output = Command::new(tool)
-            .args([
-                "find-generic-password",
-                "-a",
-                KEYRING_KIND,
-                "-s",
-                KEYRING_APP,
-                "-w",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let raw = String::from_utf8_lossy(&output.stdout);
+        let raw =
+            security_framework::passwords::get_generic_password(KEYRING_APP, KEYRING_KIND).ok()?;
+        let raw = std::str::from_utf8(&raw).ok()?;
         let trimmed = raw.trim();
-        let creds: SavedCredentials = serde_json::from_str(trimmed)
-            .ok()
-            .or_else(|| {
-                let decoded = hex_decode(trimmed)?;
-                serde_json::from_slice(&decoded).ok()
-            })?;
+        let creds: SavedCredentials = serde_json::from_str(trimmed).ok().or_else(|| {
+            let decoded = hex_decode(trimmed)?;
+            serde_json::from_slice(&decoded).ok()
+        })?;
         (!creds.username.trim().is_empty() && !creds.password.is_empty()).then_some(creds)
     }
 
@@ -342,10 +305,26 @@ pub fn load_credentials() -> Option<SavedCredentials> {
 }
 
 pub fn has_saved_credentials() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        crate::instance::dmu()
+            && ItemSearchOptions::new()
+                .class(ItemClass::generic_password())
+                .service(KEYRING_APP)
+                .account(KEYRING_KIND)
+                .load_attributes(true)
+                .search()
+                .is_ok_and(|items| !items.is_empty())
+    }
+    #[cfg(not(target_os = "macos"))]
     load_credentials().is_some()
 }
 
 pub fn clear_credentials() -> Result<()> {
+    if !crate::instance::dmu() {
+        return Ok(());
+    }
     #[cfg(target_os = "android")]
     {
         crate::android_bridge::clear_credentials()
@@ -353,21 +332,12 @@ pub fn clear_credentials() -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let Some(tool) = find_security_tool() else {
-            return Ok(());
-        };
-        let _ = Command::new(tool)
-            .args([
-                "delete-generic-password",
-                "-a",
-                KEYRING_KIND,
-                "-s",
-                KEYRING_APP,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Err(e) =
+            security_framework::passwords::delete_generic_password(KEYRING_APP, KEYRING_KIND)
+            && e.code() != -25300
+        {
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -457,7 +427,13 @@ pub fn find_chromium() -> Option<PathBuf> {
                 }
             }
         }
-        let exe_names = ["msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe", "chromium.exe"];
+        let exe_names = [
+            "msedge.exe",
+            "chrome.exe",
+            "brave.exe",
+            "vivaldi.exe",
+            "chromium.exe",
+        ];
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 for name in exe_names {
@@ -471,7 +447,7 @@ pub fn find_chromium() -> Option<PathBuf> {
         return None;
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         let candidates = [
             "chromium",
@@ -507,60 +483,25 @@ pub fn find_chromium() -> Option<PathBuf> {
 }
 
 fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        let mut pids = Vec::new();
-        let script = r#"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($env:RUSTZONE_AUTH_NEEDLE, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -ExpandProperty ProcessId"#;
-        if let Ok(output) = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ])
-            .env("RUSTZONE_AUTH_NEEDLE", needle)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            && output.status.success()
-        {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<u32>()
-                    && pid != my_pid
-                {
-                    pids.push(pid);
-                }
-            }
-        }
-        pids
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut pids = Vec::new();
-        if let Ok(output) = Command::new("pgrep")
-            .args(["-f", "--", needle])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            && output.status.success()
-        {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<u32>()
-                    && pid != my_pid
-                {
-                    pids.push(pid);
-                }
-            }
-        }
-        pids
+        use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
+        let Ok(system) = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_processes(ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always)),
+        ) else {
+            return Vec::new();
+        };
+        // Match a complete argument for our dedicated profile only. Substrings
+        // could also match another profile with the same directory prefix.
+        system
+            .processes()
+            .iter()
+            .filter_map(|(pid, process)| {
+                let id = pid.as_u32();
+                (id != my_pid && process.cmd().iter().any(|arg| arg == needle)).then_some(id)
+            })
+            .collect()
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -597,13 +538,7 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
 fn pid_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        pid > 0 && pid <= i32::MAX as u32 && unsafe { libc::kill(pid as i32, 0) == 0 }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -682,7 +617,12 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"] {
+    for lock in [
+        "SingletonLock",
+        "SingletonSocket",
+        "SingletonCookie",
+        "lockfile",
+    ] {
         let path = profile.join(lock);
         if path.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&path);
@@ -690,7 +630,37 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
     }
 }
 
+// A job confines cleanup to the browser launched for this login. The kernel
+// closes the job even on abrupt exit, including its remaining child processes.
+#[cfg(target_os = "windows")]
+fn browser_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return None;
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0
+            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
+        {
+            return None;
+        }
+        Some(job)
+    }
+}
+
 struct BrowserGuard {
+    #[cfg(target_os = "windows")]
+    job: Option<std::os::windows::io::OwnedHandle>,
     child: Child,
     port: u16,
     profile: PathBuf,
@@ -700,6 +670,11 @@ struct BrowserGuard {
 impl Drop for BrowserGuard {
     fn drop(&mut self) {
         shutdown_browser(&mut self.child, self.port);
+        #[cfg(target_os = "windows")]
+        if self.job.take().is_none() {
+            cleanup_stale_auth_browsers(&self.profile);
+        }
+        #[cfg(not(target_os = "windows"))]
         cleanup_stale_auth_browsers(&self.profile);
         if self.remove_profile_on_drop {
             let _ = std::fs::remove_dir_all(&self.profile);
@@ -730,6 +705,7 @@ fn launch_and_monitor_browser(
     remove_profile_on_drop: bool,
 ) -> Result<MonitorResult> {
     crate::api::private_dir(profile)?;
+    #[cfg(not(target_os = "windows"))]
     cleanup_stale_auth_browsers(profile);
 
     let port = pick_free_port()?;
@@ -784,13 +760,28 @@ fn launch_and_monitor_browser(
         .spawn()
         .with_context(|| format!("Failed to launch {}", browser.display()))?;
     let mut guard = BrowserGuard {
+        #[cfg(target_os = "windows")]
+        job: browser_job(&child),
         child,
         port,
         profile: profile.to_path_buf(),
         remove_profile_on_drop,
     };
 
-    monitor_cdp_for_cookies(&mut guard.child, port, cookie_file, login_url, silent, creds)
+    let result = monitor_cdp_for_cookies(
+        &mut guard.child,
+        port,
+        cookie_file,
+        login_url,
+        silent,
+        creds,
+    );
+    #[cfg(target_os = "windows")]
+    if matches!(result, Ok(MonitorResult::RetryableStartupExit(_))) {
+        // Legacy orphan or an existing profile lock: fall back to profile-specific cleanup.
+        guard.job.take();
+    }
+    result
 }
 
 /// Launches Chromium against LearningZone SSO (`idpedir.dmu.ac.uk` + Microsoft Entra ID + MFA),
@@ -807,10 +798,12 @@ fn launch_and_monitor_browser(
 pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
     #[cfg(target_os = "android")]
     {
-        let login_url = format!("{BASE}/d2l/home");
+        let login_url = crate::instance::login().to_owned();
         if silent {
             if !has_saved_profile() && load_credentials().is_none() {
-                return Ok(LoginOutcome::NeedsInteractive("no saved session or credentials".into()));
+                return Ok(LoginOutcome::NeedsInteractive(
+                    "no saved session or credentials".into(),
+                ));
             }
             match crate::android_bridge::silent_webview_login(&login_url, Duration::from_secs(45))?
             {
@@ -819,7 +812,9 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
                         cache::save_cookie_atomic(cookie_file, &cookie_header)?;
                         return Ok(LoginOutcome::SignedIn);
                     }
-                    return Ok(LoginOutcome::NeedsInteractive("captured session was not accepted".into()));
+                    return Ok(LoginOutcome::NeedsInteractive(
+                        "captured session was not accepted".into(),
+                    ));
                 }
                 crate::android_bridge::SilentLoginOutcome::InvalidCredentials => {
                     return Ok(LoginOutcome::InvalidCredentials);
@@ -850,7 +845,7 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
                 "no saved session or credentials".into(),
             ));
         }
-        let login_url = format!("{BASE}/d2l/home");
+        let login_url = crate::instance::login().to_owned();
 
         match launch_and_monitor_browser(
             &browser,
@@ -864,9 +859,9 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
             MonitorResult::Outcome(outcome) => Ok(outcome),
             MonitorResult::RetryableStartupExit(status) => {
                 if silent {
-                    return Ok(LoginOutcome::NeedsInteractive(
-                        format!("headless browser exited during startup ({status})"),
-                    ));
+                    return Ok(LoginOutcome::NeedsInteractive(format!(
+                        "headless browser exited during startup ({status})"
+                    )));
                 }
                 // On Windows, Chromium can hand off the launch to an existing browser
                 // for this profile and exit successfully, leaving our debug port unopened.
@@ -888,7 +883,9 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
                 )? {
                     MonitorResult::Outcome(outcome) => Ok(outcome),
                     MonitorResult::RetryableStartupExit(status) => {
-                        bail!("The sign-in browser exited before connecting, even with a temporary profile ({status}).")
+                        bail!(
+                            "The sign-in browser exited before connecting, even with a temporary profile ({status})."
+                        )
                     }
                 }
             }
@@ -966,7 +963,7 @@ fn pick_auth_page(targets: Vec<CdpTarget>) -> Option<CdpTarget> {
         .collect();
     if let Some(ix) = pages.iter().position(|t| {
         let u = t.url.to_ascii_lowercase();
-        u.contains("learningzone.dmu.ac.uk")
+        u.contains(crate::instance::host())
             || u.contains("idpedir.dmu.ac.uk")
             || u.contains("login.microsoftonline.com")
     }) {
@@ -1151,9 +1148,7 @@ fn eval_on_page(
     req_id: &mut u64,
     js: &str,
 ) -> Option<serde_json::Value> {
-    let need_connect = cached
-        .as_ref()
-        .is_none_or(|(url, _)| url != page_ws_url);
+    let need_connect = cached.as_ref().is_none_or(|(url, _)| url != page_ws_url);
     if need_connect {
         let sock = CdpSocket::connect(page_ws_url).ok()?;
         *cached = Some((page_ws_url.to_owned(), sock));
@@ -1180,6 +1175,9 @@ fn handle_page_step(
     creds: Option<&SavedCredentials>,
     state: &mut AutofillState,
 ) -> PageAction {
+    if !crate::instance::dmu() {
+        return PageAction::Continue;
+    }
     let Ok(parsed) = Url::parse(page_url) else {
         return PageAction::Continue;
     };
@@ -1205,7 +1203,9 @@ fn handle_page_step(
     if host == "idpedir.dmu.ac.uk" {
         let Some(creds) = creds else {
             if silent {
-                let first = state.idp_seen_without_creds_at.get_or_insert_with(Instant::now);
+                let first = state
+                    .idp_seen_without_creds_at
+                    .get_or_insert_with(Instant::now);
                 if first.elapsed() > Duration::from_millis(1800) {
                     return PageAction::NeedsInteractive(
                         "saved credentials unavailable in keyring".into(),
@@ -1445,7 +1445,9 @@ fn shutdown_browser(child: &mut Child, port: u16) {
         .http_status_as_error(false)
         .build()
         .into();
-    if let Ok(mut resp) = agent.get(&format!("http://127.0.0.1:{port}/json/version")).call()
+    if let Ok(mut resp) = agent
+        .get(&format!("http://127.0.0.1:{port}/json/version"))
+        .call()
         && let Ok(ver) = resp.body_mut().read_json::<CdpVersion>()
         && let Ok(mut ws) = CdpSocket::connect(&ver.ws_url)
     {
@@ -1462,7 +1464,7 @@ fn shutdown_browser(child: &mut Child, port: u16) {
 
 fn domain_matches_learningzone(domain: &str) -> bool {
     let d = domain.trim_start_matches('.').to_ascii_lowercase();
-    d == "learningzone.dmu.ac.uk" || d == "dmu.ac.uk"
+    d == crate::instance::host() || (crate::instance::dmu() && d == "dmu.ac.uk")
 }
 
 fn build_learningzone_cookie_header(cookies: &[CdpCookie]) -> Option<String> {
@@ -1471,7 +1473,11 @@ fn build_learningzone_cookie_header(cookies: &[CdpCookie]) -> Option<String> {
         .filter(|c| domain_matches_learningzone(&c.domain) && !c.name.is_empty())
         .collect();
     // Prefer exact host cookies (`learningzone.dmu.ac.uk`) over broader `.dmu.ac.uk` cookies.
-    relevant.sort_by_key(|c| c.domain.trim_start_matches('.').eq_ignore_ascii_case("dmu.ac.uk"));
+    relevant.sort_by_key(|c| {
+        c.domain
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case("dmu.ac.uk")
+    });
     let mut seen = std::collections::HashSet::new();
     let mut deduped = Vec::new();
     for c in relevant {

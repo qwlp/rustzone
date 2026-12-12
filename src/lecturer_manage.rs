@@ -3,13 +3,14 @@
 //! enroll.html. Server permissions remain authoritative for every request.
 use crate::{
     RustZone,
-    api::{BASE, Client, SubmissionFile, SubmissionRecord},
+    api::{Client, SubmissionFile, SubmissionRecord},
     lecturer::Kind,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rune::TextEdit;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+mod files;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ManageTab {
@@ -29,6 +30,22 @@ pub struct ManagedItem {
 }
 
 impl ManagedItem {
+    fn setting(&self, key: &str) -> String {
+        let v = if key == "GradeItemId" {
+            &self.raw[key]
+        } else {
+            match self.kind {
+                Kind::Module => &self.raw[format!("Module{key}")],
+                Kind::Assignment => &self.raw["Availability"][key],
+                _ => &self.raw[key],
+            }
+        };
+        v.as_str()
+            .map(str::to_owned)
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+            .unwrap_or_default()
+    }
+
     pub fn hidden(&self) -> bool {
         match self.kind {
             Kind::Quiz => !self.raw["IsActive"].as_bool().unwrap_or(false),
@@ -67,6 +84,7 @@ pub struct ClassMember {
 
 #[derive(Clone, Debug)]
 pub struct MarkingEntry {
+    pub edited_rubrics: Option<Value>,
     pub id: u64,
     pub entity_type: String,
     pub name: String,
@@ -76,6 +94,9 @@ pub struct MarkingEntry {
 
 #[derive(Default)]
 pub struct Management {
+    pub conditions: crate::views::release_conditions::Conditions,
+    pub criteria: Vec<crate::rubric::Criterion>,
+    pub replacement: Option<std::path::PathBuf>,
     pub tab: ManageTab,
     pub list_kind: Kind,
     pub generation: u64,
@@ -87,6 +108,9 @@ pub struct Management {
     pub title: TextEdit,
     pub body: TextEdit,
     pub due: TextEdit,
+    pub grade_item: TextEdit,
+    pub end: TextEdit,
+    pub start: TextEdit,
     pub hidden: bool,
     pub confirm_delete: bool,
     pub folders: Vec<ManagedItem>,
@@ -103,8 +127,13 @@ pub struct Management {
 
 impl Management {
     pub fn select_detail(&mut self, item: ManagedItem) {
+        self.conditions = Default::default();
+        self.replacement = None;
         self.title = TextEdit::new(&item.title);
         self.body = TextEdit::new(item.body());
+        self.start = TextEdit::new(item.setting("StartDate"));
+        self.end = TextEdit::new(item.setting("EndDate"));
+        self.grade_item = TextEdit::new(item.setting("GradeItemId"));
         self.due = TextEdit::new(item.due());
         self.hidden = item.hidden();
         self.selected = Some(item);
@@ -114,6 +143,9 @@ impl Management {
         self.selected.as_ref().is_some_and(|i| {
             self.title.text != i.title
                 || self.body.text != i.body()
+                || self.start.text != i.setting("StartDate")
+                || self.end.text != i.setting("EndDate")
+                || self.grade_item.text != i.setting("GradeItemId")
                 || self.due.text != i.due()
                 || self.hidden != i.hidden()
         })
@@ -123,6 +155,7 @@ impl Management {
             .and_then(|i| self.entries.get(i))
             .is_some_and(|e| {
                 !self.feedback_files.is_empty()
+                    || self.criteria.iter().any(|c| c.dirty())
                     || self.score.text != score_text(&e.feedback)
                     || self.feedback.text != plain(&e.feedback["Feedback"])
             })
@@ -139,6 +172,7 @@ impl Management {
             return;
         }
         if let Some(entry) = self.entries.get(index) {
+            self.criteria = crate::rubric::Criterion::load(&entry.feedback);
             self.score = TextEdit::new(score_text(&entry.feedback));
             self.feedback = TextEdit::new(plain(&entry.feedback["Feedback"]));
             self.selected_entry = Some(index);
@@ -151,6 +185,8 @@ impl Management {
 
 #[derive(Debug)]
 pub enum ManageData {
+    Conditions(Value),
+    ContentAction(String),
     Items(Vec<ManagedItem>),
     Detail(ManagedItem),
     Updated(ManagedItem),
@@ -186,6 +222,9 @@ pub struct ItemChanges {
     pub title: String,
     pub body: String,
     pub due: String,
+    pub grade_item: String,
+    pub end: String,
+    pub start: String,
     pub hidden: bool,
 }
 
@@ -207,6 +246,9 @@ pub fn plain(value: &Value) -> String {
         })
 }
 fn score_text(feedback: &Value) -> String {
+    if let Some(symbol) = feedback["GradedSymbol"].as_str().filter(|s| !s.is_empty()) {
+        return symbol.into();
+    }
     feedback["Score"]
         .as_f64()
         .map(|s| s.to_string())
@@ -226,7 +268,7 @@ fn fields(v: &Value, names: &[&str]) -> Value {
     }
     Value::Object(map)
 }
-fn rich_input(value: &Value) -> Value {
+pub(crate) fn rich_input(value: &Value) -> Value {
     if value.is_null() {
         return Value::Null;
     }
@@ -428,6 +470,31 @@ pub fn update_payload(item: &ManagedItem, changes: &ItemChanges) -> Result<Value
         Kind::Announcement => body["IsPublished"] = json!(!changes.hidden),
         _ => body["IsHidden"] = json!(changes.hidden),
     }
+    if matches!(item.kind, Kind::Assignment | Kind::Quiz)
+        && changes.grade_item != item.setting("GradeItemId")
+    {
+        body["GradeItemId"] = json!(crate::lecturer_api::grade_item(&changes.grade_item)?);
+    }
+    if changes.start != item.setting("StartDate") || changes.end != item.setting("EndDate") {
+        crate::lecturer_api::check_window(changes.start.trim(), changes.end.trim())?;
+        for (key, edit) in [("StartDate", &changes.start), ("EndDate", &changes.end)] {
+            if *edit == item.setting(key) {
+                continue;
+            }
+            let date = json!(crate::lecturer_api::due_date(edit.trim())?);
+            match item.kind {
+                Kind::Assignment => body["Availability"][key] = date,
+                Kind::Module => body[format!("Module{key}")] = date,
+                _ => body[key] = date,
+            }
+        }
+        if item.kind == Kind::Assignment
+            && changes.start.trim().is_empty()
+            && changes.end.trim().is_empty()
+        {
+            body["Availability"] = Value::Null;
+        }
+    }
     Ok(body)
 }
 
@@ -474,7 +541,7 @@ fn content_items(modules: &[Value], out: &mut Vec<ManagedItem>) -> Result<()> {
     Ok(())
 }
 
-fn collect_pages(
+pub(crate) fn collect_pages(
     first: &str,
     prefix: &str,
     mut get: impl FnMut(&str) -> Result<Value>,
@@ -495,9 +562,10 @@ fn collect_pages(
         let Some(next) = page["Next"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(out);
         };
-        let url = url::Url::parse(BASE)?.join(next)?;
+        let url = url::Url::parse(crate::instance::origin())?.join(next)?;
         ensure!(
-            url.origin() == url::Url::parse(BASE)?.origin() && url.path().starts_with(prefix),
+            url.origin() == url::Url::parse(crate::instance::origin())?.origin()
+                && url.path().starts_with(prefix),
             "LearningZone returned an unexpected pagination destination."
         );
         path = url.to_string();
@@ -523,6 +591,7 @@ fn parse_entry(raw: Value) -> Result<MarkingEntry> {
                         file_name: file["FileName"].as_str().unwrap_or("submission").into(),
                         size: file["Size"].as_u64().unwrap_or(0),
                         download_url: None,
+                        turnitin: None,
                     });
                 }
             }
@@ -535,6 +604,7 @@ fn parse_entry(raw: Value) -> Result<MarkingEntry> {
         }
     }
     Ok(MarkingEntry {
+        edited_rubrics: None,
         id: number(&entity["EntityId"])?,
         entity_type,
         name: entity["DisplayName"]
@@ -563,7 +633,14 @@ pub fn feedback_payload(
     comment: &str,
     publish: bool,
 ) -> Result<Value> {
-    let score = if score.trim().is_empty() {
+    let symbol = current["GradedSymbol"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|_| score.trim());
+    let score = if let Some(grade) = symbol {
+        ensure!(!grade.is_empty(), "Enter a grade scheme symbol.");
+        current["Score"].as_f64()
+    } else if score.trim().is_empty() {
         None
     } else {
         Some(
@@ -577,11 +654,10 @@ pub fn feedback_payload(
         score.is_none_or(|s| s.is_finite() && s >= 0.0),
         "The score must be a non-negative finite number."
     );
-    ensure!(
-        current["GradedSymbol"].is_null() || score == current["Score"].as_f64(),
-        "This assignment uses a select-box grade. Change its grade in LearningZone."
-    );
     let mut v = feedback_projection(current);
+    if let Some(symbol) = symbol {
+        v["GradedSymbol"] = json!(symbol);
+    }
     v["Score"] = json!(score);
     if comment != plain(&current["Feedback"]) {
         v["Feedback"] = json!({"Text": comment, "Html": null});
@@ -657,12 +733,18 @@ impl Client {
             title: original.title.clone(),
             body: original.body(),
             due: original.due(),
+            grade_item: original.setting("GradeItemId"),
+            end: original.setting("EndDate"),
+            start: original.setting("StartDate"),
             hidden: original.hidden(),
         };
         let latest = ItemChanges {
             title: current.title.clone(),
             body: current.body(),
             due: current.due(),
+            grade_item: current.setting("GradeItemId"),
+            end: current.setting("EndDate"),
+            start: current.setting("StartDate"),
             hidden: current.hidden(),
         };
         ensure!(
@@ -742,7 +824,10 @@ impl Client {
             feedback_projection(&current) == feedback_projection(&entry.feedback),
             "This feedback changed in LearningZone. Reload the submissions before saving."
         );
-        let body = feedback_payload(&current, score, comment, publish)?;
+        let mut body = feedback_payload(&current, score, comment, publish)?;
+        if let Some(edited) = &entry.edited_rubrics {
+            body["RubricAssessments"] = edited.clone();
+        }
         self.author_json(course, "POST", &path, body.clone())?;
         let mut saved = current;
         for (key, value) in body.as_object().unwrap() {
@@ -753,7 +838,7 @@ impl Client {
 }
 
 impl RustZone {
-    fn run_lecturer_management(
+    pub(crate) fn run_lecturer_management(
         &mut self,
         mutation: bool,
         task: impl FnOnce(Client, u64) -> Result<ManageData> + Send + 'static,
@@ -846,6 +931,9 @@ impl RustZone {
                 title: original.title.clone(),
                 body: original.body(),
                 due: original.due(),
+                grade_item: original.setting("GradeItemId"),
+                end: original.setting("EndDate"),
+                start: original.setting("StartDate"),
                 hidden,
             };
             Ok(ManageData::Visibility(
@@ -927,6 +1015,9 @@ impl RustZone {
             title: m.title.text.clone(),
             body: m.body.text.clone(),
             due: m.due.text.clone(),
+            grade_item: m.grade_item.text.clone(),
+            end: m.end.text.clone(),
+            start: m.start.text.clone(),
             hidden: m.hidden,
         };
         if let Err(error) = update_payload(&original, &changes) {
@@ -981,9 +1072,19 @@ impl RustZone {
         let (Some(folder), Some(index)) = (m.folder.as_ref(), m.selected_entry) else {
             return;
         };
-        let Some(entry) = m.entries.get(index).cloned() else {
+        let Some(mut entry) = m.entries.get(index).cloned() else {
             return;
         };
+        if m.criteria.iter().any(|c| c.dirty()) {
+            let mut edited = entry.feedback.clone();
+            for criterion in &m.criteria {
+                if let Err(e) = criterion.apply(&mut edited) {
+                    self.lecturer.manage.error = Some(e.to_string());
+                    return;
+                }
+            }
+            entry.edited_rubrics = Some(edited["RubricAssessments"].clone());
+        }
         if let Err(e) = feedback_payload(&entry.feedback, &m.score.text, &m.feedback.text, publish)
         {
             self.lecturer.manage.error = Some(e.to_string());
@@ -1099,6 +1200,13 @@ impl RustZone {
                         );
                     }
                     ManageData::Items(items) => m.items = items,
+                    ManageData::Conditions(data) => {
+                        m.conditions = crate::views::release_conditions::Conditions {
+                            data: Some(data),
+                            ..Default::default()
+                        }
+                    }
+                    ManageData::ContentAction(message) => m.message = Some(message),
                     ManageData::Detail(item) => m.select_detail(item),
                     ManageData::Updated(item) => {
                         if let Some(old) = m
@@ -1169,6 +1277,9 @@ mod tests {
             title: item.title.clone(),
             body: item.body(),
             due: item.due(),
+            grade_item: item.setting("GradeItemId"),
+            end: item.setting("EndDate"),
+            start: item.setting("StartDate"),
             hidden: item.hidden(),
         }
     }
@@ -1226,6 +1337,14 @@ mod tests {
         assert!(payload["Assessment"].get("Rubrics").is_none());
         edit.due = "not a date".into();
         assert!(update_payload(&item, &edit).is_err());
+    }
+
+    #[test]
+    fn select_box_uses_a_scheme_symbol() {
+        let current = json!({"GradedSymbol":"B","Score":70});
+        let payload = feedback_payload(&current, "A", "Great", true).unwrap();
+        assert_eq!(payload["GradedSymbol"], "A");
+        assert_eq!(score_text(&payload), "A");
     }
 
     #[test]
@@ -1313,6 +1432,7 @@ mod tests {
         assert!(client.teaching_classlist(101).is_err());
         assert!(client.teaching_submissions(101, 1).is_err());
         let entry = MarkingEntry {
+            edited_rubrics: None,
             id: 1,
             entity_type: "user".into(),
             name: "Sample".into(),

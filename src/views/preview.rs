@@ -15,6 +15,17 @@ use rune::{
 use std::sync::Arc;
 
 impl RustZone {
+    fn toggle_preview_text(&mut self) {
+        if let Some(pr) = &mut self.doc_preview {
+            pr.text_mode = !pr.text_mode;
+            pr.page_texts.clear();
+            if pr.text_mode {
+                pr.page_texts
+                    .resize_with(pr.page_layouts.len(), Default::default);
+            }
+        }
+    }
+
     pub fn doc_preview_view(
         &self,
         viewport_w: f32,
@@ -87,17 +98,54 @@ impl RustZone {
                         if prev.text_mode { "Pages" } else { "Text" },
                     )
                     .on_press(|s: &mut RustZone| {
-                        if let Some(pr) = &mut s.doc_preview {
-                            pr.text_mode = !pr.text_mode;
-                        }
+                        s.toggle_preview_text();
                     }),
                 )
                 .child(el().w(1.0).h(18.0).mx(2.0).fill(divider_subtle()));
         }
 
-        let can_pin = course_id != 0 && !topic.url.starts_with("/d2l/api/le/");
+        let can_pin = prev.archive_parent.is_none()
+            && course_id != 0
+            && !crate::api::is_assignment_file_url(&topic.url);
         let is_pinned = can_pin && self.state.is_topic_pinned(course_id, tid);
         let mut action_tools = row().items_center().gap(if is_mobile { 2.0 } else { 6.0 });
+        if let Some(source) = &prev.source {
+            let wrap = source.wrap.unwrap_or(is_mobile);
+            action_tools = action_tools.child(
+                button("source/wrap", if wrap { "Unwrap" } else { "Wrap" }).on_press(
+                    move |s: &mut RustZone| {
+                        if let Some(source) = s.doc_preview.as_mut().and_then(|p| p.source.as_mut())
+                        {
+                            source.wrap = Some(!wrap);
+                        }
+                    },
+                ),
+            );
+            let copy = if is_mobile {
+                icon_button("source/copy", "copy", "Copy code")
+            } else {
+                button(
+                    "source/copy",
+                    if source.truncated {
+                        "Copy preview"
+                    } else {
+                        "Copy code"
+                    },
+                )
+            };
+            action_tools = action_tools.child(copy.on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                if let Some(source) = s.doc_preview.as_ref().and_then(|p| p.source.as_ref()) {
+                    tx.copy(source.text.clone());
+                    s.push_toast("Copied to clipboard");
+                }
+            }));
+        }
+        if matches!(prev.kind.as_str(), "TAR" | "TGZ" | "TAR.GZ") && prev.local_path.is_some() {
+            action_tools = action_tools.child(
+                icon_button("preview/extract", "archive", "Extract into Downloads")
+                    .on_press(|s: &mut RustZone| s.extract_preview()),
+            );
+        }
         if can_pin {
             action_tools = action_tools.child(
                 icon_control(
@@ -120,14 +168,15 @@ impl RustZone {
                 .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
             );
         }
-        action_tools = action_tools.child(
-            icon_button("preview/note", "file_text", "Topic notes").on_press(
-                move |s: &mut RustZone| {
-                    s.open_note_editor(course_id, tid, title_note.clone());
-                },
-            ),
-        );
-
+        if prev.archive_parent.is_none() {
+            action_tools = action_tools.child(
+                icon_button("preview/note", "file_text", "Topic notes").on_press(
+                    move |s: &mut RustZone| {
+                        s.open_note_editor(course_id, tid, title_note.clone());
+                    },
+                ),
+            );
+        }
         if let Some(path) = local_path {
             let p_open = path.clone();
             let p_reveal = path.clone();
@@ -206,9 +255,7 @@ impl RustZone {
                         },
                     )
                     .on_press(|s: &mut RustZone| {
-                        if let Some(pr) = &mut s.doc_preview {
-                            pr.text_mode = !pr.text_mode;
-                        }
+                        s.toggle_preview_text();
                     }),
                 );
             }
@@ -241,33 +288,11 @@ impl RustZone {
         } else {
             let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
             let mut title_block = col().grow(1.0).min_w(0.0).clip_rounded(0.0).gap(1.0).child(
-                row()
+                text(topic.title.as_str())
                     .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .min_w(0.0)
-                    .child(
-                        text(topic.title.as_str())
-                            .font(font_ui(13.5, 600.0))
-                            .color(rgb(p.foreground))
-                            .grow(1.0)
-                            .truncate(),
-                    )
-                    // The shared pill allows wrapping; toolbar badges must stay on one line.
-                    .child(
-                        el().px(8.0)
-                            .py(2.5)
-                            .shrink_by(0.0)
-                            .radius(r_pill())
-                            .continuous_corners()
-                            .fill(tint(p.accent, 0x24))
-                            .child(
-                                text(prev.kind.clone())
-                                    .nowrap()
-                                    .font(font_ui(10.5, 600.0))
-                                    .color(rgb(p.accent)),
-                            ),
-                    ),
+                    .font(font_ui(13.5, 600.0))
+                    .color(rgb(p.foreground))
+                    .truncate(),
             );
             if let Some(sub) = course_sub {
                 title_block = title_block.child(
@@ -332,46 +357,110 @@ impl RustZone {
                 .gap(10.0)
                 .child(icon("lock", 26.0, rgb(p.red)))
                 .child(caption(err.clone()))
+        } else if let Some(source) = &prev.source {
+            let code = source_view(source, &topic.title, &prev.kind, is_mobile)
+                .key(format!("source/{tid}"));
+            let position = Arc::clone(&prev.scroll_pos);
+            let mut body = col().w_full().grow(1.0).min_h(0.0).fill(rgb(p.background));
+            if source.truncated {
+                body = body.child(caption(
+                    "Showing the first 512 KiB. Open the file externally to see the rest.",
+                ));
+            }
+            body.child(
+                col()
+                    .key("scroll/preview")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(scroll_spec())
+                    .on_scroll_offset(move |pos: ScrollPos| {
+                        if let Ok(mut current) = position.lock() {
+                            *current = (pos.offset, pos.viewport);
+                        }
+                    })
+                    .child(code),
+            )
+        } else if let Some(img) = &prev.image {
+            let frame = el().w_full().grow(1.0).min_h(0.0).fill(rgb(p.background));
+            if img.error().is_some() {
+                frame
+                    .center()
+                    .child(caption("Could not decode this image."))
+            } else {
+                frame.pixels_fit(img.pixels(), SurfaceFit::Fit)
+            }
+        } else if let Some(listing) = &prev.zip {
+            self.archive_view(listing, is_mobile)
+        } else if let Some(player) = &prev.player {
+            crate::preview::media::view(player)
         } else if let Some(office::NativeOfficeDoc::Workbook(sheets)) = &prev.office {
             self.render_native_workbook(sheets, prev.active_sheet)
         } else if prev.text_mode {
-            let mut text_col = col().w_full().max_w(820.0).gap(18.0);
-            for (ix, page_txt) in prev.page_texts.iter().enumerate() {
-                let copy_txt = page_txt.clone();
-                text_col = text_col.child(
-                    col()
-                        .key(format!("preview-txt/{ix}"))
-                        .w_full()
-                        .padding(18.0)
-                        .gap(10.0)
-                        .radius(r_md())
-                        .continuous_corners()
-                        .fill(rgb(p.panel))
-                        .border(1.0, divider_subtle())
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .child(caption(format!("Page {}", ix + 1)))
-                                .child(
-                                    button(format!("preview-copy/{ix}"), "Copy page").on_press_tx(
-                                        move |s: &mut RustZone, tx: &mut Tx| {
-                                            tx.copy(copy_txt.clone());
-                                            s.push_toast(format!("Copied page {} text", ix + 1));
-                                        },
+            let text_col = col()
+                .key("preview/text-pages")
+                .w_full()
+                .max_w(820.0)
+                .gap(18.0)
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows::<RustZone>(
+                    prev.page_texts.len(),
+                    420.0,
+                    |_, ix| format!("preview-txt/{ix}").into(),
+                    |s, ix| {
+                        let Some(pr) = &s.doc_preview else {
+                            return el();
+                        };
+                        let Some((layout, slot)) =
+                            pr.page_layouts.get(ix).zip(pr.page_texts.get(ix))
+                        else {
+                            return el();
+                        };
+                        let page_txt = slot.get_or_init(|| layout.plain_text());
+                        let p = palette();
+                        col()
+                            .key(format!("preview-txt/{ix}"))
+                            .w_full()
+                            .padding(18.0)
+                            .gap(10.0)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(rgb(p.panel))
+                            .border(1.0, divider_subtle())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(caption(format!("Page {}", ix + 1)))
+                                    .child(
+                                        button(format!("preview-copy/{ix}"), "Copy page")
+                                            .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                                                let Some(value) = s
+                                                    .doc_preview
+                                                    .as_ref()
+                                                    .and_then(|pr| pr.page_texts.get(ix))
+                                                    .and_then(|slot| slot.get())
+                                                else {
+                                                    return;
+                                                };
+                                                tx.copy(value.clone());
+                                                s.push_toast(format!(
+                                                    "Copied page {} text",
+                                                    ix + 1
+                                                ));
+                                            }),
                                     ),
-                                ),
-                        )
-                        .child(
-                            text(page_txt.as_str())
-                                .font(font_ui(13.0, 400.0))
-                                .color(rgb(p.foreground))
-                                .wrap()
-                                .selectable(true),
-                        ),
+                            )
+                            .child(
+                                text(page_txt.as_str())
+                                    .font(font_ui(13.0, 400.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap()
+                                    .selectable(true),
+                            )
+                    },
                 );
-            }
             col()
                 .key("scroll/preview-text")
                 .w_full()
@@ -407,14 +496,18 @@ impl RustZone {
                 .gap(0.0)
                 .motion(rune::Spring::NONE);
 
-            let mut page_bottoms = Vec::with_capacity(prev.total_pages);
-            let mut cursor_y = 0.0f32;
-            for ix in 0..prev.total_pages {
-                let aspect = prev.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
+            let page_bottoms = prev.page_bottoms(page_w, display_scale);
+            let start = prev.desired_range.0.saturating_sub(2).min(prev.total_pages);
+            let end = (prev.desired_range.1 + 2).min(prev.total_pages);
+            if start > 0 {
+                pages_col = pages_col.child(el().size(page_w, page_bottoms[start - 1]));
+            }
+            for ix in start..end {
+                let aspect = prev
+                    .page_layouts
+                    .get(ix)
+                    .map_or(1.414, |layout| layout.aspect);
                 let page_h = crate::preview::preview_page_height(page_w, aspect, display_scale);
-                cursor_y += page_h;
-                page_bottoms.push(cursor_y);
-
                 let page_sep = tint(0x000000, 0x1a);
                 if let Some(px) = prev.page_images.get(&ix) {
                     let mut pg = el()
@@ -467,6 +560,11 @@ impl RustZone {
                 }
             }
 
+            if end < prev.total_pages {
+                let before = if end == 0 { 0. } else { page_bottoms[end - 1] };
+                pages_col =
+                    pages_col.child(el().size(page_w, page_bottoms[prev.total_pages - 1] - before));
+            }
             let page_x0 = (content_w - page_w) * 0.5;
             let drag_bottoms = page_bottoms.clone();
             if !is_mobile && !drag_bottoms.is_empty() {
@@ -620,6 +718,7 @@ impl RustZone {
             let total_pages = prev.total_pages;
             let bottom_pad = if is_mobile { safe_bottom + 64.0 } else { 0.0 };
             let page_label = prev.page_label.clone();
+            let last_label = Arc::clone(&prev.last_page);
             let scroll_pos = Arc::clone(&prev.scroll_pos);
             let last_scroll_window = Arc::clone(&prev.last_scroll_window);
             let tx_msg = self.tx_msg.clone();
@@ -644,7 +743,9 @@ impl RustZone {
                         bottom_pad,
                         &page_bottoms,
                     );
-                    page_label.set(format!("{} / {total_pages}", ix + 1));
+                    if last_label.swap(ix, std::sync::atomic::Ordering::Relaxed) != ix {
+                        page_label.set(format!("{} / {total_pages}", ix + 1));
+                    }
 
                     let ((vis_start, vis_end), (want_start, want_end)) =
                         crate::preview::compute_visible_and_desired_range(
@@ -828,6 +929,164 @@ impl RustZone {
             .child(body)
     }
 
+    fn archive_view(&self, listing: &crate::preview::archive::Listing, mobile: bool) -> El {
+        use crate::cache::format_bytes;
+        use crate::preview::archive::Entry;
+        let p = palette();
+        let summary = format!(
+            "{} {} ({} uncompressed)",
+            listing.files,
+            if listing.files == 1 { "file" } else { "files" },
+            format_bytes(listing.bytes)
+        );
+        let header = row()
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .child(icon("archive", 18.0, rgb(p.accent)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text("Archive contents")
+                            .font(font_ui(15.0, 600.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(caption(summary)),
+            )
+            .child(
+                button_icon("zip/all", "download", "Extract all")
+                    .help("Extract into Downloads")
+                    .on_press(|s: &mut RustZone| s.extract_preview()),
+            );
+        let list = self.windowed_rows(
+            col().w_full().gap(4.0),
+            "zip/list".into(),
+            (0..listing.rows.len()).collect(),
+            52.0,
+            |_, ix, _| format!("zip/row/{ix}"),
+            move |s, ix, _| {
+                let Some(entry) = s
+                    .doc_preview
+                    .as_ref()
+                    .and_then(|pr| pr.zip.as_ref())
+                    .and_then(|z| z.rows.get(ix))
+                else {
+                    return el();
+                };
+                let p = palette();
+                let line = row()
+                    .key(format!("zip/row/{ix}"))
+                    .w_full()
+                    .items_center()
+                    .gap(12.0)
+                    .px(12.0);
+                match entry {
+                    Entry::Folder(path) => line
+                        .h(42.0)
+                        .help(path.clone())
+                        .child(icon("folder", 16.0, rgb(p.accent)))
+                        .child(
+                            text(path.as_str())
+                                .font(font_ui(13.0, 600.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                    Entry::File {
+                        index,
+                        name,
+                        size,
+                        crc,
+                    } => {
+                        let index = *index;
+                        let kind = std::path::Path::new(name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_uppercase();
+                        let (glyph, color) = super::kind_icon_and_color(&kind);
+                        let supported = crate::preview::is_previewable(&kind)
+                            || crate::preview::archive::image_kind(&kind)
+                            || office::is_native_office(&kind);
+                        let crc = *crc;
+                        let title = name.clone();
+                        let line = if supported {
+                            line.help(format!("Preview {name}")).on_press(
+                                move |s: &mut RustZone| s.preview_member(index, crc, title.clone()),
+                            )
+                        } else {
+                            line.help(format!("Extract {name} into Downloads"))
+                                .on_press(move |s: &mut RustZone| s.extract_entries(Some(index)))
+                        };
+                        motion::interactive(
+                            line.h(48.0)
+                                .radius(r_md())
+                                .continuous_corners()
+                                .fill(rgb(p.panel))
+                                .border(1.0, divider_subtle())
+                                .hover_fill(rgb(p.raised))
+                                .hover_border(tint(p.accent, 0x55))
+                                .cursor(Cursor::Pointer)
+                                .child(
+                                    el().w(28.0)
+                                        .h(28.0)
+                                        .center()
+                                        .radius(r_sm())
+                                        .fill(tint(color, 0x18))
+                                        .child(icon(glyph, 16.0, rgb(color))),
+                                )
+                                .child(
+                                    text(name.as_str())
+                                        .font(font_ui(13.0, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(caption(format_bytes(*size)))
+                                .child(
+                                    icon_button(
+                                        format!("zip/save/{index}"),
+                                        "download",
+                                        "Extract into Downloads",
+                                    )
+                                    .on_press(
+                                        move |s: &mut RustZone| s.extract_entries(Some(index)),
+                                    ),
+                                ),
+                        )
+                    }
+                }
+            },
+        );
+        col()
+            .key("scroll/zip")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(rgb(p.background))
+            .scroll(scroll_spec())
+            .child(
+                col()
+                    .w_full()
+                    .items_center()
+                    .px(if mobile { 12.0 } else { 24.0 })
+                    .py(24.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .max_w(920.0)
+                            .gap(16.0)
+                            .child(header)
+                            .child(list),
+                    ),
+            )
+    }
+
     fn render_native_workbook(&self, sheets: &[office::Sheet], active_sheet: usize) -> El {
         let p = palette();
         let mut tabs = row().w_full().px(20.0).py(10.0).gap(6.0).flex_wrap();
@@ -869,31 +1128,51 @@ impl RustZone {
 
         let mut table = col().w_full().px(20.0).py(12.0).gap(2.0);
         if let Some(sheet) = sheets.get(active_sheet) {
-            for (r_ix, r) in sheet.rows.iter().take(200).enumerate() {
-                let mut trow = row()
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .gap(12.0)
-                    .fill(if r_ix == 0 {
-                        rgb(p.raised)
-                    } else if r_ix % 2 == 1 {
-                        rgb(p.panel)
-                    } else {
-                        rgb(p.background)
-                    })
-                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle());
-                for cell in r.iter().take(16) {
-                    trow = trow.child(
-                        text(cell.as_str())
-                            .font(font_mono(11.5, if r_ix == 0 { 600.0 } else { 400.0 }))
-                            .color(rgb(p.foreground))
-                            .w(130.0)
-                            .truncate(),
-                    );
-                }
-                table = table.child(trow);
-            }
+            table = table
+                .key(format!("workbook/rows/{active_sheet}"))
+                .growth(rune::GrowthSpec::default())
+                .virtual_rows::<RustZone>(
+                    sheet.rows.len(),
+                    28.0,
+                    move |_, ix| format!("sheet/{active_sheet}/{ix}").into(),
+                    move |s, r_ix| {
+                        let Some(office::NativeOfficeDoc::Workbook(sheets)) =
+                            s.doc_preview.as_ref().and_then(|pr| pr.office.as_ref())
+                        else {
+                            return el();
+                        };
+                        let Some(r) = sheets
+                            .get(active_sheet)
+                            .and_then(|sheet| sheet.rows.get(r_ix))
+                        else {
+                            return el();
+                        };
+                        let p = palette();
+                        let mut trow = row()
+                            .w_full()
+                            .px(10.0)
+                            .py(6.0)
+                            .gap(12.0)
+                            .fill(if r_ix == 0 {
+                                rgb(p.raised)
+                            } else if r_ix % 2 == 1 {
+                                rgb(p.panel)
+                            } else {
+                                rgb(p.background)
+                            })
+                            .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle());
+                        for cell in r.iter().take(16) {
+                            trow = trow.child(
+                                text(cell.as_str())
+                                    .font(font_mono(11.5, if r_ix == 0 { 600.0 } else { 400.0 }))
+                                    .color(rgb(p.foreground))
+                                    .w(130.0)
+                                    .truncate(),
+                            );
+                        }
+                        trow
+                    },
+                );
         }
 
         col().w_full().grow(1.0).min_h(0.0).child(tabs).child(
@@ -906,4 +1185,32 @@ impl RustZone {
                 .child(table),
         )
     }
+}
+
+pub(super) fn source_view(
+    source: &crate::preview::listing::Source,
+    title: &str,
+    kind: &str,
+    is_mobile: bool,
+) -> El {
+    let p = palette();
+    let mut kit = rune_kit::Kit::neutral(contrast_text(p.background) == rgb(0xf8f8fa));
+    kit.c.text_base = rgb(p.foreground);
+    kit.c.text_faint = rgb(p.muted);
+    kit.c.bg_base = rgb(p.background);
+    let mut style = kit.ty.mono;
+    style.size = crate::ui::fs(if is_mobile { 12.5 } else { 14.0 });
+    style.line_height = style.size * 1.5;
+    let lang = rune_kit::syntax::lang_for_path(title).or_else(|| {
+        rune_kit::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase()))
+    });
+    rune_kit::CodeView::new(&source.text)
+        .plain()
+        .label(title.to_owned())
+        .language_opt(lang.map(str::to_owned))
+        .style(style)
+        .padding(if is_mobile { 8.0 } else { 16.0 }, 16.0)
+        .wrap_anywhere(source.wrap.unwrap_or(is_mobile))
+        .selection_color(tint(p.accent, 0x42))
+        .build(&kit)
 }

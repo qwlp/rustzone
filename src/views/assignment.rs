@@ -5,16 +5,16 @@ use crate::{
     cache, motion,
     theme::palette,
     ui::{
-        button_accent, caption, divider_color, divider_subtle, font_ui, glass_circle_button,
-        h_divider, icon, icon_button, assessment_loading_state, pill, r_lg, r_md, r_sm, rgb, scroll_spec,
-        tint,
+        assessment_loading_state, button_accent, caption, divider_color, divider_subtle, font_ui,
+        glass_circle_button, h_divider, icon, icon_button, pill, r_lg, r_md, r_sm, rgb,
+        scroll_spec, tint,
     },
     views::feeds::format_compact_due,
 };
 use rune::{Cursor, El, Tx, col, el, row, text, text_input};
 
 impl RustZone {
-    pub fn assignment_view(&self, is_mobile: bool, safe_area: [f32; 4]) -> El {
+    pub fn assignment_view(&self, is_mobile: bool, safe_area: [f32; 4], viewport_w: f32) -> El {
         let [safe_top, safe_right, _safe_bottom, safe_left] = safe_area;
         let p = palette();
         let Some(a) = &self.assignment else {
@@ -58,7 +58,11 @@ impl RustZone {
         };
 
         let body = if a.loading {
-            assessment_loading_state("loading/assignment", "Loading assignment…", self.assessment_load_progress.as_ref())
+            assessment_loading_state(
+                "loading/assignment",
+                "Loading assignment…",
+                self.assessment_load_progress.as_ref(),
+            )
         } else if let Some(err) = &a.error
             && a.detail.is_none()
         {
@@ -70,23 +74,76 @@ impl RustZone {
                 .child(icon("lock", 26.0, rgb(p.red)))
                 .child(caption(err.clone()))
         } else if let Some(detail) = &a.detail {
-            let mut inner = col().w_full().max_w(580.0).gap(16.0);
+            let width = (viewport_w - safe_left - safe_right - if is_mobile { 28. } else { 56. })
+                .min(1540.);
+            let has_reports = detail
+                .submissions
+                .iter()
+                .flat_map(|s| &s.files)
+                .any(|f| f.turnitin.is_some());
+            let max_width = if !detail.rubrics.is_empty() {
+                width.max(1.)
+            } else if detail.submitted || has_reports {
+                860.
+            } else {
+                580.
+            };
+            let mut inner = col().w_full().max_w(max_width).gap(16.0);
 
-            // Compact status & due header directly on canvas (no extra card)
-            let due = detail.due_date.as_deref().map(format_compact_due);
-            let mut meta = row().items_center().gap(8.0).flex_wrap().child(pill(
-                if detail.submitted {
-                    "Submitted"
+            let badge = |glyph: &str, value: &str, hint: &str, color: u32| {
+                let mut chip = row()
+                    .items_center()
+                    .gap(5.)
+                    .px(8.)
+                    .py(4.)
+                    .radius(r_sm())
+                    .fill(tint(color, 0x20))
+                    .label(hint)
+                    .help(hint)
+                    .child(icon(glyph, 13., rgb(color)));
+                if !value.is_empty() {
+                    chip = chip.child(
+                        text(value.to_owned())
+                            .font(font_ui(11.5, 600.))
+                            .color(rgb(color)),
+                    );
+                }
+                chip
+            };
+            let mut meta = row()
+                .items_center()
+                .gap(7.)
+                .flex_wrap()
+                .child(if detail.submitted {
+                    badge("check", "", "Submitted", p.green)
                 } else {
-                    "Not submitted"
-                },
-                if detail.submitted { p.green } else { p.muted },
-            ));
-            if let Some(d) = due {
-                meta = meta.child(pill(format!("Due {d}"), p.yellow));
+                    badge("upload", "Not submitted", "Not submitted", p.muted)
+                });
+            if let Some(date) = &detail.due_date {
+                meta = meta.child(badge(
+                    "calendar",
+                    &format_compact_due(date),
+                    &format!("Due {}", format_iso_short(date)),
+                    p.yellow,
+                ));
             }
             if let Some(score) = &detail.score {
-                meta = meta.child(pill(score.clone(), p.accent));
+                meta = meta.child(badge("award", score, &format!("Grade {score}"), p.accent));
+            }
+            if let Some(date) = &detail.feedback_date {
+                let mut parts = date.split_whitespace();
+                let short = match (parts.next(), parts.next()) {
+                    (Some(day), Some(month)) if day.parse::<u8>().is_ok() => {
+                        format!("{} {day}", month.chars().take(3).collect::<String>())
+                    }
+                    _ => String::new(),
+                };
+                meta = meta.child(badge(
+                    "discussion",
+                    &short,
+                    &format!("Feedback {date}"),
+                    p.blue,
+                ));
             }
             if is_mobile {
                 inner = inner.child(meta);
@@ -153,7 +210,10 @@ impl RustZone {
                         att_col = att_col.child(motion::interactive(
                             row()
                                 .key(format!("assign/fb-att/{f_ix}"))
-                                .on_secondary_press_local(crate::context_menu::attachment_handler(att.name.clone(), att.url.clone()))
+                                .on_secondary_press_local(crate::context_menu::attachment_handler(
+                                    att.name.clone(),
+                                    att.url.clone(),
+                                ))
                                 .has_popup(rune::HasPopup::Menu)
                                 .w_full()
                                 .px(12.0)
@@ -205,13 +265,15 @@ impl RustZone {
                                                 "download",
                                                 "Download to Downloads",
                                             )
-                                            .on_press(move |s: &mut RustZone| {
-                                                s.open_assignment_file(
-                                                    name_dl.clone(),
-                                                    url_dl.clone(),
-                                                    true,
-                                                );
-                                            }),
+                                            .on_press(
+                                                move |s: &mut RustZone| {
+                                                    s.open_assignment_file(
+                                                        name_dl.clone(),
+                                                        url_dl.clone(),
+                                                        true,
+                                                    );
+                                                },
+                                            ),
                                         ),
                                 ),
                         ));
@@ -219,6 +281,31 @@ impl RustZone {
                     fb = fb.child(att_col);
                 }
                 inner = inner.child(fb);
+            }
+
+            for (i, report) in detail.rubrics.iter().enumerate() {
+                inner = inner.child(crate::rubric::report_view(
+                    report,
+                    width,
+                    i,
+                    Some(&a.expanded_rubrics),
+                ));
+            }
+
+            if detail.rubrics.iter().any(|report| report.incomplete) {
+                let course = detail.course_id;
+                inner = inner.child(
+                    crate::ui::button_icon(
+                        "assign/rubric-web",
+                        "external",
+                        "Assignments in Brightspace",
+                    )
+                    .on_press(move |s: &mut RustZone| {
+                        s.open_url(&format!(
+                            "/d2l/lms/dropbox/user/folders_list.d2l?ou={course}"
+                        ))
+                    }),
+                );
             }
 
             // Instructions
@@ -322,7 +409,9 @@ impl RustZone {
                     files_col = files_col.child(
                         row()
                             .key(format!("assign/file/{ix}"))
-                            .on_secondary_press_local(crate::context_menu::local_file_handler(path.clone()))
+                            .on_secondary_press_local(crate::context_menu::local_file_handler(
+                                path.clone(),
+                            ))
                             .has_popup(rune::HasPopup::Menu)
                             .w_full()
                             .px(12.0)
@@ -378,7 +467,11 @@ impl RustZone {
                 .child(
                     button_accent(
                         "assign/submit",
-                        if a.submitting { "Submitting…" } else { "Submit" },
+                        if a.submitting {
+                            "Submitting…"
+                        } else {
+                            "Submit"
+                        },
                     )
                     .w_full()
                     .justify_center()
@@ -391,17 +484,77 @@ impl RustZone {
                 sub_card = sub_card.child(pill(err.clone(), p.red));
             }
 
-            inner = inner.child(sub_card);
+            let collapsed = detail.submitted
+                && !a.show_submission_form
+                && a.selected_files.is_empty()
+                && !a.submitting
+                && a.success.is_none()
+                && a.error.is_none()
+                && self.assignment_comment_edit.text.is_empty();
+            if !collapsed {
+                inner = inner.child(sub_card);
+            }
 
-            // Previous submissions
-            if !detail.submissions.is_empty() {
+            if detail.submitted || !detail.submissions.is_empty() {
                 let course_id = detail.course_id;
                 let folder_id = detail.id;
-                let mut prev_col = col().w_full().gap(8.0).child(
-                    text("Previous submissions")
-                        .font(font_ui(14.0, 700.0))
-                        .color(rgb(p.foreground)),
-                );
+                let mut heading = row()
+                    .key("assign/history-heading")
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(12.)
+                    .child(
+                        text("Previous submissions")
+                            .font(font_ui(16., 650.))
+                            .color(rgb(p.foreground)),
+                    );
+                if detail.submitted {
+                    let (label, hint, url) = match &detail.feedback_page {
+                        Some(path) => ("Feedback", "View feedback in Brightspace", path.clone()),
+                        None => (
+                            "History",
+                            "View submission history in Brightspace",
+                            format!(
+                                "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
+                            ),
+                        ),
+                    };
+                    let mut actions = row().items_center().flex_wrap().gap(9.).child(
+                        crate::ui::button_icon("assign/history-web", "external", label)
+                            .label(hint)
+                            .help(hint)
+                            .h(38.)
+                            .px(14.)
+                            .justify_center()
+                            .fill(tint(p.blue, 0x18))
+                            .border(1., tint(p.blue, 0x60))
+                            .hover_fill(tint(p.blue, 0x32))
+                            .on_press(move |s: &mut RustZone| s.open_url(&url)),
+                    );
+                    if collapsed {
+                        actions = actions.child(
+                            crate::ui::button_icon_accent(
+                                "assign/show-form",
+                                "upload",
+                                "New submission",
+                            )
+                            .h(38.)
+                            .justify_center()
+                            .on_press(|s: &mut RustZone| {
+                                if let Some(a) = &mut s.assignment {
+                                    a.show_submission_form = true;
+                                }
+                            }),
+                        );
+                    }
+                    heading = heading.child(actions);
+                }
+                let mut prev_col = col().w_full().gap(12.).child(heading);
+                if detail.submissions.is_empty() {
+                    prev_col=prev_col.child(caption("RustZone couldn’t load the submission details. Check Brightspace for your files and any Turnitin reports.").wrap());
+                }
                 for (s_ix, sub) in detail.submissions.iter().enumerate() {
                     let sub_id = sub.id;
                     let date = sub
@@ -416,7 +569,20 @@ impl RustZone {
                         .radius(r_sm())
                         .fill(rgb(p.panel))
                         .border(1.0, divider_subtle())
-                        .child(caption(date));
+                        .child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .gap(8.)
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(format!("Submission #{sub_id}"))
+                                        .font(font_ui(13., 600.))
+                                        .color(rgb(p.foreground)),
+                                )
+                                .child(caption(date)),
+                        );
                     if !sub.comment_text.trim().is_empty() {
                         sub_box = sub_box.child(
                             text(sub.comment_text.as_str())
@@ -436,7 +602,9 @@ impl RustZone {
                             row()
                                 .key(format!("assign/prev/{s_ix}/{fl_ix}"))
                                 .on_secondary_press_local(crate::context_menu::submission_handler(
-                                    fl.file_name.clone(), fl.download_url.clone(), [course_id, folder_id, sub_id, fid],
+                                    fl.file_name.clone(),
+                                    fl.download_url.clone(),
+                                    [course_id, folder_id, sub_id, fid],
                                 ))
                                 .has_popup(rune::HasPopup::Menu)
                                 .w_full()
@@ -494,27 +662,61 @@ impl RustZone {
                                                 "download",
                                                 "Download to Downloads",
                                             )
-                                            .on_press(move |s: &mut RustZone| {
-                                                if let Some(url) = &url_dl {
-                                                    s.open_assignment_file(
-                                                        name_dl.clone(),
-                                                        url.clone(),
-                                                        true,
-                                                    );
-                                                } else {
-                                                    s.open_submission_file(
-                                                        course_id,
-                                                        folder_id,
-                                                        sub_id,
-                                                        fid,
-                                                        name_dl.clone(),
-                                                        true,
-                                                    );
-                                                }
-                                            }),
+                                            .on_press(
+                                                move |s: &mut RustZone| {
+                                                    if let Some(url) = &url_dl {
+                                                        s.open_assignment_file(
+                                                            name_dl.clone(),
+                                                            url.clone(),
+                                                            true,
+                                                        );
+                                                    } else {
+                                                        s.open_submission_file(
+                                                            course_id,
+                                                            folder_id,
+                                                            sub_id,
+                                                            fid,
+                                                            name_dl.clone(),
+                                                            true,
+                                                        );
+                                                    }
+                                                },
+                                            ),
                                         ),
                                 ),
                         ));
+                        if let Some(info) = &fl.turnitin {
+                            let mut reports =
+                                row().w_full().items_center().flex_wrap().gap(10.).child(
+                                    text("Turnitin")
+                                        .font(font_ui(13., 600.))
+                                        .color(rgb(p.foreground)),
+                                );
+                            if let Some(score) = info.similarity {
+                                reports =
+                                    reports.child(pill(format!("{score}% similarity"), p.blue));
+                            } else if info.pending {
+                                reports = reports.child(caption("Report pending"));
+                            } else if info.report_url.is_none() {
+                                reports = reports.child(caption("No similarity report"));
+                            }
+                            for (action, label, url) in [
+                                ("report", "Similarity report", info.report_url.clone()),
+                                ("grading", "Online grading", info.grading_url.clone()),
+                            ] {
+                                if let Some(url) = url {
+                                    reports = reports.child(
+                                        crate::ui::button_icon(
+                                            format!("assign/turnitin/{s_ix}/{fl_ix}/{action}"),
+                                            "external",
+                                            label,
+                                        )
+                                        .on_press(move |s: &mut RustZone| s.open_url(&url)),
+                                    );
+                                }
+                            }
+                            sub_box = sub_box.child(reports);
+                        }
                     }
                     prev_col = prev_col.child(sub_box);
                 }
@@ -531,12 +733,16 @@ impl RustZone {
                     col()
                         .w_full()
                         .items_center()
-                        .px(28.0)
+                        .px(if is_mobile { 14. } else { 28. })
                         .py(24.0)
                         .child(inner),
                 )
         } else {
-            col().w_full().grow(1.0).center().child(caption("No details"))
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(caption("No details"))
         };
 
         let mut root = col().w_full().grow(1.0).min_h(0.0);

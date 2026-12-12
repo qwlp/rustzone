@@ -1,12 +1,12 @@
 #[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
 use std::collections::HashMap;
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-use std::{fs, time::SystemTime};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
 };
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+use std::{fs, time::SystemTime};
 
 pub const DEFAULT_TEXT_SIZE: f32 = 16.;
 
@@ -108,8 +108,10 @@ impl Default for Theme {
 
 #[cfg(target_os = "macos")]
 fn macos_monospace_font() -> String {
-    if Path::new("/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SFMono-Regular.otf")
-        .is_file()
+    if Path::new(
+        "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SFMono-Regular.otf",
+    )
+    .is_file()
         || Path::new("/Library/Fonts/SF-Mono-Regular.otf").is_file()
     {
         "SF Mono".into()
@@ -120,12 +122,10 @@ fn macos_monospace_font() -> String {
 
 #[cfg(target_os = "macos")]
 fn macos_is_dark_mode() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .is_ok_and(|o| {
-            o.status.success() && String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("Dark")
-        })
+    use objc2_foundation::{NSString, NSUserDefaults};
+    NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
+        .is_some_and(|s| s.to_string().eq_ignore_ascii_case("Dark"))
 }
 
 #[cfg(target_os = "windows")]
@@ -163,6 +163,22 @@ fn windows_is_dark_mode() -> bool {
 
 #[cfg(target_os = "windows")]
 fn windows_accent_color() -> Option<u32> {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(std::time::Instant, Option<u32>)>> = const { std::cell::Cell::new(None) };
+    }
+    LAST.with(|cache| {
+        if let Some((at, color)) = cache.get()
+            && at.elapsed().as_millis() < 250
+        {
+            return color;
+        }
+        let value = read_windows_accent();
+        cache.set(Some((std::time::Instant::now(), value)));
+        value
+    })
+}
+#[cfg(target_os = "windows")]
+fn read_windows_accent() -> Option<u32> {
     // DWM AccentColor is stored as 0xAABBGGRR; convert to 0xRRGGBB.
     let abgr = win_reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")?;
     let r = abgr & 0xff;
@@ -295,6 +311,31 @@ impl Theme {
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+static SYSTEM_FONTS: std::sync::OnceLock<(String, String, Option<f32>)> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn resolve_system_fonts() {
+    SYSTEM_FONTS.get_or_init(|| {
+        let radius = (|| {
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+            let output = std::process::Command::new("hyprctl")
+                .args(["getoption", "decoration:rounding", "-j"])
+                .output()
+                .ok()?;
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?["int"]
+                .as_f64()
+                .map(|n| n as f32)
+        })();
+        (
+            query_font("monospace", "monospace"),
+            query_font("sans-serif", "sans-serif"),
+            radius,
+        )
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn query_font(generic: &str, fallback: &str) -> String {
     if let Ok(output) = std::process::Command::new("fc-match")
         .args([generic, "-f", "%{family}"])
@@ -550,7 +591,15 @@ const BUILTIN_THEME_NAMES: &[&str] = &[
 ];
 
 pub fn available_fonts() -> Vec<String> {
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        vec!["sans-serif".into(), "serif".into(), "monospace".into()]
+    }
+    #[cfg(all(
+        not(target_os = "android"),
+        not(target_os = "macos"),
+        not(target_os = "windows")
+    ))]
     {
         let mut set = std::collections::BTreeSet::new();
         if let Ok(output) = std::process::Command::new("fc-list")
@@ -591,7 +640,12 @@ pub fn available_fonts() -> Vec<String> {
             dirs.push(PathBuf::from(windir).join("Fonts"));
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
         }
         for dir in dirs {
             if let Ok(rd) = std::fs::read_dir(dir) {
@@ -629,10 +683,7 @@ pub fn available_fonts() -> Vec<String> {
             set.insert(base.to_owned());
         }
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        for dir in [
-            PathBuf::from("/Library/Fonts"),
-            home.join("Library/Fonts"),
-        ] {
+        for dir in [PathBuf::from("/Library/Fonts"), home.join("Library/Fonts")] {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     let path = entry.path();
@@ -650,6 +701,7 @@ pub fn available_fonts() -> Vec<String> {
 }
 
 pub fn available_themes() -> Vec<ThemeEntry> {
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut entries: Vec<ThemeEntry> = BUILTIN_THEME_NAMES
         .iter()
         .filter_map(|&name| {
@@ -728,17 +780,23 @@ pub fn available_themes() -> Vec<ThemeEntry> {
         entries
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        entries
+    }
+    #[cfg(all(
+        not(target_os = "android"),
+        not(target_os = "macos"),
+        not(target_os = "windows")
+    ))]
     {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| home.join(".config"));
-        let mut seen: std::collections::HashSet<String> = entries
-            .iter()
-            .map(|e| e.name.to_lowercase())
-            .collect();
+        let mut seen: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.name.to_lowercase()).collect();
         let mut omarchy = Vec::new();
         for root in [
             config.join("omarchy/themes"),
@@ -813,6 +871,12 @@ impl ThemeStamp {
         }
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
+            if cfg!(target_os = "android") {
+                return Self {
+                    modified: None,
+                    canonical: None,
+                };
+            }
             let canonical = fs::canonicalize(path).ok();
             let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
             Self {
@@ -925,14 +989,12 @@ impl Theme {
                 }
                 t
             };
-            t.font = query_font("monospace", "monospace");
-            t.prose_font = query_font("sans-serif", "sans-serif");
-            if let Ok(output) = std::process::Command::new("hyprctl")
-                .args(["getoption", "decoration:rounding", "-j"])
-                .output()
-                && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-            {
-                t.radius = json["int"].as_f64().unwrap_or(0.) as f32;
+            if let Some((mono, sans, radius)) = SYSTEM_FONTS.get() {
+                t.font = mono.clone();
+                t.prose_font = sans.clone();
+                if let Some(radius) = radius {
+                    t.radius = *radius;
+                }
             }
             t
         };

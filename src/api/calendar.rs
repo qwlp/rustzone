@@ -1,0 +1,205 @@
+use super::*;
+use serde_json::Value;
+
+#[derive(Default)]
+pub(crate) struct CalendarBatch {
+    pub ids: Vec<u64>,
+    events: OnceLock<Option<HashMap<u64, Vec<Value>>>>,
+}
+
+impl CalendarBatch {
+    pub fn new(ids: Vec<u64>) -> Self {
+        Self {
+            ids,
+            ..Default::default()
+        }
+    }
+}
+
+pub(super) struct Events {
+    rows: Vec<Value>,
+    series: bool,
+}
+impl Events {
+    pub fn merge(&self, course: u64, items: &mut Vec<Deadline>) {
+        for row in &self.rows {
+            if self.series {
+                merge_series(items, course, row);
+            } else {
+                merge_event(items, course, row, row);
+            }
+        }
+    }
+}
+
+fn group_events(ids: &[u64], rows: Vec<Value>) -> Option<HashMap<u64, Vec<Value>>> {
+    let mut groups = HashMap::new();
+    for row in rows {
+        let info = &row["EventDataInfo"];
+        let mut owners = [
+            &info["OrgUnitId"],
+            &info["OrgUnit"]["Id"],
+            &row["OrgUnitId"],
+            &row["OrgUnit"]["Id"],
+        ]
+        .into_iter()
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+        let id = owners.next()??;
+        if !owners.all(|owner| owner == Some(id)) {
+            return None;
+        }
+        drop(owners);
+        if !ids.contains(&id) {
+            return None;
+        }
+        groups.entry(id).or_insert_with(Vec::new).push(row);
+    }
+    Some(groups)
+}
+
+impl Client {
+    pub(super) fn calendar_events(
+        &self,
+        course: u64,
+        batch: Option<&CalendarBatch>,
+    ) -> Option<Events> {
+        let now = now_unix_secs();
+        let root = format!("/d2l/api/le/{}/", self.le);
+        let range = format!(
+            "startDateTime={}&endDateTime={}",
+            utc_iso(now - 30 * 86400),
+            utc_iso(now + 365 * 86400)
+        );
+        let get = |route: &str| {
+            crate::lecturer_manage::collect_pages(&format!("{root}{route}{range}"), &root, |path| {
+                self.json(path)
+            })
+        };
+        let series = |csv: &str| {
+            get(&format!(
+                "calendar/events/myEventsWithOccurrences/?orgUnitIdsCSV={csv}&"
+            ))
+        };
+        if self
+            .le
+            .strip_prefix("1.")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 94)
+        {
+            if let Some(batch) = batch.filter(|b| b.ids.len() > 1 && b.ids.contains(&course))
+                && let Some(groups) = batch.events.get_or_init(|| {
+                    let csv = batch
+                        .ids
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    group_events(&batch.ids, series(&csv).ok()?)
+                })
+            {
+                return Some(Events {
+                    rows: groups.get(&course).cloned().unwrap_or_default(),
+                    series: true,
+                });
+            }
+            // Older servers may omit the course ID. Never guess the owner.
+            if let Ok(rows) = series(&course.to_string()) {
+                return Some(Events { rows, series: true });
+            }
+        }
+        Some(Events {
+            rows: get(&format!("{course}/calendar/events/myEvents/?")).ok()?,
+            series: false,
+        })
+    }
+}
+
+#[test]
+fn batch_requires_unambiguous_course_ids() {
+    use serde_json::json;
+    let rows = vec![
+        json!({"EventDataInfo":{"OrgUnitId":3}}),
+        json!({"OrgUnit":{"Id":"2"}}),
+    ];
+    assert_eq!(group_events(&[2, 3], rows).unwrap()[&3].len(), 1);
+    assert!(
+        group_events(
+            &[2, 3],
+            vec![json!({"OrgUnitId":2,"EventDataInfo":{"OrgUnitId":3}})]
+        )
+        .is_none()
+    );
+    assert!(group_events(&[2, 3], vec![json!({})]).is_none());
+    assert!(group_events(&[2, 3], vec![json!({"OrgUnitId":4})]).is_none());
+}
+
+fn merge_series(items: &mut Vec<Deadline>, course: u64, series: &Value) {
+    let event = &series["EventDataInfo"];
+    if let Some(rows) = series["Occurrences"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+    {
+        for occurrence in rows {
+            merge_event(items, course, event, occurrence);
+        }
+    } else {
+        merge_event(items, course, event, event)
+    }
+}
+
+fn merge_event(items: &mut Vec<Deadline>, course: u64, event: &Value, occurrence: &Value) {
+    let (Some(id), Some(title)) = (event["CalendarEventId"].as_u64(), event["Title"].as_str())
+    else {
+        return;
+    };
+    let date = |key: &str, day: &str| {
+        occurrence[key]
+            .as_str()
+            .or_else(|| occurrence[day].as_str()?.get(..10))
+    };
+    let Some(start) = date("StartDateTime", "StartDay") else {
+        return;
+    };
+    let Some(time) = parse_iso_unix(start) else {
+        return;
+    };
+    if items.iter().any(|d| {
+        d.due_date.as_deref().and_then(parse_iso_unix) == Some(time)
+            && if d.kind == DeadlineKind::Event {
+                d.id == id
+            } else {
+                d.title.trim().eq_ignore_ascii_case(title.trim())
+            }
+    }) {
+        return;
+    }
+    items.push(Deadline {
+        id,
+        course_id: course,
+        kind: DeadlineKind::Event,
+        title: title.into(),
+        due_date: Some(start.into()),
+        end_date: date("EndDateTime", "EndDay")
+            .filter(|s| parse_iso_unix(s) > Some(time))
+            .map(str::to_owned),
+        url: format!("{BASE}/d2l/le/calendar/{course}"),
+        submitted: None,
+        score: None,
+    });
+}
+
+#[test]
+fn event_duration_and_duplicates() {
+    let mut list = vec![];
+    for _ in 0..2 {
+        merge_series(
+            &mut list,
+            7,
+            &serde_json::json!({"EventDataInfo":{"CalendarEventId":3,"Title":"Lab"},"Occurrences":[{"StartDateTime":"2026-10-12T08:00:00Z","EndDateTime":"2026-10-12T09:00:00Z"},{"StartDay":"2026-10-14","EndDay":"2026-10-15"}]}),
+        );
+    }
+    assert_eq!(list.len(), 2);
+    assert!(export_deadlines_ics(&list, &[]).contains("DTSTART;VALUE=DATE:20261014"));
+    assert!(export_deadlines_ics(&list, &[]).contains("DTEND:20261012T090000Z"));
+}

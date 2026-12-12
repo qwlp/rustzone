@@ -121,6 +121,14 @@ pub struct QuizOption {
 }
 
 #[derive(Clone, Debug)]
+pub struct AnswerField {
+    pub name: String,
+    pub label: String,
+    pub value: String,
+    pub choices: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct QuizQuestion {
     pub number: usize,
     pub object_id: String,
@@ -131,9 +139,8 @@ pub struct QuizQuestion {
     pub prompt_doc: Option<std::sync::Arc<crate::reader::Document>>,
     pub kind: QuestionKind,
     pub options: Vec<QuizOption>,
-    pub text_input_name: Option<String>,
+    pub inputs: Vec<AnswerField>,
     pub selected_values: Vec<String>,
-    pub text_answer: String,
     pub saved: bool,
     pub flagged: bool,
     pub is_retake: bool,
@@ -146,7 +153,9 @@ impl QuizQuestion {
             QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
                 !self.selected_values.is_empty()
             }
-            QuestionKind::TextInput => !self.text_answer.trim().is_empty(),
+            QuestionKind::TextInput => {
+                !self.inputs.is_empty() && self.inputs.iter().all(|f| !f.value.trim().is_empty())
+            }
         }
     }
 }
@@ -241,7 +250,7 @@ impl Client {
     /// Fetches the list of all quizzes in a course from the LE API.
     pub fn course_quizzes(&self, course_id: u64) -> Result<Vec<QuizListItem>> {
         let resp: QuizListResponse = self
-            .json(&format!("/d2l/api/le/{}/{course_id}/quizzes/", self.le))
+            .quiz_list(course_id)
             .with_context(|| format!("Could not load quizzes for course {course_id}"))?;
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -249,10 +258,7 @@ impl Client {
             .unwrap_or(0);
         let mut items = Vec::with_capacity(resp.objects.len());
         for d in resp.objects {
-            let start_unix = d
-                .start_date
-                .as_deref()
-                .and_then(crate::api::parse_iso_unix);
+            let start_unix = d.start_date.as_deref().and_then(crate::api::parse_iso_unix);
             let end_unix = d.end_date.as_deref().and_then(crate::api::parse_iso_unix);
             let availability = if !d.is_active {
                 QuizAvailability::Inactive
@@ -301,34 +307,46 @@ impl Client {
             "/d2l/lms/quizzing/user/quiz_submissions_attempt.d2l?isprv=&qi={quiz_id}&ai={attempt_id}&isInPopup=0&cfql=0&fromQB=0&fromSubmissionsList=1&ou={course_id}"
         ))?;
         progress("Preparing feedback and answers…", 1, 2);
-        Ok(parse_attempt_result_html(&html, course_id, quiz_id, attempt_id))
+        Ok(parse_attempt_result_html(
+            &html, course_id, quiz_id, attempt_id,
+        ))
     }
 
     /// Fetches quiz metadata from the LE API plus attempt state from `quiz_submissions.d2l`
     /// and `quiz_summary.d2l`.
-    pub fn quiz_summary(&self, course_id: u64, quiz_id: u64,
-        mut progress: impl FnMut(&str, usize, usize)) -> Result<QuizSummary> {
+    pub fn quiz_summary(
+        &self,
+        course_id: u64,
+        quiz_id: u64,
+        mut progress: impl FnMut(&str, usize, usize),
+    ) -> Result<QuizSummary> {
         progress("Loading quiz details…", 0, 3);
-        let detail: QuizApiDetail = self
-            .json(&format!("/d2l/api/le/{}/{course_id}/quizzes/{quiz_id}", self.le))
-            .with_context(|| format!("Could not load quiz {quiz_id}"))?;
+        let (detail, summary_html, submissions_html) = std::thread::scope(|scope| {
+            let summary = scope.spawn(|| {
+                self.get_text(&format!(
+                    "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
+                ))
+                .unwrap_or_default()
+            });
+            let submissions = scope.spawn(|| {
+                self.get_text(&format!(
+                    "/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz_id}&ou={course_id}"
+                ))
+                .unwrap_or_default()
+            });
+            let detail = self.json::<QuizApiDetail>(&format!(
+                "/d2l/api/le/{}/{course_id}/quizzes/{quiz_id}",
+                self.le
+            ));
+            progress("Checking quiz availability…", 1, 3);
+            let summary = summary.join().unwrap();
+            progress("Loading previous attempts and grades…", 2, 3);
+            (detail, summary, submissions.join().unwrap())
+        });
+        let detail = detail.with_context(|| format!("Could not load quiz {quiz_id}"))?;
 
-        progress("Checking quiz availability…", 1, 3);
-        let summary_html = self
-            .get_text(&format!(
-                "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
-            ))
-            .unwrap_or_default();
-
-        progress("Loading previous attempts and grades…", 2, 3);
-        let submissions_html = self
-            .get_text(&format!(
-                "/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz_id}&ou={course_id}"
-            ))
-            .unwrap_or_default();
-
-        let in_progress = summary_html.contains("in progress")
-            || summary_html.contains("Continue Quiz");
+        let in_progress =
+            summary_html.contains("in progress") || summary_html.contains("Continue Quiz");
         let (mut attempts, overall_grade) = parse_submissions_html(&submissions_html);
         let attempt_ids = extract_attempt_ids(&submissions_html);
         let in_progress_attempt_id = if in_progress {
@@ -496,7 +514,7 @@ impl Client {
                             .agent
                             .post(&format!("{BASE}{summary_path}"))
                             .header("Cookie", &self.cookie)
-                            .header("Origin", BASE)
+                            .header("Origin", crate::instance::origin())
                             .header("Referer", &format!("{BASE}{summary_path}"))
                             .header("Content-Type", &ct)
                             .send(&body[..])
@@ -610,7 +628,10 @@ impl Client {
 
         fields.insert("d2l_action".into(), vec!["Update".into()]);
         fields.insert("d2l_actionparam".into(), vec![action_param]);
-        fields.insert("d2l_hitCode".into(), vec![next_hit_code(&data.hit_code_seed)]);
+        fields.insert(
+            "d2l_hitCode".into(),
+            vec![next_hit_code(&data.hit_code_seed)],
+        );
         fields.insert("d2l_fetch".into(), vec!["1".into()]);
         if !data.xsrf_token.is_empty() {
             fields.insert("d2l_referrer".into(), vec![data.xsrf_token.clone()]);
@@ -637,8 +658,11 @@ impl Client {
                     }
                 }
                 QuestionKind::TextInput => {
-                    if let Some(name) = &q.text_input_name {
-                        fields.insert(name.clone(), vec![q.text_answer.clone()]);
+                    for input in &q.inputs {
+                        fields
+                            .entry(input.name.clone())
+                            .or_default()
+                            .push(input.value.clone());
                     }
                 }
             }
@@ -653,7 +677,7 @@ impl Client {
             .agent
             .post(&url)
             .header("Cookie", &self.cookie)
-            .header("Origin", BASE)
+            .header("Origin", crate::instance::origin())
             .header("Content-Type", &ct)
             .header(
                 "Referer",
@@ -722,7 +746,7 @@ impl Client {
             .agent
             .post(&rpc_url)
             .header("Cookie", &self.cookie)
-            .header("Origin", BASE)
+            .header("Origin", crate::instance::origin())
             .header("Referer", &referer)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send(form_body.as_bytes())
@@ -747,7 +771,9 @@ impl Client {
         if let Ok(text) = resp.body_mut().read_to_string()
             && text.contains("\"ResponseType\":1")
         {
-            return Err(anyhow!("LearningZone returned an RPC error during submission"));
+            return Err(anyhow!(
+                "LearningZone returned an RPC error during submission"
+            ));
         }
         Ok(())
     }
@@ -869,10 +895,19 @@ fn html_unescape(s: &str) -> String {
 }
 
 fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{attr}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')? + start;
-    Some(&tag[start..end])
+    let pattern = format!("{attr}=");
+    tag.match_indices(&pattern).find_map(|(i, _)| {
+        if i > 0 && !tag.as_bytes()[i - 1].is_ascii_whitespace() {
+            return None;
+        }
+        let value = &tag[i + pattern.len()..];
+        let quote = value.chars().next()?;
+        if matches!(quote, '"' | '\'') {
+            value[1..].split_once(quote).map(|(s, _)| s)
+        } else {
+            value.split([' ', '\n', '\t', '>']).next()
+        }
+    })
 }
 
 fn extract_hidden_inputs(html: &str) -> Vec<(String, String)> {
@@ -997,8 +1032,8 @@ pub fn parse_summary_retake_info(html: &str) -> (bool, Option<usize>) {
         || lower.contains("only answer questions that were answered incorrectly");
     let count = lower.find("questions to answer").and_then(|pos| {
         let after = &plain[pos + "questions to answer".len()..];
-        let trimmed =
-            after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—'));
+        let trimmed = after
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—'));
         let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
         digits.parse::<usize>().ok()
     });
@@ -1087,7 +1122,8 @@ pub fn parse_info_page_slots(
     let mut cur: Vec<usize> = Vec::new();
     for tok in section.split_whitespace() {
         let trimmed = tok.trim_matches(|c: char| !c.is_ascii_digit());
-        if trimmed.is_empty() || trimmed.len() != tok.trim_matches([':', '.', ',', ')', '(']).len() {
+        if trimmed.is_empty() || trimmed.len() != tok.trim_matches([':', '.', ',', ')', '(']).len()
+        {
             continue;
         }
         let Ok(n) = trimmed.parse::<usize>() else {
@@ -1125,8 +1161,7 @@ pub fn parse_info_page_slots(
 
     if let Some(run) = best_run
         && (run.len() > questions.len()
-            || (run.len() == questions.len()
-                && run.iter().all(|n| q_ix_by_num.contains_key(n))))
+            || (run.len() == questions.len() && run.iter().all(|n| q_ix_by_num.contains_key(n))))
     {
         let mut slots: Vec<QuizNavSlot> = run
             .iter()
@@ -1155,6 +1190,26 @@ pub fn parse_info_page_slots(
             question_ix: Some(ix),
         })
         .collect()
+}
+
+fn answer_label(chunk: &str, tag: &str, i: usize) -> String {
+    extract_attr(tag, "aria-label")
+        .or_else(|| extract_attr(tag, "title"))
+        .map(html_unescape)
+        .or_else(|| {
+            let id = extract_attr(tag, "id")?;
+            chunk.split("<label").skip(1).find_map(|part| {
+                let (attrs, body) = part.split_once('>')?;
+                if extract_attr(attrs, "for") != Some(id) {
+                    return None;
+                }
+                let content = body.split_once("</label>")?.0;
+                extract_first_html_block(content)
+                    .or_else(|| Some(strip_html_plain(content).trim().to_owned()))
+            })
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Answer {}", i + 1))
 }
 
 pub fn parse_quiz_page_html(
@@ -1235,8 +1290,7 @@ pub fn parse_quiz_page_html(
             .find("d2l-quiz-question-autosave-is-saved")
             .is_some_and(|p| {
                 let sub = &chunk[p..chunk.len().min(p + 180)];
-                extract_attr(sub, "value")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                extract_attr(sub, "value").is_some_and(|v| v.eq_ignore_ascii_case("true"))
             });
 
         // First <d2l-html-block html="..."> before <fieldset> (or in the chunk) is the question prompt
@@ -1252,8 +1306,7 @@ pub fn parse_quiz_page_html(
         let mut options = Vec::new();
         let mut selected_values = Vec::new();
         let mut kind = QuestionKind::SingleChoice;
-        let mut text_input_name = None;
-        let mut text_answer = String::new();
+        let mut inputs = vec![];
 
         let mut scan = *chunk;
         while let Some(inp_pos) = scan.find("<input") {
@@ -1283,45 +1336,89 @@ pub fn parse_quiz_page_html(
                     }
                     // Next <d2l-html-block> after this input is the option label
                     let next_inp = scan.find("<input").unwrap_or(scan.len());
-                    let label = extract_first_html_block(&scan[..next_inp])
-                        .unwrap_or_else(|| val.clone());
+                    let label =
+                        extract_first_html_block(&scan[..next_inp]).unwrap_or_else(|| val.clone());
                     options.push(QuizOption {
                         input_name: name.to_owned(),
                         value: val,
                         label,
                     });
                 }
-                "text" if name.starts_with("tAtom") => {
+                "text" | "number" if name.starts_with("tAtom") || name.starts_with("z_") => {
                     kind = QuestionKind::TextInput;
-                    text_input_name = Some(name.to_owned());
-                    text_answer = extract_attr(tag, "value")
-                        .map(html_unescape)
-                        .unwrap_or_default();
+                    inputs.push(AnswerField {
+                        name: name.into(),
+                        label: answer_label(chunk, tag, inputs.len()),
+                        value: extract_attr(tag, "value")
+                            .map(html_unescape)
+                            .unwrap_or_default(),
+                        choices: vec![],
+                    });
                 }
                 _ => {}
             }
         }
 
-        // Check for <textarea name="tAtom...">
-        if options.is_empty()
-            && text_input_name.is_none()
-            && let Some(ta_pos) = chunk.find("<textarea")
-        {
-            let sub = &chunk[ta_pos..];
-            if let Some(tag_end) = sub.find('>') {
-                let tag = &sub[..=tag_end];
+        if options.is_empty() {
+            for part in chunk.split("<textarea").skip(1) {
+                let Some((tag, body)) = part.split_once('>') else {
+                    continue;
+                };
                 if let Some(name) = extract_attr(tag, "name") {
-                    kind = QuestionKind::TextInput;
-                    text_input_name = Some(name.to_owned());
-                    let body = &sub[tag_end + 1..];
-                    if let Some(close) = body.find("</textarea>") {
-                        text_answer = html_unescape(&body[..close]);
-                    }
+                    inputs.push(AnswerField {
+                        name: name.into(),
+                        label: answer_label(chunk, tag, inputs.len()),
+                        value: html_unescape(body.split("</textarea>").next().unwrap_or("")),
+                        choices: vec![],
+                    });
                 }
             }
+            for part in chunk.split("<select").skip(1) {
+                let Some((tag, body)) = part.split_once('>') else {
+                    continue;
+                };
+                let Some(name) = extract_attr(tag, "name")
+                    .filter(|n| n.starts_with("tAtom") || n.starts_with("z_"))
+                else {
+                    continue;
+                };
+                let mut choices = Vec::new();
+                let mut value = String::new();
+                for option in body
+                    .split("</select>")
+                    .next()
+                    .unwrap_or("")
+                    .split("<option")
+                    .skip(1)
+                {
+                    let Some((attrs, content)) = option.split_once('>') else {
+                        continue;
+                    };
+                    let Some(v) = extract_attr(attrs, "value").map(html_unescape) else {
+                        continue;
+                    };
+                    if attrs
+                        .split_whitespace()
+                        .any(|a| a.split('=').next() == Some("selected"))
+                    {
+                        value = v.clone()
+                    }
+                    choices.push((v, strip_html_plain(content).trim().into()));
+                }
+                if !choices.is_empty() {
+                    inputs.push(AnswerField {
+                        name: name.into(),
+                        label: answer_label(chunk, tag, inputs.len()),
+                        value,
+                        choices,
+                    });
+                }
+            }
+            if !inputs.is_empty() {
+                kind = QuestionKind::TextInput;
+            }
         }
-
-        if !prompt.is_empty() || !options.is_empty() || text_input_name.is_some() {
+        if !prompt.is_empty() || !options.is_empty() || !inputs.is_empty() {
             questions.push(QuizQuestion {
                 number,
                 object_id,
@@ -1332,9 +1429,8 @@ pub fn parse_quiz_page_html(
                 prompt_doc,
                 kind,
                 options,
-                text_input_name,
+                inputs,
                 selected_values,
-                text_answer,
                 saved,
                 flagged: false,
                 is_retake,
@@ -1387,7 +1483,7 @@ fn parse_rich_prompt(raw_html: &str) -> Option<std::sync::Arc<crate::reader::Doc
     if raw_html.trim().is_empty() {
         return None;
     }
-    let base = url::Url::parse(BASE).ok()?;
+    let base = url::Url::parse(crate::instance::origin()).ok()?;
     let doc = crate::reader::Document::parse(raw_html, base);
     (!doc.blocks.is_empty()).then(|| std::sync::Arc::new(doc))
 }
@@ -1442,7 +1538,10 @@ pub fn parse_submissions_html(html: &str) -> (Vec<QuizAttemptRecord>, Option<Str
         let score = row.find("d2l-grades-score").and_then(|p| {
             let sub = &row[p..];
             let start = sub.find('>')? + 1;
-            let end = sub[start..].find("</td>").map(|i| start + i).unwrap_or(sub.len());
+            let end = sub[start..]
+                .find("</td>")
+                .map(|i| start + i)
+                .unwrap_or(sub.len());
             Some(clean_score_text(&sub[start..end]))
         });
 
@@ -1622,7 +1721,11 @@ pub fn parse_attempt_result_html(
                             let sub = &tr[p..];
                             let gt = sub.find('>')? + 1;
                             let close = sub[gt..].find("</span>")? + gt;
-                            Some(strip_html_plain(&html_unescape(&sub[gt..close])).trim().to_owned())
+                            Some(
+                                strip_html_plain(&html_unescape(&sub[gt..close]))
+                                    .trim()
+                                    .to_owned(),
+                            )
                         })
                         .unwrap_or_default();
                     let row_prompt = extract_first_html_block(tr).unwrap_or_default();
@@ -1853,9 +1956,111 @@ mod tests {
 
         let slots = parse_info_page_slots(&info_html, 1, &data.questions);
         assert_eq!(slots.len(), 30);
-        assert_eq!(slots[0], QuizNavSlot { number: 1, question_ix: None });
-        assert_eq!(slots[14], QuizNavSlot { number: 15, question_ix: Some(0) });
-        assert_eq!(slots[29], QuizNavSlot { number: 30, question_ix: None });
+        assert_eq!(
+            slots[0],
+            QuizNavSlot {
+                number: 1,
+                question_ix: None
+            }
+        );
+        assert_eq!(
+            slots[14],
+            QuizNavSlot {
+                number: 15,
+                question_ix: Some(0)
+            }
+        );
+        assert_eq!(
+            slots[29],
+            QuizNavSlot {
+                number: 30,
+                question_ix: None
+            }
+        );
         assert_eq!(slots.iter().filter(|s| s.question_ix.is_none()).count(), 29);
     }
+}
+
+#[test]
+fn independent_answer_controls() {
+    let data = parse_quiz_page_html(
+        r#"<div class="d2l-quiz-question-header-row"><h2>Question 1</h2>
+ <input type="text" name="tAtom1" value="one"><input type="text" name="tAtom2" value="two">
+ <select name="tAtom3" aria-label="Match"><option value="">Choose</option><option selected value="b">Beta</option></select></div>"#,
+        1,
+        2,
+        3,
+        1,
+    );
+    let q = &data.questions[0];
+    assert_eq!(
+        q.inputs
+            .iter()
+            .map(|f| f.value.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "b"]
+    );
+    assert_eq!(q.inputs[2].choices[1].1, "Beta");
+    assert!(q.is_answered());
+}
+
+#[test]
+fn answer_controls_parse_single_quotes_and_ignore_data_attributes() {
+    let tag = "<select data-name='other' name='tAtom7'>";
+    assert_eq!(extract_attr(tag, "name"), Some("tAtom7"));
+    assert_eq!(
+        answer_label("<label for='item1'>Stack</label>", " id='item1'", 0),
+        "Stack"
+    );
+}
+
+// Only adjacent edits to the same question can supersede one another. Page
+// transitions and final submission are FIFO barriers, even during a slow save.
+type Write = (Option<(u64, usize)>, Box<dyn FnOnce() + Send>);
+#[derive(Default)]
+pub(crate) struct Writes(Option<std::sync::mpsc::Sender<Write>>);
+impl Writes {
+    pub fn push(&mut self, key: Option<(u64, usize)>, task: impl FnOnce() + Send + 'static) {
+        let tx = self.0.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Write>();
+            std::thread::spawn(move || {
+                let mut next = None;
+                while let Some((key, mut run)) = next.take().or_else(|| rx.recv().ok()) {
+                    if key.is_some() {
+                        while let Ok(item) = rx.recv_timeout(std::time::Duration::from_millis(100))
+                        {
+                            if key != item.0 {
+                                next = Some(item);
+                                break;
+                            }
+                            run = item.1;
+                        }
+                    }
+                    run();
+                }
+            });
+            tx
+        });
+        tx.send((key, Box::new(task))).expect("quiz writer stopped");
+    }
+}
+
+#[test]
+fn quiz_edits_coalesce_in_order_before_submission() {
+    let mut writes = Writes::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (start, wait) = std::sync::mpsc::channel();
+    writes.push(None, move || wait.recv().unwrap());
+    for (key, value) in [
+        (Some((1, 2)), 1),
+        (Some((1, 2)), 2),
+        (Some((1, 3)), 3),
+        (None, 4),
+    ] {
+        let tx = tx.clone();
+        writes.push(key, move || tx.send(value).unwrap());
+    }
+    drop(tx);
+    start.send(()).unwrap();
+    assert_eq!(rx.iter().collect::<Vec<_>>(), [2, 3, 4]);
 }

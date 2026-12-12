@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Run a four-second Linux UI benchmark using isolated sample data."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def fixture(work, onboarding):
+    scope = Path("rustzone/institutions") / b"offline.invalid".hex()
+    state = work / "state" / scope
+    state.mkdir(parents=True)
+    (state / "state.json").write_text(json.dumps({
+        "auto_update_check": False, "onboarded": not onboarding, "course_view_mode": "List",
+    }))
+    if onboarding:
+        return
+    cache = work / "cache" / scope
+    meta = cache / "meta"
+    meta.mkdir(parents=True)
+    courses = []
+    for cid in range(1, 41):
+        year = 2026 if cid <= 32 else 2025
+        courses.append({"Id": cid, "Name": f"Example module {cid} - {year}_27"})
+        news = [{"Id": cid * 100 + i, "Title": f"Update {i}",
+                 "StartDate": f"2026-12-{i:02}T09:00:00Z"} for i in range(1, 21)]
+        (meta / f"news-{cid}.json").write_text(json.dumps(news))
+    (cache / "courses.json").write_text(json.dumps(courses))
+
+
+def run(work, onboarding):
+    env = dict(os.environ, XDG_CACHE_HOME=str(work / "cache"),
+               XDG_STATE_HOME=str(work / "state"), RUSTZONE_STARTUP_TIMING="1",
+               RUSTZONE_BASE="https://offline.invalid", RUSTZONE_SSO_PATH="/d2l/home")
+    env.pop("RUSTZONE_STUDY_DIR", None)
+    flags = ["--onboarding", "--benchmark-frames"] if onboarding else ["--scroll-check"]
+    with subprocess.Popen(
+        ["cargo", "run", "--locked", "--release", "--", "--cookie", str(work / "missing"), *flags],
+        env=env, cwd=Path(__file__).resolve().parent.parent,
+    ) as proc:
+        # Cargo normally replaces itself with the executable on Linux.
+        # Ignore compiler memory and avoid counting any other running app.
+        pid = Path(f"/proc/{proc.pid}")
+        peak = 0
+        while proc.poll() is None:
+            try:
+                if (pid / "exe").readlink().name == "rustzone":
+                    for line in (pid / "status").read_text().splitlines():
+                        if line.startswith("VmHWM:"):
+                            peak = max(peak, int(line.split()[1]))
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+            time.sleep(0.05)
+        if proc.returncode:
+            raise SystemExit(proc.returncode)
+        if peak:
+            print(f"benchmark: process peak RSS {peak / 1024:.1f} MiB", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--onboarding", action="store_true", help="Use an empty profile")
+    parser.add_argument("--runs", type=int, default=1, help="Repeat with the same temporary cache")
+    args = parser.parse_args()
+    if not sys.platform.startswith("linux"):
+        parser.error("This benchmark uses Linux XDG paths and procfs")
+    with tempfile.TemporaryDirectory(prefix="rustzone-bench-") as directory:
+        work = Path(directory)
+        fixture(work, args.onboarding)
+        for _ in range(args.runs):
+            run(work, args.onboarding)

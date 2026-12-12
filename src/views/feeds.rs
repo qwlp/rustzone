@@ -13,6 +13,7 @@ use crate::{
     },
 };
 use rune::{Cursor, El, col, el, row, text};
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) fn format_compact_due(iso: &str) -> String {
     let short = format_iso_short(iso);
@@ -111,34 +112,216 @@ fn format_month_group_header(iso: &str) -> String {
     "RECENT".to_owned()
 }
 
-type DeadlineDayGroup<'a> = (String, bool, Vec<(usize, u64, &'a str, &'a Deadline)>);
-type NewsMonthGroup<'a> = (String, Vec<(u64, String, &'a crate::api::NewsItem)>);
+type DeadlineDayGroup = (String, bool, Vec<(u64, Arc<str>, usize)>);
+type NewsMonthGroup = (String, Vec<(u64, Arc<str>, usize)>);
+
+#[derive(Default)]
+pub(crate) struct FeedIndex {
+    revision: u64,
+    courses: HashMap<u64, CourseLabel>,
+    news_titles: HashMap<u64, Vec<String>>,
+    deadline_info: HashMap<u64, Vec<DeadlineInfo>>,
+    scores: HashMap<u64, HashMap<String, String>>,
+    news: Vec<(u64, usize)>,
+    pub(super) deadlines: Vec<(u64, usize)>,
+    pub calendar: std::collections::HashMap<String, Vec<(u32, u64, usize)>>,
+    pub grades: std::collections::HashMap<u64, Vec<GradeInfo>>,
+}
+struct CourseLabel {
+    title: Arc<str>,
+    search: String,
+    academic: bool,
+}
+struct DeadlineInfo {
+    title: String,
+    due: Option<i64>,
+}
+pub(crate) struct GradeInfo {
+    name: String,
+    pub comment: Option<String>,
+    assignment: Option<u64>,
+}
+
+impl GradeInfo {
+    pub(super) fn interactive_row(&self, course_id: u64, row: El) -> El {
+        let assignment = self.assignment;
+        let row = if assignment.is_some() {
+            row
+        } else {
+            row.help("Open course grades in Brightspace")
+        };
+        motion::interactive(
+            row.cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| {
+                    if let Some(fid) = assignment {
+                        s.open_assignment(course_id, fid, None);
+                    } else {
+                        s.open_url(&format!(
+                            "/d2l/lms/grades/my_grades/main.d2l?ou={course_id}"
+                        ));
+                    }
+                }),
+        )
+    }
+}
 
 impl RustZone {
-    /// Returns `(submitted, score_label)` using real Brightspace submission status and grades.
-    fn deadline_status(&self, course_id: u64, d: &Deadline) -> (Option<bool>, Option<String>) {
-        let mut submitted = d.submitted;
-        let mut score = d.score.clone();
-
-        if score.is_none()
-            && let Some(grades) = self.grades_cache.get(&course_id)
+    pub(crate) fn feed_index(&self) -> std::sync::Arc<FeedIndex> {
+        if let Some(index) = self.feed_index.borrow().as_ref()
+            && index.revision == self.data_rev
         {
-            let needle = d.title.trim().to_lowercase();
-            if let Some(g) = grades.iter().find(|g| {
-                let gname = g.grade_object_name.trim().to_lowercase();
-                (gname == needle || gname.contains(&needle) || needle.contains(&gname))
-                    && (g.points_numerator.is_some()
-                        || g.displayed_grade
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-"))
-            }) {
-                score = Some(g.display_score());
-                if submitted.is_none() {
-                    submitted = Some(true);
+            return index.clone();
+        }
+        let mut index = FeedIndex {
+            revision: self.data_rev,
+            ..Default::default()
+        };
+        for course in &self.courses {
+            index.courses.insert(
+                course.id,
+                CourseLabel {
+                    title: course.title().into(),
+                    search: course.title().to_lowercase(),
+                    academic: course.year().is_some(),
+                },
+            );
+        }
+        for (&cid, news) in &self.news_cache {
+            index
+                .news_titles
+                .insert(cid, news.iter().map(|n| n.title.to_lowercase()).collect());
+            index.news.extend(
+                news.iter()
+                    .enumerate()
+                    .filter(|(_, n)| !n.is_hidden)
+                    .map(|(ix, _)| (cid, ix)),
+            );
+        }
+        index.news.sort_by(|&(a, i), &(b, j)| {
+            self.news_cache[&b][j]
+                .start_date
+                .cmp(&self.news_cache[&a][i].start_date)
+        });
+        for (&cid, deadlines) in &self.deadlines_cache {
+            index.deadline_info.insert(
+                cid,
+                deadlines
+                    .iter()
+                    .map(|d| DeadlineInfo {
+                        title: d.title.trim().to_lowercase(),
+                        due: d.due_date.as_deref().and_then(crate::api::parse_iso_unix),
+                    })
+                    .collect(),
+            );
+            index
+                .deadlines
+                .extend((0..deadlines.len()).map(|ix| (cid, ix)));
+        }
+        index.deadlines.sort_by(|&(a, i), &(b, j)| {
+            self.deadlines_cache[&a][i]
+                .due_date
+                .cmp(&self.deadlines_cache[&b][j].due_date)
+        });
+        for &(cid, ix) in &index.deadlines {
+            if let Some(iso) = &self.deadlines_cache[&cid][ix].due_date {
+                let date = format_iso_short(iso);
+                if let (Some(month), Some(day)) =
+                    (date.get(..8), date.get(8..10).and_then(|d| d.parse().ok()))
+                {
+                    index
+                        .calendar
+                        .entry(month.to_owned())
+                        .or_default()
+                        .push((day, cid, ix));
                 }
             }
         }
-        (submitted, score)
+        for (&cid, grades) in &self.grades_cache {
+            let assignments: Vec<_> = self
+                .deadlines_cache
+                .get(&cid)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, d)| d.kind == DeadlineKind::Assignment)
+                .map(|(pos, d)| (d.id, &index.deadline_info[&cid][pos].title))
+                .collect();
+            index.grades.insert(
+                cid,
+                grades
+                    .iter()
+                    .map(|g| {
+                        let comment = g
+                            .comments
+                            .as_ref()
+                            .map(|c| {
+                                if c.text.trim().is_empty() {
+                                    strip_html_plain(&c.html)
+                                } else {
+                                    c.text.trim().to_owned()
+                                }
+                            })
+                            .filter(|s| !s.is_empty());
+                        let name = g.grade_object_name.trim().to_lowercase();
+                        let assignment = assignments
+                            .iter()
+                            .find(|(_, t)| {
+                                !name.is_empty()
+                                    && !t.is_empty()
+                                    && (t.contains(&name) || name.contains(t.as_str()))
+                            })
+                            .map(|x| x.0);
+                        GradeInfo {
+                            name,
+                            comment,
+                            assignment,
+                        }
+                    })
+                    .collect(),
+            );
+            if let Some(deadlines) = self.deadlines_cache.get(&cid) {
+                let mut scores = HashMap::new();
+                for (d, info) in deadlines.iter().zip(&index.deadline_info[&cid]) {
+                    if d.score.is_some() || d.kind == DeadlineKind::Event || info.title.is_empty() {
+                        continue;
+                    }
+                    if let Some((g, _)) =
+                        grades.iter().zip(&index.grades[&cid]).find(|(g, grade)| {
+                            !grade.name.is_empty()
+                                && (grade.name.contains(&info.title)
+                                    || info.title.contains(&grade.name))
+                                && (g.points_numerator.is_some()
+                                    || g.displayed_grade
+                                        .as_deref()
+                                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-"))
+                        })
+                    {
+                        scores.insert(d.title.clone(), g.display_score());
+                    }
+                }
+                index.scores.insert(cid, scores);
+            }
+        }
+        let index = std::sync::Arc::new(index);
+        *self.feed_index.borrow_mut() = Some(index.clone());
+        index
+    }
+
+    /// Returns `(submitted, score_label)` using real Brightspace submission status and grades.
+    fn deadline_status(&self, course_id: u64, d: &Deadline) -> (Option<bool>, Option<String>) {
+        if d.kind == DeadlineKind::Event {
+            return (None, None);
+        }
+        if d.score.is_none()
+            && let Some(score) = self
+                .feed_index()
+                .scores
+                .get(&course_id)
+                .and_then(|scores| scores.get(&d.title))
+        {
+            return (d.submitted.or(Some(true)), Some(score.clone()));
+        }
+        (d.submitted, d.score.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -216,10 +399,11 @@ impl RustZone {
                             .help("Not submitted")
                             .child(icon("close", 12.5, rgb(p.red)))
                     } else {
-                        el().size(24.0, 24.0)
-                            .center()
-                            .help("Past")
-                            .child(icon("clock", 13.0, rgb(p.muted)))
+                        el().size(24.0, 24.0).center().help("Past").child(icon(
+                            "clock",
+                            13.0,
+                            rgb(p.muted),
+                        ))
                     }
                 }
                 DeadlineUrgency::DueSoon | DeadlineUrgency::ThisWeek | DeadlineUrgency::Later => {
@@ -236,6 +420,7 @@ impl RustZone {
         let (kind_icon, kind_hint) = match d.kind {
             DeadlineKind::Assignment => ("file_text", "Assignment"),
             DeadlineKind::Quiz => ("clipboard-check", "Quiz"),
+            DeadlineKind::Event => ("calendar", "Event"),
         };
         let is_past_done = urgency == DeadlineUrgency::Overdue && is_submitted;
 
@@ -405,24 +590,48 @@ impl RustZone {
         motion::interactive(row_body)
     }
 
+    fn deadline_rows(
+        &self,
+        list: El,
+        prefix: String,
+        items: Vec<(u64, Arc<str>, usize)>,
+        now: i64,
+        mobile: bool,
+    ) -> El {
+        let key_prefix = prefix.clone();
+        self.windowed_rows(
+            list,
+            format!("deadlines/{prefix}"),
+            items,
+            72.0,
+            move |_, ix, (cid, _, _)| format!("deadline/{key_prefix}/{cid}/{ix}"),
+            move |s, ix, (cid, cname, pos)| {
+                let Some(d) = s.deadlines_cache.get(cid).and_then(|v| v.get(*pos)) else {
+                    return el();
+                };
+                s.deadline_row(&prefix, ix, *cid, cname, d, now, mobile)
+            },
+        )
+    }
+
     pub fn deadlines_view(&self, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let now = now_unix_secs();
         let q = self.query().trim().to_lowercase();
 
-        let mut upcoming: Vec<(u64, String, &Deadline)> = Vec::new();
-        let mut past: Vec<(u64, String, &Deadline)> = Vec::new();
-        let mut other: Vec<(u64, String, &Deadline)> = Vec::new();
+        let mut upcoming: Vec<(u64, Arc<str>, usize)> = Vec::new();
+        let mut past: Vec<(u64, Arc<str>, usize)> = Vec::new();
+        let mut other: Vec<(u64, Arc<str>, usize)> = Vec::new();
 
-        for (cid, list) in &self.deadlines_cache {
-            let course = self.courses.iter().find(|c| c.id == *cid);
-            let cname = course
-                .map(|c| c.title().to_owned())
-                .unwrap_or_else(|| format!("Course {cid}"));
-            let is_academic_module = course.is_some_and(|c| c.year().is_some());
-
-            for d in list {
+        let index = self.feed_index();
+        for (cid, ix) in &index.deadlines {
+            let d = &self.deadlines_cache[cid][*ix];
+            let course = index.courses.get(cid);
+            let info = &index.deadline_info[cid][*ix];
+            let is_academic_module = course.is_some_and(|c| c.academic);
+            {
                 let kind_ok = match self.deadline_filter {
+                    DeadlineFilter::Events => d.kind == DeadlineKind::Event,
                     DeadlineFilter::All => true,
                     DeadlineFilter::Assignments => d.kind == DeadlineKind::Assignment,
                     DeadlineFilter::Quizzes => d.kind == DeadlineKind::Quiz,
@@ -431,26 +640,33 @@ impl RustZone {
                     continue;
                 }
                 if !q.is_empty()
-                    && !d.title.to_lowercase().contains(&q)
-                    && !cname.to_lowercase().contains(&q)
+                    && !info.title.contains(&q)
+                    && !course.is_some_and(|c| c.search.contains(&q))
                 {
                     continue;
                 }
-                let urgency = d.urgency(now);
-                if !is_academic_module || urgency == DeadlineUrgency::NoDueDate {
-                    other.push((*cid, cname.clone(), d));
-                } else if urgency == DeadlineUrgency::Overdue {
-                    past.push((*cid, cname.clone(), d));
+                let cname = course
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| format!("Course {cid}").into());
+                if !is_academic_module || d.due_date.is_none() {
+                    other.push((*cid, cname, *ix));
+                } else if info.due.is_some_and(|due| due < now) {
+                    past.push((*cid, cname, *ix));
                 } else {
-                    upcoming.push((*cid, cname.clone(), d));
+                    upcoming.push((*cid, cname, *ix));
                 }
             }
         }
 
         // Soonest due first for upcoming; most recently passed first for past; alphabetical for other.
-        upcoming.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
-        past.sort_by(|a, b| b.2.due_date.cmp(&a.2.due_date));
-        other.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.title.cmp(&b.2.title)));
+        past.reverse();
+        other.sort_by(|a, b| {
+            a.1.cmp(&b.1).then_with(|| {
+                self.deadlines_cache[&a.0][a.2]
+                    .title
+                    .cmp(&self.deadlines_cache[&b.0][b.2].title)
+            })
+        });
 
         let filter_pill = |key: &str, ic: &str, label: &str, target: DeadlineFilter| {
             let active = self.deadline_filter == target;
@@ -548,6 +764,12 @@ impl RustZone {
                 "Quizzes",
                 DeadlineFilter::Quizzes,
             ))
+            .child(filter_pill(
+                "dl/events",
+                "calendar",
+                "Events",
+                DeadlineFilter::Events,
+            ))
             .child(
                 icon_button("dl/export", "download", "Export .ics")
                     .on_press(|s: &mut RustZone| s.export_deadlines_ics()),
@@ -576,13 +798,17 @@ impl RustZone {
 
             let seg_pad = 3.5;
             let seg_h = 36.0;
-            let seg_item_w = ((viewport_w - 28.0 - if viewport_w < 280.0 { 0.0 } else { 44.0 } - seg_pad * 2.0) / 3.0).clamp(1.0, 72.0);
-            let seg_w = seg_item_w * 3.0 + seg_pad * 2.0;
+            let seg_item_w =
+                ((viewport_w - 28.0 - if viewport_w < 280.0 { 0.0 } else { 44.0 } - seg_pad * 2.0)
+                    / 4.0)
+                    .clamp(1.0, 72.0);
+            let seg_w = seg_item_w * 4.0 + seg_pad * 2.0;
             let seg_pill_h = seg_h - seg_pad * 2.0;
             let active_ix = match self.deadline_filter {
                 DeadlineFilter::All => 0,
                 DeadlineFilter::Assignments => 1,
                 DeadlineFilter::Quizzes => 2,
+                DeadlineFilter::Events => 3,
             };
             let pill_x = seg_pad + active_ix as f32 * seg_item_w;
             let seg_btn = |key: &str, label: &str, target: DeadlineFilter| {
@@ -596,7 +822,9 @@ impl RustZone {
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.deadline_filter = target)
                     .child(
-                        text(label).max_w((seg_item_w - 8.0).max(1.0)).truncate()
+                        text(label)
+                            .max_w((seg_item_w - 8.0).max(1.0))
+                            .truncate()
                             .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
                             .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
                     )
@@ -629,7 +857,8 @@ impl RustZone {
                         .items_center()
                         .child(seg_btn("dl/all", "All", DeadlineFilter::All))
                         .child(seg_btn("dl/assign", "Tasks", DeadlineFilter::Assignments))
-                        .child(seg_btn("dl/quiz", "Quizzes", DeadlineFilter::Quizzes)),
+                        .child(seg_btn("dl/quiz", "Quizzes", DeadlineFilter::Quizzes))
+                        .child(seg_btn("dl/events", "Events", DeadlineFilter::Events)),
                 );
 
             let export_glass = motion::interactive(
@@ -648,7 +877,8 @@ impl RustZone {
             );
 
             row()
-                .w_full().flex_wrap()
+                .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -683,8 +913,9 @@ impl RustZone {
             );
         } else if is_mobile {
             let today = today_local_ymd();
-            let mut groups: Vec<DeadlineDayGroup<'_>> = Vec::new();
-            for (ix, (cid, cname, d)) in upcoming.iter().enumerate() {
+            let mut groups: Vec<DeadlineDayGroup> = Vec::new();
+            for (cid, cname, pos) in upcoming {
+                let d = &self.deadlines_cache[&cid][pos];
                 let (label, is_today) = d
                     .due_date
                     .as_deref()
@@ -693,9 +924,9 @@ impl RustZone {
                 if let Some(last) = groups.last_mut()
                     && last.0 == label
                 {
-                    last.2.push((ix, *cid, cname.as_str(), d));
+                    last.2.push((cid, cname, pos));
                 } else {
-                    groups.push((label, is_today, vec![(ix, *cid, cname.as_str(), d)]));
+                    groups.push((label, is_today, vec![(cid, cname, pos)]));
                 }
             }
             for (g_ix, (label, is_today, items)) in groups.into_iter().enumerate() {
@@ -703,11 +934,11 @@ impl RustZone {
                 if is_today {
                     hdr = hdr.child(el().size(6.0, 6.0).radius(3.0).fill(rgb(p.accent)));
                 }
-                hdr = hdr.child(
-                    text(label)
-                        .font(font_ui(11.0, 700.0))
-                        .color(if is_today { rgb(p.accent) } else { rgb(p.muted) }),
-                );
+                hdr = hdr.child(text(label).font(font_ui(11.0, 700.0)).color(if is_today {
+                    rgb(p.accent)
+                } else {
+                    rgb(p.muted)
+                }));
                 let mut card = col()
                     .w_full()
                     .radius(r_lg())
@@ -716,16 +947,12 @@ impl RustZone {
                     .border(1.0, divider_subtle())
                     .clip_rounded(r_lg());
                 let g_prefix = format!("up-{g_ix}");
-                for (row_ix, (_orig_ix, cid, cname, d)) in items.into_iter().enumerate() {
-                    card = card.child(self.deadline_row(&g_prefix, row_ix, cid, cname, d, now, true));
-                }
+                card = self.deadline_rows(card, g_prefix, items, now, true);
                 sections = sections.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         } else {
             let mut up_col = col().w_full().gap(6.0);
-            for (ix, (cid, cname, d)) in upcoming.iter().enumerate() {
-                up_col = up_col.child(self.deadline_row("up", ix, *cid, cname, d, now, is_mobile));
-            }
+            up_col = self.deadline_rows(up_col, "up".into(), upcoming, now, is_mobile);
             sections = sections.child(up_col);
         }
 
@@ -746,7 +973,11 @@ impl RustZone {
                     .on_press(|s: &mut RustZone| s.show_past_deadlines = !s.show_past_deadlines)
                     .child(
                         icon("chevron", 13.0, rgb(p.muted))
-                            .icon_rotation(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                            .icon_rotation(if open {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
                             .motion(motion::SNAPPY),
                     )
                     .child(icon("clock", 13.5, rgb(p.muted)))
@@ -768,10 +999,7 @@ impl RustZone {
                 } else {
                     col().w_full().gap(6.0)
                 };
-                for (ix, (cid, cname, d)) in past.iter().enumerate() {
-                    past_list = past_list
-                        .child(self.deadline_row("past", ix, *cid, cname, d, now, is_mobile));
-                }
+                past_list = self.deadline_rows(past_list, "past".into(), past, now, is_mobile);
                 past_sec = past_sec.child(past_list);
             }
             sections = sections.child(past_sec);
@@ -794,7 +1022,11 @@ impl RustZone {
                     .on_press(|s: &mut RustZone| s.show_other_deadlines = !s.show_other_deadlines)
                     .child(
                         icon("chevron", 13.0, rgb(p.muted))
-                            .icon_rotation(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                            .icon_rotation(if open {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
                             .motion(motion::SNAPPY),
                     )
                     .child(icon("layers", 13.5, rgb(p.muted)))
@@ -816,10 +1048,7 @@ impl RustZone {
                 } else {
                     col().w_full().gap(6.0)
                 };
-                for (ix, (cid, cname, d)) in other.iter().enumerate() {
-                    other_list = other_list
-                        .child(self.deadline_row("other", ix, *cid, cname, d, now, is_mobile));
-                }
+                other_list = self.deadline_rows(other_list, "other".into(), other, now, is_mobile);
                 other_sec = other_sec.child(other_list);
             }
             sections = sections.child(other_sec);
@@ -851,33 +1080,29 @@ impl RustZone {
 
         let mut items = Vec::new();
         let mut unread_ids = Vec::new();
-        for (cid, news) in &self.news_cache {
-            let cname = self
-                .courses
-                .iter()
-                .find(|c| c.id == *cid)
-                .map(|c| c.title().to_owned())
-                .unwrap_or_else(|| format!("Course {cid}"));
-            for n in news {
-                if n.is_hidden {
-                    continue;
-                }
+        let index = self.feed_index();
+        for (cid, ix) in &index.news {
+            let n = &self.news_cache[cid][*ix];
+            let course = index.courses.get(cid);
+            {
                 if self.new_announcements.contains(&n.id) {
                     unread_ids.push(n.id);
                 }
-                if is_mobile && self.news_unread_only && !self.new_announcements.contains(&n.id) {
+                if self.news_unread_only && !self.new_announcements.contains(&n.id) {
                     continue;
                 }
                 if !q.is_empty()
-                    && !n.title.to_lowercase().contains(&q)
-                    && !cname.to_lowercase().contains(&q)
+                    && !index.news_titles[cid][*ix].contains(&q)
+                    && !course.is_some_and(|c| c.search.contains(&q))
                 {
                     continue;
                 }
-                items.push((*cid, cname.clone(), n));
+                let cname = course
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| format!("Course {cid}").into());
+                items.push((*cid, cname, *ix));
             }
         }
-        items.sort_by(|a, b| b.2.start_date.cmp(&a.2.start_date));
 
         let unread_count = unread_ids.len();
         let total_count = items.len();
@@ -929,10 +1154,24 @@ impl RustZone {
 
             let seg_pad = 3.5;
             let seg_h = 36.0;
-            let seg_item_w = ((viewport_w - 28.0 - if unread_count > 0 && viewport_w >= 280.0 { 48.0 } else { 0.0 } - seg_pad * 2.0) / 2.0).clamp(1.0, 88.0);
+            let seg_item_w = ((viewport_w
+                - 28.0
+                - if unread_count > 0 && viewport_w >= 280.0 {
+                    48.0
+                } else {
+                    0.0
+                }
+                - seg_pad * 2.0)
+                / 2.0)
+                .clamp(1.0, 88.0);
             let seg_w = seg_item_w * 2.0 + seg_pad * 2.0;
             let seg_pill_h = seg_h - seg_pad * 2.0;
-            let pill_x = seg_pad + if self.news_unread_only { seg_item_w } else { 0.0 };
+            let pill_x = seg_pad
+                + if self.news_unread_only {
+                    seg_item_w
+                } else {
+                    0.0
+                };
             let unread_label = if unread_count > 0 {
                 format!("Unread ({unread_count})")
             } else {
@@ -974,7 +1213,9 @@ impl RustZone {
                                 .cursor(Cursor::Pointer)
                                 .on_press(|s: &mut RustZone| s.news_unread_only = false)
                                 .child(
-                                    text("All").max_w((seg_item_w - 8.0).max(1.0)).truncate()
+                                    text("All")
+                                        .max_w((seg_item_w - 8.0).max(1.0))
+                                        .truncate()
                                         .font(font_ui(
                                             12.0,
                                             if !self.news_unread_only { 600.0 } else { 500.0 },
@@ -996,7 +1237,9 @@ impl RustZone {
                                 .cursor(Cursor::Pointer)
                                 .on_press(|s: &mut RustZone| s.news_unread_only = true)
                                 .child(
-                                    text(unread_label).max_w((seg_item_w - 8.0).max(1.0)).truncate()
+                                    text(unread_label)
+                                        .max_w((seg_item_w - 8.0).max(1.0))
+                                        .truncate()
                                         .font(font_ui(
                                             12.0,
                                             if self.news_unread_only { 600.0 } else { 500.0 },
@@ -1011,7 +1254,8 @@ impl RustZone {
                 );
 
             row()
-                .w_full().flex_wrap()
+                .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(8.0)
@@ -1021,7 +1265,8 @@ impl RustZone {
                     motion::interactive(
                         row()
                             .key("news/mark-all-read")
-                            .label("Mark all as read").help("Mark all as read")
+                            .label("Mark all as read")
+                            .help("Mark all as read")
                             .h(36.0)
                             .px(12.0)
                             .items_center()
@@ -1042,8 +1287,12 @@ impl RustZone {
                             })
                             .child(icon("check", 12.5, rgb(p.foreground)))
                             .child(if viewport_w >= 420.0 {
-                                text("Mark read").font(font_ui(11.5, 600.0)).color(rgb(p.foreground))
-                            } else { el() }),
+                                text("Mark read")
+                                    .font(font_ui(11.5, 600.0))
+                                    .color(rgb(p.foreground))
+                            } else {
+                                el()
+                            }),
                     )
                 } else {
                     el()
@@ -1075,11 +1324,7 @@ impl RustZone {
                         .child(
                             text(label)
                                 .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
-                                .color(if active {
-                                    rgb(p.accent)
-                                } else {
-                                    rgb(p.muted)
-                                }),
+                                .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
                         ),
                 )
             };
@@ -1150,11 +1395,9 @@ impl RustZone {
                     .child(caption("No announcements yet.")),
             );
         } else if is_mobile {
-            let mut month_groups: Vec<NewsMonthGroup<'_>> =
-                Vec::new();
+            let mut month_groups: Vec<NewsMonthGroup> = Vec::new();
             for entry in items {
-                let label = entry
-                    .2
+                let label = self.news_cache[&entry.0][entry.2]
                     .start_date
                     .as_deref()
                     .map(format_month_group_header)
@@ -1167,7 +1410,7 @@ impl RustZone {
                     month_groups.push((label, vec![entry]));
                 }
             }
-            for (month_label, group_items) in month_groups {
+            for (group, (month_label, group_items)) in month_groups.into_iter().enumerate() {
                 let hdr = el().pl(4.0).child(
                     text(month_label)
                         .font(font_ui(11.0, 700.0))
@@ -1180,95 +1423,114 @@ impl RustZone {
                     .fill(rgb(p.panel))
                     .border(1.0, divider_subtle())
                     .clip_rounded(r_lg());
-                for (ix, (cid, cname, item)) in group_items.into_iter().enumerate() {
-                    let unread = self.new_announcements.contains(&item.id);
-                    let date = item
-                        .start_date
-                        .as_deref()
-                        .map(format_compact_due)
-                        .unwrap_or_default();
-                    let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
-                    let title = item.title.clone();
-                    let html = item.body.html.clone();
-                    let id = item.id;
-                    let mut item_col = col()
-                        .key(format!("news/{cid}/{id}"))
-                        .w_full()
-                        .px(14.0)
-                        .py(12.0)
-                        .gap(4.0)
-                        .hover_fill(rgb(p.raised))
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| {
-                            s.state.seen_announcements.insert(id);
-                            s.state.save();
-                            s.new_announcements.remove(&id);
-                            s.read_announcement(
-                                title.clone(),
-                                html.clone(),
-                                format!("/d2l/home/{cid}"),
+                card = self.windowed_rows(
+                    card,
+                    format!("news-group/{group}"),
+                    group_items,
+                    76.0,
+                    |s, ix, (cid, _, pos)| {
+                        s.news_cache
+                            .get(cid)
+                            .and_then(|v| v.get(*pos))
+                            .map(|item| format!("news/{cid}/{}", item.id))
+                            .unwrap_or_else(|| format!("missing/{ix}"))
+                    },
+                    |state, ix, (cid, cname, pos)| {
+                        let p = palette();
+                        let cid = *cid;
+                        let Some(item) = state.news_cache.get(&cid).and_then(|v| v.get(*pos))
+                        else {
+                            return el();
+                        };
+                        let cname = cname.as_ref();
+                        let unread = state.new_announcements.contains(&item.id);
+                        let date = item
+                            .start_date
+                            .as_deref()
+                            .map(format_compact_due)
+                            .unwrap_or_default();
+                        let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
+
+                        let id = item.id;
+                        let mut item_col = col()
+                            .key(format!("news/{cid}/{id}"))
+                            .w_full()
+                            .px(14.0)
+                            .py(12.0)
+                            .gap(4.0)
+                            .hover_fill(rgb(p.raised))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| {
+                                s.state.seen_announcements.insert(id);
+                                s.state.save();
+                                s.new_announcements.remove(&id);
+                                let Some(item) = s
+                                    .news_cache
+                                    .get(&cid)
+                                    .and_then(|items| items.iter().find(|n| n.id == id))
+                                else {
+                                    return;
+                                };
+                                s.read_announcement(
+                                    item.title.clone(),
+                                    item.body.html.clone(),
+                                    format!("/d2l/home/{cid}"),
+                                );
+                            });
+                        if ix > 0 {
+                            item_col =
+                                item_col.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                        }
+                        let mut title_left = row().items_start().gap(7.0).grow(1.0).min_w(0.0);
+                        if unread {
+                            title_left = title_left.child(
+                                el().pt(5.5)
+                                    .shrink_by(0.0)
+                                    .child(el().size(6.0, 6.0).radius(3.0).fill(rgb(p.accent))),
                             );
-                        });
-                    if ix > 0 {
-                        item_col = item_col.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                    }
-                    let mut title_left = row()
-                        .items_start()
-                        .gap(7.0)
-                        .grow(1.0)
-                        .min_w(0.0);
-                    if unread {
+                        }
                         title_left = title_left.child(
-                            el().pt(5.5).shrink_by(0.0).child(
-                                el().size(6.0, 6.0)
-                                    .radius(3.0)
-                                    .fill(rgb(p.accent)),
+                            text(item.title.as_str())
+                                .font(font_ui(13.5, if unread { 600.0 } else { 500.0 }))
+                                .color(rgb(p.foreground))
+                                .w_full()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap()
+                                .max_lines(2),
+                        );
+                        let title_row = row()
+                            .w_full()
+                            .items_start()
+                            .justify_between()
+                            .gap(10.0)
+                            .child(title_left)
+                            .child(if !short_date.is_empty() {
+                                el().pt(1.5).shrink_by(0.0).child(
+                                    text(short_date)
+                                        .font(font_ui(11.0, 500.0))
+                                        .color(rgb(p.muted)),
+                                )
+                            } else {
+                                el()
+                            });
+                        item_col = item_col.child(title_row).child(
+                            el().pl(if unread { 13.0 } else { 0.0 }).child(
+                                text(cname)
+                                    .font(font_ui(11.5, 400.0))
+                                    .color(rgb(p.muted))
+                                    .truncate(),
                             ),
                         );
-                    }
-                    title_left = title_left.child(
-                        text(item.title.as_str())
-                            .font(font_ui(13.5, if unread { 600.0 } else { 500.0 }))
-                            .color(rgb(p.foreground))
-                            .w_full()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap()
-                            .max_lines(2),
-                    );
-                    let title_row = row()
-                        .w_full()
-                        .items_start()
-                        .justify_between()
-                        .gap(10.0)
-                        .child(title_left)
-                        .child(if !short_date.is_empty() {
-                            el().pt(1.5).shrink_by(0.0).child(
-                                text(short_date)
-                                    .font(font_ui(11.0, 500.0))
-                                    .color(rgb(p.muted)),
-                            )
-                        } else {
-                            el()
-                        });
-                    item_col = item_col.child(title_row).child(
-                        el().pl(if unread { 13.0 } else { 0.0 }).child(
-                            text(cname)
-                                .font(font_ui(11.5, 400.0))
-                                .color(rgb(p.muted))
-                                .truncate(),
-                        ),
-                    );
-                    card = card.child(motion::interactive(item_col));
-                }
+                        motion::interactive(item_col)
+                    },
+                );
                 list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         } else {
-            let mut month_groups: Vec<NewsMonthGroup<'_>> =
-                Vec::new();
+            let mut month_groups: Vec<NewsMonthGroup> = Vec::new();
             for entry in items {
-                let label = entry
-                    .2
+                let label = self.news_cache[&entry.0][entry.2]
                     .start_date
                     .as_deref()
                     .map(format_month_group_header)
@@ -1281,7 +1543,7 @@ impl RustZone {
                     month_groups.push((label, vec![entry]));
                 }
             }
-            for (month_label, group_items) in month_groups {
+            for (group, (month_label, group_items)) in month_groups.into_iter().enumerate() {
                 let hdr = el().pl(4.0).child(
                     text(month_label)
                         .font(font_ui(11.0, 700.0))
@@ -1294,97 +1556,118 @@ impl RustZone {
                     .fill(rgb(p.panel))
                     .border(1.0, divider_subtle())
                     .clip_rounded(r_lg());
-                for (ix, (cid, cname, item)) in group_items.into_iter().enumerate() {
-                    let unread = self.new_announcements.contains(&item.id);
-                    let date = item
-                        .start_date
-                        .as_deref()
-                        .map(format_compact_due)
-                        .unwrap_or_default();
-                    let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
-                    let title = item.title.clone();
-                    let html = item.body.html.clone();
-                    let id = item.id;
+                card = self.windowed_rows(
+                    card,
+                    format!("news-group/{group}"),
+                    group_items,
+                    76.0,
+                    |s, ix, (cid, _, pos)| {
+                        s.news_cache
+                            .get(cid)
+                            .and_then(|v| v.get(*pos))
+                            .map(|item| format!("news/{cid}/{}", item.id))
+                            .unwrap_or_else(|| format!("missing/{ix}"))
+                    },
+                    |state, ix, (cid, cname, pos)| {
+                        let p = palette();
+                        let cid = *cid;
+                        let Some(item) = state.news_cache.get(&cid).and_then(|v| v.get(*pos))
+                        else {
+                            return el();
+                        };
+                        let cname = cname.as_ref();
+                        let unread = state.new_announcements.contains(&item.id);
+                        let date = item
+                            .start_date
+                            .as_deref()
+                            .map(format_compact_due)
+                            .unwrap_or_default();
+                        let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
 
-                    let mut item_row = row()
-                        .key(format!("news/{cid}/{id}"))
-                        .w_full()
-                        .px(16.0)
-                        .py(12.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(16.0)
-                        .hover_fill(rgb(p.raised))
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| {
-                            s.state.seen_announcements.insert(id);
-                            s.state.save();
-                            s.new_announcements.remove(&id);
-                            s.read_announcement(
-                                title.clone(),
-                                html.clone(),
-                                format!("/d2l/home/{cid}"),
-                            );
-                        })
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    el().size(6.0, 6.0)
-                                        .shrink_by(0.0)
-                                        .radius(3.0)
-                                        .fill(if unread {
+                        let id = item.id;
+
+                        let mut item_row = row()
+                            .key(format!("news/{cid}/{id}"))
+                            .w_full()
+                            .px(16.0)
+                            .py(12.0)
+                            .items_center()
+                            .justify_between()
+                            .gap(16.0)
+                            .hover_fill(rgb(p.raised))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| {
+                                s.state.seen_announcements.insert(id);
+                                s.state.save();
+                                s.new_announcements.remove(&id);
+                                let Some(item) = s
+                                    .news_cache
+                                    .get(&cid)
+                                    .and_then(|items| items.iter().find(|n| n.id == id))
+                                else {
+                                    return;
+                                };
+                                s.read_announcement(
+                                    item.title.clone(),
+                                    item.body.html.clone(),
+                                    format!("/d2l/home/{cid}"),
+                                );
+                            })
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(10.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(
+                                        if unread {
                                             rgb(p.accent)
                                         } else {
                                             rune::Color::TRANSPARENT
-                                        }),
-                                )
-                                .child(
-                                    text(item.title.as_str())
-                                        .font(font_ui(
-                                            13.5,
-                                            if unread { 600.0 } else { 500.0 },
-                                        ))
-                                        .color(if unread {
-                                            rgb(p.foreground)
-                                        } else {
-                                            tint(p.foreground, 0xd8)
-                                        })
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(14.0)
-                                .shrink_by(0.0)
-                                .child(
-                                    el().max_w(260.0).child(
-                                        text(cname)
-                                            .font(font_ui(12.0, 400.0))
-                                            .color(rgb(p.muted))
+                                        },
+                                    ))
+                                    .child(
+                                        text(item.title.as_str())
+                                            .font(font_ui(13.5, if unread { 600.0 } else { 500.0 }))
+                                            .color(if unread {
+                                                rgb(p.foreground)
+                                            } else {
+                                                tint(p.foreground, 0xd8)
+                                            })
+                                            .grow(1.0)
+                                            .min_w(0.0)
                                             .truncate(),
                                     ),
-                                )
-                                .child(
-                                    el().w(54.0).items_end().child(
-                                        text(short_date)
-                                            .font(font_ui(12.0, 500.0))
-                                            .color(tint(p.muted, 0xcc)),
-                                    ),
-                                )
-                                .child(icon("chevron", 13.0, tint(p.muted, 0x99))),
-                        );
-                    if ix > 0 {
-                        item_row = item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                    }
-                    card = card.child(motion::interactive(item_row));
-                }
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(14.0)
+                                    .shrink_by(0.0)
+                                    .child(
+                                        el().max_w(260.0).child(
+                                            text(cname)
+                                                .font(font_ui(12.0, 400.0))
+                                                .color(rgb(p.muted))
+                                                .truncate(),
+                                        ),
+                                    )
+                                    .child(
+                                        el().w(54.0).items_end().child(
+                                            text(short_date)
+                                                .font(font_ui(12.0, 500.0))
+                                                .color(tint(p.muted, 0xcc)),
+                                        ),
+                                    )
+                                    .child(icon("chevron", 13.0, tint(p.muted, 0x99))),
+                            );
+                        if ix > 0 {
+                            item_row =
+                                item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                        }
+                        motion::interactive(item_row)
+                    },
+                );
                 list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         }
@@ -1417,6 +1700,7 @@ impl RustZone {
         let mut graded_count = 0usize;
         let mut avg_sum = 0.0f64;
 
+        let index = self.feed_index();
         let mut grade_years: Vec<u32> = self
             .courses
             .iter()
@@ -1439,10 +1723,11 @@ impl RustZone {
             };
             let filtered: Vec<_> = grades
                 .iter()
-                .filter(|g| {
+                .enumerate()
+                .filter(|(pos, _)| {
                     q.is_empty()
-                        || g.grade_object_name.to_lowercase().contains(&q)
-                        || course.title().to_lowercase().contains(&q)
+                        || index.grades[&course.id][*pos].name.contains(&q)
+                        || index.courses[&course.id].search.contains(&q)
                 })
                 .collect();
             if filtered.is_empty() {
@@ -1452,7 +1737,7 @@ impl RustZone {
 
             let mut mod_sum = 0.0f64;
             let mut mod_cnt = 0usize;
-            for g in &filtered {
+            for (_, g) in &filtered {
                 if let Some(r) = g.ratio() {
                     mod_sum += r * 100.0;
                     mod_cnt += 1;
@@ -1467,198 +1752,182 @@ impl RustZone {
             } else {
                 col().w_full().gap(6.0)
             };
-            for (ix, g) in filtered.iter().enumerate() {
-                let score = g.display_score();
-                let ratio = g.ratio();
-                let color = match ratio {
-                    Some(r) if r >= 0.7 => p.green,
-                    Some(r) if r >= 0.6 => p.blue,
-                    Some(r) if r >= 0.5 => p.yellow,
-                    Some(_) => p.red,
-                    None => p.muted,
-                };
-                let comment = g
-                    .comments
-                    .as_ref()
-                    .map(|c| {
-                        let t = c.text.trim();
-                        if !t.is_empty() {
-                            t.to_owned()
-                        } else {
-                            strip_html_plain(&c.html)
+            let cid = course.id;
+            let grade_index = index.clone();
+            rows = self.windowed_rows(
+                rows,
+                format!("grade-group/{cid}"),
+                filtered.iter().map(|(i, _)| *i).collect(),
+                72.0,
+                move |_, ix, _| format!("grade/{cid}/{ix}"),
+                move |s, ix, &pos| {
+                    let p = palette();
+                    let Some(g) = s.grades_cache.get(&cid).and_then(|v| v.get(pos)) else {
+                        return el();
+                    };
+                    let Some(info) = grade_index.grades.get(&cid).and_then(|v| v.get(pos)) else {
+                        return el();
+                    };
+                    let score = g.display_score();
+                    let ratio = g.ratio();
+                    let color = match ratio {
+                        Some(r) if r >= 0.7 => p.green,
+                        Some(r) if r >= 0.6 => p.blue,
+                        Some(r) if r >= 0.5 => p.yellow,
+                        Some(_) => p.red,
+                        None => p.muted,
+                    };
+                    let comment = info.comment.clone();
+
+                    let score_badge = if ratio.is_some() {
+                        row()
+                            .px(8.0)
+                            .py(3.0)
+                            .items_center()
+                            .gap(5.0)
+                            .radius(r_pill())
+                            .continuous_corners()
+                            .fill(tint(color, 0x22))
+                            .border(1.0, tint(color, 0x44))
+                            .child(icon("award", 11.5, rgb(color)))
+                            .child(
+                                text(score.clone())
+                                    .font(font_ui(11.5, 600.0))
+                                    .color(rgb(color)),
+                            )
+                    } else {
+                        caption(score.clone())
+                    };
+
+                    let row_el = if is_mobile {
+                        let mut item = col()
+                            .key(format!("grade/{cid}/{ix}"))
+                            .w_full()
+                            .px(14.0)
+                            .py(11.0)
+                            .gap(6.0)
+                            .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
+                            .hover_fill(rgb(p.raised))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(12.0)
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(6.0)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .child(
+                                                text(g.grade_object_name.as_str())
+                                                    .font(font_ui(13.0, 500.0))
+                                                    .color(rgb(p.foreground))
+                                                    .w_full()
+                                                    .grow(1.0)
+                                                    .min_w(0.0)
+                                                    .wrap()
+                                                    .max_lines(2),
+                                            )
+                                            .child(if let Some(cmt) = comment {
+                                                el().help(cmt).shrink_by(0.0).child(icon(
+                                                    "file_text",
+                                                    12.5,
+                                                    rgb(p.accent),
+                                                ))
+                                            } else {
+                                                el()
+                                            }),
+                                    )
+                                    .child(
+                                        text(score)
+                                            .font(font_mono(13.0, 700.0))
+                                            .color(rgb(color))
+                                            .shrink_by(0.0),
+                                    ),
+                            );
+                        if let Some(r) = ratio {
+                            item = item.child(
+                                el().w_full()
+                                    .h(3.0)
+                                    .radius(1.5)
+                                    .fill(tint(p.foreground, 0x10))
+                                    .child(
+                                        el().h(3.0)
+                                            .w_frac((r as f32).clamp(0.0, 1.0))
+                                            .radius(1.5)
+                                            .fill(rgb(color)),
+                                    ),
+                            );
                         }
-                    })
-                    .filter(|s| !s.is_empty());
+                        item
+                    } else {
+                        row()
+                            .key(format!("grade/{cid}/{ix}"))
+                            .w_full()
+                            .px(14.0)
+                            .py(10.0)
+                            .items_center()
+                            .justify_between()
+                            .gap(16.0)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(rgb(p.panel))
+                            .border(1.0, divider_subtle())
+                            .hover_fill(rgb(p.raised))
+                            .hover_border(tint(color, 0x55))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(10.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(
+                                        text(g.grade_object_name.as_str())
+                                            .font(font_ui(13.0, 500.0))
+                                            .color(rgb(p.foreground))
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .truncate(),
+                                    )
+                                    .child(if let Some(cmt) = comment {
+                                        el().help(cmt).child(icon("file_text", 13.0, rgb(p.accent)))
+                                    } else {
+                                        el()
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(14.0)
+                                    .child(if let Some(r) = ratio {
+                                        el().w(96.0)
+                                            .h(4.0)
+                                            .radius(2.0)
+                                            .fill(tint(p.foreground, 0x14))
+                                            .child(
+                                                el().h(4.0)
+                                                    .w_frac((r as f32).clamp(0.0, 1.0))
+                                                    .radius(2.0)
+                                                    .fill(rgb(color)),
+                                            )
+                                    } else {
+                                        el().w(96.0)
+                                    })
+                                    .child(
+                                        row()
+                                            .w(96.0)
+                                            .items_center()
+                                            .justify_end()
+                                            .child(score_badge),
+                                    ),
+                            )
+                    };
 
-                // Match against course deadlines so clicking opens the assignment feedback
-                let matched_fid = self.deadlines_cache.get(&course.id).and_then(|dls| {
-                    let needle = g.grade_object_name.trim().to_lowercase();
-                    dls.iter()
-                        .find(|d| {
-                            d.kind == DeadlineKind::Assignment && {
-                                let t = d.title.trim().to_lowercase();
-                                t == needle || t.contains(&needle) || needle.contains(&t)
-                            }
-                        })
-                        .map(|d| d.id)
-                });
-                let cid = course.id;
-
-                let score_badge = if ratio.is_some() {
-                    row()
-                        .px(8.0)
-                        .py(3.0)
-                        .items_center()
-                        .gap(5.0)
-                        .radius(r_pill())
-                        .continuous_corners()
-                        .fill(tint(color, 0x22))
-                        .border(1.0, tint(color, 0x44))
-                        .child(icon("award", 11.5, rgb(color)))
-                        .child(
-                            text(score.clone())
-                                .font(font_ui(11.5, 600.0))
-                                .color(rgb(color)),
-                        )
-                } else {
-                    caption(score.clone())
-                };
-
-                let row_el = if is_mobile {
-                    let mut item = col()
-                        .key(format!("grade/{}/{ix}", course.id))
-                        .w_full()
-                        .px(14.0)
-                        .py(11.0)
-                        .gap(6.0)
-                        .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
-                        .hover_fill(rgb(p.raised))
-                        .child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap(12.0)
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(6.0)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .child(
-                                            text(g.grade_object_name.as_str())
-                                                .font(font_ui(13.0, 500.0))
-                                                .color(rgb(p.foreground))
-                                                .w_full()
-                                                .grow(1.0)
-                                                .min_w(0.0)
-                                                .wrap()
-                                                .max_lines(2),
-                                        )
-                                        .child(if let Some(cmt) = comment {
-                                            el().help(cmt)
-                                                .shrink_by(0.0)
-                                                .child(icon("file_text", 12.5, rgb(p.accent)))
-                                        } else {
-                                            el()
-                                        }),
-                                )
-                                .child(
-                                    text(score)
-                                        .font(font_mono(13.0, 700.0))
-                                        .color(rgb(color))
-                                        .shrink_by(0.0),
-                                ),
-                        );
-                    if let Some(r) = ratio {
-                        item = item.child(
-                            el().w_full()
-                                .h(3.0)
-                                .radius(1.5)
-                                .fill(tint(p.foreground, 0x10))
-                                .child(
-                                    el().h(3.0)
-                                        .w_frac((r as f32).clamp(0.0, 1.0))
-                                        .radius(1.5)
-                                        .fill(rgb(color)),
-                                ),
-                        );
-                    }
-                    item
-                } else {
-                    row()
-                        .key(format!("grade/{}/{ix}", course.id))
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(16.0)
-                        .radius(r_md())
-                        .continuous_corners()
-                        .fill(rgb(p.panel))
-                        .border(1.0, divider_subtle())
-                        .hover_fill(rgb(p.raised))
-                        .hover_border(tint(color, 0x55))
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    text(g.grade_object_name.as_str())
-                                        .font(font_ui(13.0, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                .child(if let Some(cmt) = comment {
-                                    el().help(cmt)
-                                        .child(icon("file_text", 13.0, rgb(p.accent)))
-                                } else {
-                                    el()
-                                }),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(14.0)
-                                .child(if let Some(r) = ratio {
-                                    el().w(96.0)
-                                        .h(4.0)
-                                        .radius(2.0)
-                                        .fill(tint(p.foreground, 0x14))
-                                        .child(
-                                            el().h(4.0)
-                                                .w_frac((r as f32).clamp(0.0, 1.0))
-                                                .radius(2.0)
-                                                .fill(rgb(color)),
-                                        )
-                                } else {
-                                    el().w(96.0)
-                                })
-                                .child(
-                                    row()
-                                        .w(96.0)
-                                        .items_center()
-                                        .justify_end()
-                                        .child(score_badge),
-                                ),
-                        )
-                };
-
-                rows = rows.child(if let Some(fid) = matched_fid {
-                    motion::interactive(
-                        row_el
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| s.open_assignment(cid, fid, None)),
-                    )
-                } else {
-                    row_el
-                });
-            }
+                    info.interactive_row(cid, row_el)
+                },
+            );
 
             let c_open = course.clone();
             if is_mobile {
@@ -1879,7 +2148,8 @@ impl RustZone {
                 let count = 1 + shown_years.len();
                 let seg_pad = 3.5;
                 let seg_h = 36.0;
-                let seg_item_w = ((viewport_w - 28.0 - seg_pad * 2.0) / count as f32).clamp(1.0, 64.0);
+                let seg_item_w =
+                    ((viewport_w - 28.0 - seg_pad * 2.0) / count as f32).clamp(1.0, 64.0);
                 let seg_w = seg_item_w * count as f32 + seg_pad * 2.0;
                 let seg_pill_h = seg_h - seg_pad * 2.0;
                 let active_ix = match self.grades_year {
@@ -1900,10 +2170,16 @@ impl RustZone {
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut RustZone| s.grades_year = None)
                         .child(
-                            text("All").max_w((seg_item_w - 6.0).max(1.0)).truncate()
+                            text("All")
+                                .max_w((seg_item_w - 6.0).max(1.0))
+                                .truncate()
                                 .font(font_ui(
                                     12.0,
-                                    if self.grades_year.is_none() { 600.0 } else { 500.0 },
+                                    if self.grades_year.is_none() {
+                                        600.0
+                                    } else {
+                                        500.0
+                                    },
                                 ))
                                 .color(if self.grades_year.is_none() {
                                     rgb(p.accent)
@@ -1924,7 +2200,9 @@ impl RustZone {
                             .cursor(Cursor::Pointer)
                             .on_press(move |s: &mut RustZone| s.grades_year = Some(y))
                             .child(
-                                text(format!("{y}")).max_w((seg_item_w - 6.0).max(1.0)).truncate()
+                                text(format!("{y}"))
+                                    .max_w((seg_item_w - 6.0).max(1.0))
+                                    .truncate()
                                     .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
                                     .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
                             ),
@@ -2068,9 +2346,15 @@ mod deadline_layout_tests {
     use super::*;
 
     fn view(state: &(RustZone, Deadline), _: &mut rune::Cx<(RustZone, Deadline)>) -> El {
-        col().w_full().padding(24.0)
-            .child(state.0.deadline_row("test", 0, 101, "Data Structures and Algorithms",
-                &state.1, 0, false))
+        col().w_full().padding(24.0).child(state.0.deadline_row(
+            "test",
+            0,
+            101,
+            "Data Structures and Algorithms",
+            &state.1,
+            0,
+            false,
+        ))
     }
 
     #[test]
@@ -2078,34 +2362,65 @@ mod deadline_layout_tests {
         for width in [640.0, 800.0, 1240.0] {
             for font_size in [14.0, 22.0] {
                 for score in ["99 / 100", "1000 / 1000 (100%)"] {
-                    let mut app = RustZone::from_state(crate::cli::CliOptions {
-                        cookie: "/tmp/rustzone-layout-test-no-cookie".into(),
-                        initial_course: None, initial_page: None, benchmark: false,
-                        scroll_check: false, onboarding: false,
-                    }, crate::cache::AppState { onboarded: true, ..Default::default() });
+                    let mut app = RustZone::from_state(
+                        crate::cli::CliOptions {
+                            cookie: "/tmp/rustzone-layout-test-no-cookie".into(),
+                            initial_course: None,
+                            initial_page: None,
+                            benchmark: false,
+                            scroll_check: false,
+                            onboarding: false,
+                        },
+                        crate::cache::AppState {
+                            onboarded: true,
+                            ..Default::default()
+                        },
+                    );
                     crate::demo_scene_populate(&mut app);
                     let mut theme = (*palette()).clone();
                     theme.font_size = font_size;
                     crate::theme::apply(theme);
                     let deadline = Deadline {
-                        id: 42, course_id: 101, kind: DeadlineKind::Assignment,
+                        id: 42,
+                        course_id: 101,
+                        kind: DeadlineKind::Assignment,
+                        end_date: None,
                         title: "The Back Button".into(),
-                        due_date: Some("2026-12-15T23:59:00Z".into()), url: String::new(),
-                        submitted: Some(true), score: Some(score.into()),
+                        due_date: Some("2026-12-15T23:59:00Z".into()),
+                        url: String::new(),
+                        submitted: Some(true),
+                        score: Some(score.into()),
                     };
-                    let mut rt = rune::Runtime::new((app, deadline), view, (width, 400.0), rune::Env::new(true, 1.0));
+                    let mut rt = rune::Runtime::new(
+                        (app, deadline),
+                        view,
+                        (width, 400.0),
+                        rune::Env::new(true, 1.0),
+                    );
                     rt.frame(0.0);
-                    let bounds = |key: &str| rt.elements().iter()
-                        .find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+                    let bounds = |key: &str| {
+                        rt.elements()
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some(key))
+                            .unwrap()
+                            .rect
+                    };
                     let row = bounds("deadline/test/101/0");
                     let due = bounds("deadline/test/101/0/due");
                     let badge = bounds("deadline/test/101/0/status");
                     let text = bounds("deadline/test/101/0/score");
-                    assert!(due[0] + due[2] + 11.9 <= badge[0], "date overlaps badge: {due:?}, {badge:?}");
-                    assert!(text[0] >= badge[0] && text[0] + text[2] <= badge[0] + badge[2] + 0.1,
-                        "score overflows badge: {text:?}, {badge:?}");
-                    assert!(badge[0] + badge[2] <= row[0] + row[2] - 13.9,
-                        "badge overflows row: {badge:?}, {row:?}");
+                    assert!(
+                        due[0] + due[2] + 11.9 <= badge[0],
+                        "date overlaps badge: {due:?}, {badge:?}"
+                    );
+                    assert!(
+                        text[0] >= badge[0] && text[0] + text[2] <= badge[0] + badge[2] + 0.1,
+                        "score overflows badge: {text:?}, {badge:?}"
+                    );
+                    assert!(
+                        badge[0] + badge[2] <= row[0] + row[2] - 13.9,
+                        "badge overflows row: {badge:?}, {row:?}"
+                    );
                 }
             }
         }

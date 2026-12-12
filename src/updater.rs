@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
 use std::{
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -82,6 +84,18 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+fn select_android_asset<'a>(assets: &'a [GhAsset], arch: &str) -> Option<&'a GhAsset> {
+    let abi = match arch {
+        "aarch64" => "-arm64-v8a.apk",
+        "x86_64" => "-x86_64.apk",
+        _ => "-universal.apk",
+    };
+    assets
+        .iter()
+        .find(|a| a.name.ends_with(abi))
+        .or_else(|| assets.iter().find(|a| a.name.ends_with("-universal.apk")))
+}
+
 fn select_asset_for<'a>(assets: &'a [GhAsset], os: &str) -> Option<&'a GhAsset> {
     match os {
         "windows" => assets
@@ -98,9 +112,7 @@ fn select_asset_for<'a>(assets: &'a [GhAsset], os: &str) -> Option<&'a GhAsset> 
         "macos" => assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg")),
-        "android" => assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".apk")),
+        "android" => select_android_asset(assets, std::env::consts::ARCH),
         _ => assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with(".tar.gz")),
@@ -512,17 +524,10 @@ fn install_linux(
     let _ = fs::remove_dir_all(&extract_dir);
     fs::create_dir_all(&extract_dir)?;
 
-    let status = Command::new("tar")
-        .args(["-xzf"])
-        .arg(&tarball)
-        .arg("-C")
-        .arg(&extract_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("Failed to run tar to extract update")?;
-    ensure!(status.success(), "tar failed to extract update archive");
+    let archive = flate2::read::GzDecoder::new(std::io::BufReader::new(fs::File::open(&tarball)?));
+    tar::Archive::new(archive)
+        .unpack(&extract_dir)
+        .context("Could not unpack update archive")?;
 
     on_progress(UpdateProgress {
         stage: format!("Installing v{}…", info.version),
@@ -585,6 +590,28 @@ mod tests {
         assert!(is_newer("v1.0.0", "0.9.9"));
         assert!(!is_newer("v0.7.0", "0.7.0"));
         assert!(!is_newer("v0.6.2", "0.7.0"));
+    }
+
+    #[test]
+    fn android_update_never_installs_a_different_abi() {
+        let assets = ["x86_64", "universal", "arm64-v8a"].map(|abi| GhAsset {
+            name: format!("RustZone-1-{abi}.apk"),
+            browser_download_url: String::new(),
+            size: 0,
+        });
+        assert!(
+            select_android_asset(&assets, "aarch64")
+                .unwrap()
+                .name
+                .ends_with("-arm64-v8a.apk")
+        );
+        assert!(select_android_asset(&assets[..1], "aarch64").is_none());
+        assert!(
+            select_android_asset(&assets[1..], "x86_64")
+                .unwrap()
+                .name
+                .ends_with("-universal.apk")
+        );
     }
 
     #[test]

@@ -1,0 +1,6 @@
+-dontobfuscate
+-dontoptimize
+-keepattributes *Annotation*,InnerClasses,EnclosingMethod,Signature
+-keep class io.github.qwlp.rustzone.** { *; }
+-keep class dev.rune.** { *; }
+-dontwarn org.jetbrains.annotations.**

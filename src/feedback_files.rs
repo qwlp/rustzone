@@ -15,7 +15,7 @@ pub struct SavedFiles {
 }
 
 fn upload_target(location: &str) -> Result<(String, String)> {
-    let base = url::Url::parse(BASE)?;
+    let base = url::Url::parse(crate::instance::origin())?;
     let target = base.join(location)?;
     ensure!(
         target.origin() == base.origin()
@@ -53,17 +53,14 @@ impl Client {
             "Invalid attachment filename"
         );
         let token = self.oauth_token()?;
-        let xsrf: Value = self.json("/d2l/lp/auth/xsrf-tokens")?;
-        let csrf = xsrf["referrerToken"]
-            .as_str()
-            .context("Missing CSRF token")?;
+        let csrf = self.csrf_token()?;
         let request = |url: &str| {
             self.agent
                 .post(url)
                 .header("Cookie", &self.cookie)
                 .header("Authorization", &format!("Bearer {token}"))
-                .header("X-Csrf-Token", csrf)
-                .header("Origin", BASE)
+                .header("X-Csrf-Token", csrf.as_str())
+                .header("Origin", crate::instance::origin())
                 .header("Referer", &format!("{BASE}/d2l/home/{course}"))
         };
         let start = request(&format!("{BASE}{feedback_path}/upload"))
@@ -72,6 +69,7 @@ impl Client {
             .header("X-Upload-File-Name", name)
             .header("Content-Length", "0")
             .send(&[] as &[u8])?;
+        self.check_session_status(start.status().as_u16(), &csrf);
         ensure!(
             start.status().as_u16() == 308,
             "LearningZone could not start the attachment upload (HTTP {}).",
@@ -86,7 +84,16 @@ impl Client {
         let response = request(&upload_url)
             .header("Content-Type", "application/octet-stream")
             .header("Content-Length", &length.to_string())
+            .config()
+            .timeout_global(None)
+            .timeout_resolve(Some(std::time::Duration::from_secs(45)))
+            .timeout_connect(Some(std::time::Duration::from_secs(45)))
+            .timeout_per_write(Some(std::time::Duration::from_secs(45)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(90)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(45)))
+            .build()
             .send(ureq::SendBody::from_reader(&mut file))?;
+        self.check_session_status(response.status().as_u16(), &csrf);
         ensure!(
             response.status().as_u16() == 200,
             "LearningZone did not finish the attachment upload (HTTP {}).",
@@ -130,6 +137,7 @@ impl Client {
             |feedback| {
                 let mut current = entry.clone();
                 current.feedback = feedback.clone();
+                current.edited_rubrics = None;
                 self.assess_submission(course, folder, &current, score, comment, true)
             },
         ))

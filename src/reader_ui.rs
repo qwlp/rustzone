@@ -35,7 +35,7 @@ impl RustZone {
     /// (PDF, PPTX, DOCX, XLSX, RTF, images, Markdown, HTML, quizzes) open natively in-app;
     /// external links open in the default browser.
     pub fn open_reader_link(&mut self, url: &str, label: &str) {
-        let is_lz = url.starts_with(BASE) || url.starts_with('/');
+        let is_lz = url.starts_with(&format!("{BASE}/")) || url.starts_with('/');
         if !is_lz {
             self.open_url(url);
             return;
@@ -95,10 +95,10 @@ impl RustZone {
     }
 
     pub fn read_announcement(&mut self, title: String, html: String, url: String) {
-        let base = Url::parse(BASE)
+        let base = Url::parse(crate::instance::origin())
             .and_then(|b| b.join(&url))
-            .unwrap_or_else(|_| Url::parse(BASE).unwrap());
-        let document = Arc::new(Document::parse(&html, base));
+            .unwrap_or_else(|_| Url::parse(crate::instance::origin()).unwrap());
+
         let topic = Arc::new(Topic {
             topic_id: 0,
             title,
@@ -111,27 +111,28 @@ impl RustZone {
             activity_type: None,
             unread: None,
         });
-        let images: Vec<String> = document
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Image { url, .. } => Some(url.clone()),
-                _ => None,
-            })
-            .collect();
         self.reader = Some(Reader {
             topic,
-            document: Some(document),
-            loading: false,
+            document: None,
+            loading: true,
             outline: false,
             error: None,
             is_announcement: true,
             copied_block: None,
         });
         self.navigation += 1;
-        if !images.is_empty() {
-            self.fetch_reader_images(images);
-        }
+        let nav = self.navigation;
+        self.spawn_bg(move |tx, w| {
+            let document = Arc::new(Document::parse(&html, base));
+            let _ = tx.send_blocking(AppMsg::ReaderPageLoaded {
+                nav,
+                key: String::new(),
+                result: Ok(document),
+            });
+            if let Some(w) = w {
+                w();
+            }
+        });
     }
 
     pub fn read_page(&mut self, topic: Arc<Topic>) {
@@ -168,6 +169,19 @@ impl RustZone {
         );
         let cached = self.page_cache.get(&key).cloned();
         let has_doc = cached.is_some();
+        if let Some(doc) = &cached {
+            let paths: Vec<_> = doc
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Image { url, .. } => self.page_images.get(url).cloned(),
+                    _ => None,
+                })
+                .collect();
+            for path in paths {
+                self.ensure_image_loaded(path);
+            }
+        }
         self.navigation += 1;
         let nav = self.navigation;
         self.reader = Some(Reader {
@@ -196,9 +210,9 @@ impl RustZone {
                 .download(&topic)
                 .and_then(|path| {
                     let html = std::fs::read_to_string(&path)?;
-                    let base = Url::parse(BASE)
+                    let base = Url::parse(crate::instance::origin())
                         .and_then(|b| b.join(&url_str))
-                        .unwrap_or_else(|_| Url::parse(BASE).unwrap());
+                        .unwrap_or_else(|_| Url::parse(crate::instance::origin()).unwrap());
                     Ok(Arc::new(Document::parse(&html, base)))
                 })
                 .map_err(|e| e.to_string());
@@ -217,16 +231,30 @@ impl RustZone {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.spawn_bg(move |tx, waker| {
-            for url in urls {
-                if let Ok(path) = client.page_image(&url) {
-                    let _ = tx.send_blocking(AppMsg::ReaderImageLoaded { url, path });
-                    if let Some(w) = &waker {
-                        w();
+        let mut seen = std::collections::HashSet::new();
+        let urls = urls
+            .into_iter()
+            .filter(|url| seen.insert(url.clone()))
+            .collect::<Vec<_>>();
+        for group in 0..urls.len().min(3) {
+            let client = client.clone();
+            let batch = urls
+                .iter()
+                .skip(group)
+                .step_by(3)
+                .cloned()
+                .collect::<Vec<_>>();
+            self.spawn_bg(move |tx, waker| {
+                for url in batch {
+                    if let Ok(path) = client.page_image(&url) {
+                        let _ = tx.send_blocking(AppMsg::ReaderImageLoaded { url, path });
+                        if let Some(w) = &waker {
+                            w();
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     pub fn render_doc_blocks(&self, doc: &Document, prose_size: f32) -> El {
@@ -656,6 +684,16 @@ impl RustZone {
                     ),
                 );
 
+            let article = if let Some(peak) = self.benchmark_scroll() {
+                article.on_scroll_offset(move |pos: rune::ScrollPos| {
+                    peak.fetch_max(
+                        pos.offset[1].max(0.).to_bits(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                })
+            } else {
+                article
+            };
             let mut split = row().w_full().grow(1.0).min_h(0.0).child(article);
             if reader.outline {
                 let mut headings = col().w_full().padding(16.0).gap(8.0).child(
@@ -778,7 +816,7 @@ fn link_filename(url: &str) -> String {
 fn reader_link_card(key: String, label: &str, url: &str) -> El {
     let p = palette();
     let kind = link_file_kind(url);
-    let is_lz = url.starts_with(BASE) || url.starts_with('/');
+    let is_lz = url.starts_with(&format!("{BASE}/")) || url.starts_with('/');
     let is_in_app_doc = is_lz
         && (preview::is_previewable(&kind)
             || office::is_native_office(&kind)

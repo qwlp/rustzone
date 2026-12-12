@@ -63,11 +63,11 @@ pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 pub fn cache_dir() -> PathBuf {
-    crate::platform::cache_dir()
+    crate::instance::scoped(crate::platform::cache_dir())
 }
 
 pub fn state_dir() -> PathBuf {
-    crate::platform::state_dir()
+    crate::instance::scoped(crate::platform::state_dir())
 }
 
 /// The same URL-isolated path used for submission and feedback downloads.
@@ -133,14 +133,14 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
         private_dir(parent)?;
     }
     let temp = unique_temp_path(path);
-    let data = serde_json::to_vec(value)?;
     let result = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut file = opts.open(&temp)?;
-        file.write_all(&data)?;
+        let mut file = std::io::BufWriter::new(opts.open(&temp)?);
+        serde_json::to_writer(&mut file, value)?;
+        file.flush()?;
         drop(file);
         rename_replacing(&temp, path)?;
         Ok(())
@@ -151,9 +151,116 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     result
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let data = fs::read(path).ok()?;
-    serde_json::from_slice(&data).ok()
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let file = fs::File::open(path).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+// One pending snapshot per file. A barrier drains preceding writes on normal exit.
+type WriteTask = Box<dyn FnOnce() + Send>;
+type Pending = std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, WriteTask>>>;
+struct Writer {
+    pending: Pending,
+    signal: std::sync::mpsc::SyncSender<Option<std::sync::mpsc::Sender<()>>>,
+}
+static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
+
+fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
+    let writer = WRITER.get_or_init(|| {
+        let pending: Pending = Default::default();
+        let tasks = pending.clone();
+        let (signal, rx) = std::sync::mpsc::sync_channel::<Option<std::sync::mpsc::Sender<()>>>(1);
+        std::thread::spawn(move || {
+            while let Ok(barrier) = rx.recv() {
+                let batch = std::mem::take(&mut *tasks.lock().unwrap());
+                for task in batch.into_values() {
+                    task();
+                }
+                if let Some(done) = barrier {
+                    let _ = done.send(());
+                }
+            }
+        });
+        Writer { pending, signal }
+    });
+    writer.pending.lock().unwrap().insert(
+        path.clone(),
+        Box::new(move || {
+            if let Err(e) = write_json_atomic(&path, &value) {
+                eprintln!("Could not save {}: {e}", path.display());
+            }
+        }),
+    );
+    let _ = writer.signal.try_send(None);
+}
+
+pub fn flush_writes() {
+    if let Some(writer) = WRITER.get() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if writer.signal.send(Some(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+}
+
+// Keep the existing JSON format. Bind a sidecar validator to the exact local
+// file and API route, and recover with an unconditional GET on a cache miss.
+#[derive(Deserialize, Serialize)]
+struct Validator {
+    route: String,
+    tag: String,
+    modified: std::time::SystemTime,
+    length: u64,
+}
+
+pub(crate) fn revalidate<T: Serialize + DeserializeOwned>(
+    file: &Path,
+    route: &str,
+    get: impl Fn(Option<&str>) -> Result<Option<(T, Option<String>)>>,
+) -> Result<T> {
+    let sidecar = file.with_extension("etag");
+    let validator = read_json::<Validator>(&sidecar).filter(|v| {
+        v.route == route
+            && file
+                .metadata()
+                .is_ok_and(|m| m.len() == v.length && m.modified().ok() == Some(v.modified))
+    });
+    let had_validator = validator.is_some();
+    let response = get(validator.as_ref().map(|v| v.tag.as_str()))?;
+    let (value, tag) = if let Some(data) = response {
+        data
+    } else if let Some(v) = validator
+        && let Some(value) = read_json(file)
+    {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(file)
+            && f.set_modified(std::time::SystemTime::now()).is_ok()
+            && let Ok(modified) = f.metadata().and_then(|m| m.modified())
+        {
+            let _ = write_json_atomic(&sidecar, &Validator { modified, ..v });
+        }
+        return Ok(value);
+    } else {
+        get(None)?.ok_or_else(|| anyhow::anyhow!("Missing data for unchanged resource"))?
+    };
+    if write_json_atomic(file, &value).is_ok() {
+        if let Some(tag) = tag
+            && let Ok(meta) = file.metadata()
+            && let Ok(modified) = meta.modified()
+        {
+            let _ = write_json_atomic(
+                &sidecar,
+                &Validator {
+                    route: route.to_owned(),
+                    tag,
+                    modified,
+                    length: meta.len(),
+                },
+            );
+        } else if had_validator {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+    Ok(value)
 }
 
 pub fn load_courses() -> Option<Vec<Course>> {
@@ -172,30 +279,15 @@ pub fn load_toc(course_id: u64) -> Option<Toc> {
     )
 }
 
-pub fn save_toc(course_id: u64, toc: &Toc) {
-    let _ = write_json_atomic(
-        &cache_dir()
-            .join("meta")
-            .join(format!("toc-{course_id}.json")),
-        toc,
-    );
-}
-
 pub fn load_news(course_id: u64) -> Option<Vec<NewsItem>> {
-    read_json(
+    let mut items: Vec<NewsItem> = read_json(
         &cache_dir()
             .join("meta")
             .join(format!("news-{course_id}.json")),
-    )
-}
-
-pub fn save_news(course_id: u64, news: &[NewsItem]) {
-    let _ = write_json_atomic(
-        &cache_dir()
-            .join("meta")
-            .join(format!("news-{course_id}.json")),
-        &news,
-    );
+    )?;
+    items.retain(|n| !n.is_hidden);
+    items.sort_by(|a, b| b.start_date.cmp(&a.start_date));
+    Some(items)
 }
 
 pub fn load_activity_feed(course_id: u64) -> Option<Vec<ActivityPost>> {
@@ -204,6 +296,7 @@ pub fn load_activity_feed(course_id: u64) -> Option<Vec<ActivityPost>> {
             .join("meta")
             .join(format!("activity-{course_id}.json")),
     )
+    .map(crate::api::unique_posts)
 }
 
 pub fn save_activity_feed(course_id: u64, items: &[ActivityPost]) {
@@ -221,15 +314,6 @@ pub fn load_grades(course_id: u64) -> Option<Vec<GradeValue>> {
             .join("meta")
             .join(format!("grades-{course_id}.json")),
     )
-}
-
-pub fn save_grades(course_id: u64, grades: &[GradeValue]) {
-    let _ = write_json_atomic(
-        &cache_dir()
-            .join("meta")
-            .join(format!("grades-{course_id}.json")),
-        &grades,
-    );
 }
 
 pub fn load_deadlines(course_id: u64) -> Option<Vec<Deadline>> {
@@ -373,6 +457,8 @@ pub struct DownloadEntry {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DownloadManifest {
     pub entries: HashMap<u64, DownloadEntry>,
+    #[serde(skip)]
+    pub loading: bool,
 }
 
 impl DownloadManifest {
@@ -381,18 +467,23 @@ impl DownloadManifest {
     }
 
     pub fn save(&self) {
-        let _ = write_json_atomic(&state_dir().join("downloads.json"), self);
+        if !self.loading {
+            save_snapshot(state_dir().join("downloads.json"), self.clone());
+        }
     }
 
     pub fn get_existing(&self, topic_id: u64, revision: &str) -> Option<PathBuf> {
+        self.get_recorded(topic_id, revision)
+            .filter(|path| path.is_file())
+            .map(Path::to_owned)
+    }
+
+    pub fn get_recorded(&self, topic_id: u64, revision: &str) -> Option<&Path> {
         let entry = self.entries.get(&topic_id)?;
-        if !entry.path.is_file() {
-            return None;
-        }
         if !revision.is_empty() && !entry.revision.is_empty() && entry.revision != revision {
             return None;
         }
-        Some(entry.path.clone())
+        Some(entry.path.as_path())
     }
 
     pub fn record(&mut self, topic_id: u64, path: PathBuf, revision: String) {
@@ -434,7 +525,7 @@ pub fn library_target_path(
     if !topic.file() {
         return None;
     }
-    let url = url::Url::parse(crate::api::BASE)
+    let url = url::Url::parse(crate::instance::origin())
         .ok()?
         .join(&topic.url)
         .ok()?;
@@ -468,7 +559,7 @@ pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf>
     if !topic.file() {
         return None;
     }
-    let url = url::Url::parse(crate::api::BASE)
+    let url = url::Url::parse(crate::instance::origin())
         .ok()?
         .join(&topic.url)
         .ok()?;
@@ -644,8 +735,17 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+// Only study material belongs in the optional synced folder. Credentials and
+// browser profiles always stay under state_dir().
+pub fn study_dir() -> PathBuf {
+    std::env::var_os("RUSTZONE_STUDY_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("RustZone").join(crate::instance::host()))
+        .unwrap_or_else(state_dir)
+}
 pub fn notes_dir() -> PathBuf {
-    state_dir().join("notes")
+    study_dir().join("notes")
 }
 
 fn note_path(course_id: u64, topic_id: u64) -> PathBuf {
@@ -814,6 +914,11 @@ pub struct AppState {
     #[serde(default)]
     pub text_size_version: u8,
     pub completed_topics: HashSet<u64>,
+    pub read_user: Option<u64>,
+    pub pending_reads: HashSet<(u64, u64, u64)>,
+    pub read_notifications: HashSet<String>,
+    pub notifications_seen: i64,
+    pub grade_updates: HashMap<String, i64>,
     pub seen_announcements: HashSet<u64>,
     pub seen_topics: HashMap<u64, HashSet<u64>>,
     pub seen_grades: HashMap<u64, HashSet<String>>,
@@ -848,6 +953,11 @@ impl Default for AppState {
             ui_zoom: 1.0,
             text_size_version: 2,
             completed_topics: HashSet::new(),
+            read_user: None,
+            pending_reads: HashSet::new(),
+            read_notifications: HashSet::new(),
+            notifications_seen: 0,
+            grade_updates: HashMap::new(),
             seen_announcements: HashSet::new(),
             seen_topics: HashMap::new(),
             seen_grades: HashMap::new(),
@@ -862,6 +972,11 @@ impl Default for AppState {
 impl AppState {
     pub fn load() -> Self {
         let mut state: Self = read_json(&state_dir().join("state.json")).unwrap_or_default();
+        if study_dir() != state_dir()
+            && let Some(done) = read_json(&study_dir().join("completion.json"))
+        {
+            state.completed_topics = done;
+        }
         let layout_changed = state.upgrade_content_layout();
         let text_changed = state.upgrade_text_sizes();
         if layout_changed || text_changed {
@@ -902,7 +1017,7 @@ impl AppState {
     }
 
     pub fn save(&self) {
-        let _ = write_json_atomic(&state_dir().join("state.json"), self);
+        save_snapshot(state_dir().join("state.json"), self.clone());
     }
 
     pub fn toggle_pin_course(&mut self, course_id: u64) {
@@ -936,9 +1051,15 @@ impl AppState {
         self.completed_topics.contains(&topic_id)
     }
 
+    fn save_completion(&self) {
+        self.save();
+        if study_dir() != state_dir() {
+            let _ = write_json_atomic(&study_dir().join("completion.json"), &self.completed_topics);
+        }
+    }
     pub fn mark_topic_completed(&mut self, topic_id: u64) {
         if self.completed_topics.insert(topic_id) {
-            self.save();
+            self.save_completion();
         }
     }
 
@@ -950,7 +1071,7 @@ impl AppState {
             self.completed_topics.insert(topic_id);
             true
         };
-        self.save();
+        self.save_completion();
         now_done
     }
 
@@ -981,6 +1102,23 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_writer_preserves_latest_and_flushes_both_files() {
+        let dir = unique_temp_path(&std::env::temp_dir().join("rustzone-writer"));
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        for n in 0..100 {
+            save_snapshot(first.clone(), n);
+            save_snapshot(second.clone(), n + 100);
+        }
+        flush_writes();
+        assert_eq!(read_json::<i32>(&first), Some(99));
+        assert_eq!(read_json::<i32>(&second), Some(199));
+        assert!(crate::api::cache_fresh(&first, 60));
+        assert!(!crate::api::cache_fresh(&first, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn clear_removes_cached_originals_and_previews_only() {
@@ -1247,6 +1385,41 @@ mod tests {
             "filename too long: {} ({fname})",
             fname.len()
         );
+    }
+
+    #[test]
+    fn etag_hit_reuses_json_and_corruption_recovers() {
+        let dir = std::env::temp_dir().join(format!("rz-etag-{}", std::process::id()));
+        let path = dir.join("news.json");
+        let _ = fs::remove_file(path.with_extension("etag"));
+        let load = |tag: Option<&str>| {
+            Ok(if tag == Some("abc") {
+                None
+            } else {
+                Some((vec![1], Some("abc".to_owned())))
+            })
+        };
+        assert_eq!(revalidate(&path, "news", load).unwrap(), vec![1]);
+        assert_eq!(
+            revalidate(&path, "news", |tag| {
+                assert_eq!(tag, Some("abc"));
+                load(tag)
+            })
+            .unwrap(),
+            vec![1]
+        );
+        fs::write(&path, b"broken").unwrap();
+        assert_eq!(
+            revalidate(&path, "news", |tag| {
+                assert!(tag.is_none());
+                load(tag)
+            })
+            .unwrap(),
+            vec![1]
+        );
+        let _ = fs::remove_file(path.with_extension("etag"));
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
     }
 
     #[test]

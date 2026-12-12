@@ -76,6 +76,7 @@ pub fn validate(d: &Draft) -> Result<()> {
     );
     if matches!(d.kind, Kind::Assignment | Kind::Quiz) {
         due_date(&d.due)?;
+        assessment_settings(d)?;
         if !d.points.is_empty() {
             ensure!(
                 d.points
@@ -108,26 +109,60 @@ fn question_payload(q: &Question) -> Value {
     crate::author_quiz::payload(q)
 }
 
+pub(crate) fn grade_item(text: &str) -> Result<Option<u64>> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .map(Some)
+        .context("Enter a positive gradebook item ID.")
+}
+
+pub(crate) fn check_window(start: &str, end: &str) -> Result<()> {
+    if !start.is_empty() && !end.is_empty() {
+        ensure!(
+            crate::api::parse_iso_unix(start) < crate::api::parse_iso_unix(end),
+            "Availability must end after it starts."
+        );
+    }
+    Ok(())
+}
+
+fn assessment_settings(d: &Draft) -> Result<(Option<String>, Option<String>, Option<u64>)> {
+    let field = |key: &str| d.quiz.fields.get(key).map(|s| s.trim()).unwrap_or_default();
+    let start = due_date(field("start")).context("Invalid availability start date")?;
+    let end = due_date(field("end")).context("Invalid availability end date")?;
+    check_window(field("start"), field("end"))?;
+    Ok((start, end, grade_item(field("grade_item"))?))
+}
+
 fn assignment_payload(d: &Draft) -> Result<Value> {
+    let (start, end, grade) = assessment_settings(d)?;
+    let availability =
+        (start.is_some() || end.is_some()).then(|| json!({"StartDate":start,"EndDate":end}));
     let due = due_date(&d.due)?;
     Ok(
         json!({"CategoryId": null, "Name": d.title, "CustomInstructions": rich(&d.body),
-        "Availability": null, "GroupTypeId": null, "DueDate": due, "DisplayInCalendar": due.is_some(),
+        "Availability": availability, "GroupTypeId": null, "DueDate": due, "DisplayInCalendar": due.is_some(),
         "NotificationEmail": null, "IsHidden": d.hidden,
         "Assessment": {"ScoreDenominator": if d.points.is_empty() { None } else { Some(d.points.parse::<f64>()?) }},
         "IsAnonymous": false, "DropboxType": null, "SubmissionType": null, "CompletionType": null, "SubmissionRule": null,
-        "GradeItemId": null, "AllowOnlyUsersWithSpecialAccess": false}),
+        "GradeItemId": grade, "AllowOnlyUsersWithSpecialAccess": false}),
     )
 }
 
 fn quiz_payload(d: &Draft, active: bool) -> Result<Value> {
     let due = due_date(&d.due)?;
+    let (start, end, grade) = assessment_settings(d)?;
     let (attempts, minutes) = crate::author_quiz::saved_settings(&d.quiz)?;
     Ok(json!({"Name": d.title, "IsActive": active, "SortOrder": 0,
-        "AutoExportToGrades": false, "GradeItemId": null, "IsAutoSetGraded": false,
+        "AutoExportToGrades": false, "GradeItemId": grade, "IsAutoSetGraded": false,
         "Instructions": {"Text": rich(&d.body), "IsDisplayed": true},
         "Description": {"Text": rich(""), "IsDisplayed": false},
-        "StartDate": null, "EndDate": null, "DueDate": due, "DisplayInCalendar": due.is_some(),
+        "StartDate": start, "EndDate": end, "DueDate": due, "DisplayInCalendar": due.is_some(),
         "NumberOfAttemptsAllowed": attempts, "LateSubmissionInfo": {"LateSubmissionOption": 0, "LateLimitMinutes": null},
         "SubmissionTimeLimit": {"IsEnforced": minutes.is_some(), "ShowClock": minutes.is_some(), "TimeLimitValue": minutes.unwrap_or(0)},
         "SubmissionGracePeriod": null, "Password": null,
@@ -158,10 +193,7 @@ impl Client {
         body: Vec<u8>,
     ) -> Result<Value> {
         let token = self.oauth_token()?;
-        let xsrf: Value = self.json("/d2l/lp/auth/xsrf-tokens")?;
-        let csrf = xsrf["referrerToken"]
-            .as_str()
-            .context("Missing LearningZone CSRF token")?;
+        let csrf = self.csrf_token()?;
         let url = format!("{BASE}{path}");
         let builder = match method {
             "PUT" => self.agent.put(&url),
@@ -170,10 +202,14 @@ impl Client {
             _ => bail!("Unsupported authoring method"),
         };
         let mut response = builder.header("Authorization", &format!("Bearer {token}"))
-            .header("Cookie", &self.cookie).header("X-Csrf-Token", csrf)
-            .header("Origin", BASE).header("Referer", &format!("{BASE}/d2l/home/{course}"))
+            .header("Cookie", &self.cookie).header("X-Csrf-Token", csrf.as_str())
+            .header("Origin", crate::instance::origin()).header("Referer", &format!("{BASE}/d2l/home/{course}"))
             .header("Content-Type", content_type).send(body.as_slice())
             .context("Publishing connection failed. Check LearningZone before retrying; the server may have created the item.")?;
+        self.check_session_status(response.status().as_u16(), &csrf);
+        if response.status().is_success() && path.contains("/quizzes") {
+            self.invalidate_quizzes(course);
+        }
         match response.status().as_u16() {
             200..=299 => {
                 let body = response.body_mut().read_to_string().context("LearningZone accepted the request but its response could not be read. Check the course before retrying.")?;
@@ -487,6 +523,27 @@ mod tests {
         assert_eq!(payload["DisplayInCalendar"], false);
         assert_eq!(payload["Assessment"]["ScoreDenominator"], 100.0);
         assert_eq!(crate::api::utc_iso(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn links_and_windows() {
+        let mut d = quiz();
+        for (k, v) in [
+            ("grade_item", "32"),
+            ("start", "2026-10-01T12:00:00Z"),
+            ("end", "2026-10-02T12:00:00Z"),
+        ] {
+            d.quiz.fields.insert(k.into(), v.into());
+        }
+        assert_eq!(quiz_payload(&d, false).unwrap()["GradeItemId"], 32);
+        assert_eq!(
+            assignment_payload(&d).unwrap()["Availability"]["StartDate"],
+            "2026-10-01T12:00:00Z"
+        );
+        d.quiz
+            .fields
+            .insert("end".into(), "2026-09-02T12:00:00Z".into());
+        assert!(assignment_payload(&d).is_err());
     }
 
     #[test]

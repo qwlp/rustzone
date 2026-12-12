@@ -178,7 +178,8 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          bin/bundle-android --release --abi universal
+          bin/bundle-android --release --abi arm64-v8a
+          bin/bundle-android --release --abi x86_64
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
@@ -216,3 +217,52 @@ jobs:
               --title "RustZone ${TAG}" \
               --generate-notes
           fi
+
+  microsoft-store:
+    name: Submit Microsoft Store update
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.MSSTORE_PRODUCT_ID != ''
+    environment: microsoft-store
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: microsoft-store
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustzone-microsoft-store-x86_64
+          path: store
+
+      - name: Match the MSIX to the release tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw 'Store releases require a stable vX.Y.Z tag.'
+          }
+          $expected = "RustZone-$($Matches[1])-x86_64.msix"
+          $files = @(Get-ChildItem store -File -Filter '*.msix')
+          if ($files.Count -ne 1 -or $files[0].Name -ne $expected) {
+            throw "Expected exactly one package named $expected"
+          }
+          "MSIX_PATH=$($files[0].FullName)" >> $env:GITHUB_ENV
+
+      - name: Install Microsoft Store CLI
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+
+      - name: Submit package for certification
+        shell: pwsh
+        env:
+          PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+          TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        run: |
+          foreach ($name in 'PRODUCT_ID','TENANT_ID','SELLER_ID','CLIENT_ID','CLIENT_SECRET') {
+            if (![Environment]::GetEnvironmentVariable($name)) { throw "Missing MSSTORE_$name" }
+          }
+          msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { throw 'Store authentication setup failed' }
+          msstore publish $env:MSIX_PATH -id $env:PRODUCT_ID

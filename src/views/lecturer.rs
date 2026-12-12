@@ -110,6 +110,12 @@ impl RustZone {
         }
         if let Some(receipt) = &s.receipt {
             let url = receipt.url.clone();
+            if s.kind == Kind::Assignment {
+                let id = receipt.id;
+                let name = s.title.text.clone();
+                content = content.child(button_icon("lecturer/brief", "paperclip", "Attach brief in Brightspace")
+                    .on_press(move |s: &mut RustZone| s.brief_window(id, &name)));
+            }
             content = content
                 .child(icon(
                     if receipt.complete { "check" } else { "help" },

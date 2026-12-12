@@ -47,9 +47,19 @@ class RustZoneActivity : RuneActivity() {
 
     override fun onResume() {
         super.onResume()
-        RustZoneBridge.attach(this)
         configureCutoutAndSystemBars()
         configureHighRefreshRate()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= 10) RustZoneBridge.nativeTrimMemory()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        RustZoneBridge.nativeTrimMemory()
     }
 
     override fun onDestroy() {

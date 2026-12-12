@@ -251,7 +251,7 @@ impl Studio {
 }
 
 fn path(course_id: u64) -> std::path::PathBuf {
-    cache::state_dir()
+    cache::study_dir()
         .join("lecturer-drafts")
         .join(format!("{course_id}.json"))
 }

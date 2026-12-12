@@ -1114,53 +1114,95 @@ impl RustZone {
                     card = card.child(opts_col);
                 }
                 QuestionKind::TextInput => {
-                    // Use shared text_input when focused, or display saved answer
-                    let is_active_text = q_ix == qs.focused_question;
-                    if is_active_text {
-                        card = card.child(
-                            col()
-                                .w_full()
-                                .gap(8.0)
-                                .child(
-                                    el().w_full()
-                                        .min_h(76.0)
-                                        .padding(10.0)
-                                        .radius(r_sm())
-                                        .fill(rgb(p.background))
-                                        .border(1.0, tint(p.accent, 0x88))
-                                        .child(
-                                            text_input(&self.quiz_text_edit, font_ui(13.5, 400.0))
-                                                .key("quiz/text-answer")
-                                                .label("Quiz text answer")
-                                                .w_full()
-                                                .color(rgb(p.foreground))
-                                                .placeholder("Type your answer…", rgb(p.muted))
-                                                .on_edit(|s: &mut RustZone| &mut s.quiz_text_edit),
-                                        ),
-                                )
-                                .child(
-                                    row().justify_end().child(
-                                        button("quiz/save-text", "Save answer").on_press(
-                                            move |s: &mut RustZone| {
-                                                s.commit_quiz_text_answer(q_ix);
-                                            },
-                                        ),
+                    for (i, field) in q.inputs.iter().enumerate() {
+                        let Some(edit) = self.quiz_text_edit.get(q_ix).and_then(|v| v.get(i))
+                        else {
+                            continue;
+                        };
+                        card = card.child(caption(&field.label));
+                        if field.choices.is_empty() {
+                            card = card.child(
+                                el().w_full()
+                                    .padding(10.0)
+                                    .radius(r_sm())
+                                    .fill(rgb(p.background))
+                                    .child(
+                                        text_input(edit, font_ui(13.5, 400.0))
+                                            .key(format!("quiz/input/{q_ix}/{i}"))
+                                            .label("Quiz answer")
+                                            .w_full()
+                                            .color(rgb(p.foreground))
+                                            .placeholder("Type your answer…", rgb(p.muted))
+                                            .on_edit(move |s: &mut RustZone| {
+                                                &mut s.quiz_text_edit[q_ix][i]
+                                            }),
                                     ),
-                                ),
-                        );
-                    } else {
-                        card = card.child(
-                            el().w_full()
-                                .padding(12.0)
-                                .radius(r_sm())
-                                .fill(rgb(p.background))
-                                .border(1.0, divider_subtle())
-                                .child(caption(if q.text_answer.is_empty() {
-                                    "Click to type your answer…"
+                            );
+                        } else {
+                            let open = self.quiz_picker == Some((q_ix, i));
+                            let selected = field
+                                .choices
+                                .iter()
+                                .find(|(value, _)| *value == edit.text)
+                                .map(|(_, label)| label.as_str())
+                                .filter(|label| !label.is_empty())
+                                .unwrap_or("Choose an answer");
+                            card = card.child(
+                                row()
+                                    .key(format!("quiz/picker/{q_ix}/{i}"))
+                                    .role("button")
+                                    .cursor(Cursor::Pointer)
+                                    .items_center()
+                                    .padding(12.)
+                                    .gap(10.)
+                                    .radius(r_sm())
+                                    .fill(rgb(p.background))
+                                    .border(1., tint(p.accent, if open { 0x99 } else { 0x44 }))
+                                    .child(
+                                        text(selected.to_owned())
+                                            .font(font_ui(14., 500.))
+                                            .color(rgb(p.foreground))
+                                            .grow(1.)
+                                            .min_w(0.)
+                                            .wrap(),
+                                    )
+                                    .child(icon(
+                                        if open { "minus" } else { "chevron" },
+                                        14.,
+                                        rgb(p.muted),
+                                    ))
+                                    .on_press(move |s: &mut RustZone| {
+                                        s.quiz_picker = (!open).then_some((q_ix, i));
+                                    }),
+                            );
+                            if !open {
+                                continue;
+                            }
+                            for (j, (value, label)) in field.choices.iter().enumerate() {
+                                let value = value.clone();
+                                let title = if edit.text == value {
+                                    format!("✓ {label}")
                                 } else {
-                                    q.text_answer.as_str()
-                                })),
-                        );
+                                    label.clone()
+                                };
+                                card = card.child(
+                                    button(format!("quiz/select/{q_ix}/{i}/{j}"), title).on_press(
+                                        move |s: &mut RustZone| {
+                                            s.quiz_picker = None;
+                                            s.quiz_text_edit[q_ix][i] = rune::TextEdit::new(&value);
+                                            s.save_active_quiz_page(Some(q_ix));
+                                        },
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if q.inputs.iter().any(|input| input.choices.is_empty()) {
+                        card = card.child(row().justify_end().child(
+                            button(format!("quiz/save-text/{q_ix}"), "Save answer").on_press(
+                                move |s: &mut RustZone| s.save_active_quiz_page(Some(q_ix)),
+                            ),
+                        ));
                     }
                 }
             }

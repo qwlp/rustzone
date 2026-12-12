@@ -1,0 +1,1179 @@
+use super::*;
+
+impl RustZone {
+    pub(super) fn poll(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(benchmark) = &mut self.benchmark {
+            let target = if self.reader.is_some() {
+                "scroll/reader"
+            } else if self.view == View::Course {
+                match self.course_tab {
+                    CourseTab::Files => "scroll/resources",
+                    CourseTab::Grades => "scroll/course-grades",
+                    CourseTab::Quizzes => "scroll/course-quizzes",
+                    CourseTab::Content => "scroll/content-list",
+                    _ => "scroll/activity",
+                }
+            } else {
+                "scroll/courses"
+            };
+            benchmark.get_mut().tick(target, tx);
+            changed = true;
+        }
+        if let Some(player) = self.doc_preview.as_ref().and_then(|p| p.player.as_ref())
+            && player.is_playing()
+        {
+            tx.wake_after(std::time::Duration::from_millis(250));
+            changed = true;
+        }
+
+        // A resize or monitor-density change can require sharper pages without
+        // changing the scroll window or PDF zoom. The view wakes us with new metrics.
+        if self.doc_preview.as_ref().is_some_and(|prev| {
+            prev.document.is_some()
+                && !prev.text_mode
+                && (prev.zoom_target - prev.zoom).abs() <= 0.0008
+                && prev.zoom_reraster_at.is_none()
+        }) {
+            self.ensure_preview_pages();
+        }
+
+        if self.ui_zoom.tick(now_secs) {
+            // Ease the scale only; each frame's layout must follow it directly.
+            tx.instant();
+            changed = true;
+            if self.ui_zoom.is_animating() {
+                tx.wake_after(Duration::ZERO);
+            } else {
+                // Write once after the ease finishes, never on each wheel/frame.
+                self.save_ui_zoom();
+            }
+        }
+
+        if self.tick_preview_zoom(now_secs, tx) {
+            changed = true;
+        }
+
+        // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
+        if !self.pending_image_decodes.is_empty() {
+            let before = self.pending_image_decodes.len();
+            self.pending_image_decodes.retain(|p| {
+                let Some(entry) = self.decoded_images.get_mut(p) else {
+                    return false;
+                };
+                if !entry.image.is_ready() {
+                    return true;
+                }
+                if let Some([w, h]) = entry.image.size() {
+                    entry.bytes = w as usize * h as usize * 16 / 3;
+                }
+                false
+            });
+            if self.pending_image_decodes.len() != before {
+                changed = true;
+            }
+        }
+
+        // Auto-dismiss toast after 4.0 seconds
+        if let Some((_, at)) = &self.toast
+            && at.elapsed() >= Duration::from_secs(4)
+        {
+            self.toast = None;
+            changed = true;
+        }
+
+        // Poll system theme changes every ~2s using lightweight ThemeStamp (zero subprocesses on Linux)
+        if now_secs - self.last_theme_poll >= 2.0 {
+            self.last_theme_poll = now_secs;
+            if self.state.theme_override.is_none() {
+                let stamp = theme::ThemeStamp::current(&theme::theme_source_path());
+                if stamp != self.theme_stamp {
+                    self.theme_stamp = stamp;
+                    let loaded = theme::Theme::load_with_overrides(
+                        None,
+                        self.state.ui_font_override.as_deref(),
+                        self.state.ui_font_size,
+                    );
+                    if *palette() != loaded {
+                        theme::apply(loaded);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        while let Ok(msg) = self.rx_msg.try_recv() {
+            changed = true;
+            match msg {
+                AppMsg::AssignmentFiles(nav, paths, failed) => {
+                    if nav == self.navigation
+                        && let Some(a) = &mut self.assignment
+                    {
+                        for path in paths {
+                            if !a.selected_files.contains(&path) {
+                                a.selected_files.push(path);
+                            }
+                        }
+                        a.show_submission_form = true;
+                        if failed > 0 {
+                            self.push_toast(format!("Could not open {failed} selected file(s)"));
+                        }
+                    }
+                }
+                AppMsg::TrimMemory => {
+                    self.clear_inline_previews();
+                    self.page_cache.clear();
+                    self.decoded_images.retain(|path, _| {
+                        self.visible_courses_cache
+                            .iter()
+                            .any(|c| self.images.get(&c.id) == Some(path))
+                            || self.reader.is_some() && self.page_images.values().any(|p| p == path)
+                    });
+                    if self.reader.is_none() {
+                        self.page_images.clear();
+                    }
+                    if let Some(prev) = &mut self.doc_preview {
+                        let visible = prev.visible_range.0..prev.visible_range.1;
+                        prev.page_images.retain(|ix, _| visible.contains(ix));
+                        prev.fresh_pages.retain(|ix| visible.contains(ix));
+                        prev.deferred_pages
+                            .extend(prev.desired_range.0..prev.desired_range.1);
+                    }
+                }
+                AppMsg::Tool(update) => self.course_tools.finish(update),
+                AppMsg::StartupThemes(themes) => self.available_themes = themes,
+                AppMsg::SystemFontsReady => theme::apply(theme::Theme::load_with_overrides(
+                    self.state.theme_override.as_deref(),
+                    self.state.ui_font_override.as_deref(),
+                    self.state.ui_font_size,
+                )),
+                AppMsg::StartupCredentials(saved) => self.has_saved_credentials = saved,
+                AppMsg::StartupDownloads(mut manifest) => {
+                    if !self.downloads.entries.is_empty() {
+                        manifest.entries.extend(self.downloads.entries.drain());
+                        manifest.save();
+                    }
+                    self.downloads = manifest;
+                    self.rebuild_rows();
+                }
+                AppMsg::StartupHydrated(h) => {
+                    startup::record("cache batch");
+                    if self.fetches.startup {
+                        self.fetches.fresh.extend(h.fresh);
+                    }
+                    self.fetches.awaiting_cache = false;
+                    for (cid, path) in h.images {
+                        self.images.entry(cid).or_insert_with(|| path.clone());
+                        if self.visible_courses_cache.iter().any(|c| c.id == cid) {
+                            self.ensure_course_image_loaded(path);
+                        }
+                    }
+                    for (cid, toc) in h.content {
+                        self.content_cache.entry(cid).or_insert(toc);
+                    }
+                    for (cid, news) in h.news {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.news_cache.entry(cid)
+                        {
+                            self.new_announcements.extend(
+                                news.iter()
+                                    .filter(|n| {
+                                        !n.is_hidden
+                                            && !self.state.seen_announcements.contains(&n.id)
+                                    })
+                                    .map(|n| n.id),
+                            );
+                            entry.insert(news);
+                        }
+                    }
+                    for (cid, act) in h.activity {
+                        self.activity_cache.entry(cid).or_insert(act);
+                    }
+                    for (cid, grades) in h.grades {
+                        self.grades_cache.entry(cid).or_insert(grades);
+                    }
+                    for (cid, deadlines) in h.deadlines {
+                        self.deadlines_cache.entry(cid).or_insert(deadlines);
+                    }
+                    self.bump_data_rev();
+                    if self.fetches.startup && self.client.is_some() && !self.fetches.listing {
+                        self.queue_refresh();
+                    }
+                    if let Some(cid) = self.course.as_ref().map(|c| c.id) {
+                        if self.toc.is_none() {
+                            self.toc = self.content_cache.get(&cid).cloned();
+                            self.rebuild_rows();
+                        }
+                        if let Some(posts) = self.activity_cache.get(&cid) {
+                            let avatar_paths: Vec<PathBuf> = posts
+                                .iter()
+                                .filter_map(|p| p.author_image.clone())
+                                .collect();
+                            for p in avatar_paths {
+                                self.ensure_avatar_loaded(p);
+                            }
+                        }
+                    }
+                }
+                AppMsg::LecturerManaged {
+                    course_id,
+                    generation,
+                    result,
+                } => {
+                    self.finish_lecturer_management(course_id, generation, result);
+                }
+                AppMsg::LecturerPublished { course_id, result } => {
+                    self.finish_lecturer_publish(course_id, result);
+                }
+                AppMsg::FetchFinished(id, kind, success) => {
+                    self.fetches.finish((id, kind), success);
+                    self.run_fetches();
+                }
+                AppMsg::CoursesLoaded(client, courses, user) => {
+                    if user.is_none() || self.state.read_user != user {
+                        self.fetches.startup = false;
+                        self.fetches.fresh.clear();
+                    }
+                    if self.state.read_user != user {
+                        self.course_tools.reset();
+                        self.state.read_user = user;
+                        self.state.save();
+                    }
+                    if matches!(self.course_tab, CourseTab::Teaching(_))
+                        && !self
+                            .course
+                            .as_ref()
+                            .is_some_and(|c| client.is_lecturer(c.id))
+                    {
+                        self.course_tab = CourseTab::Activity;
+                    }
+                    self.client = Some(client);
+                    self.courses = courses;
+                    self.loading = false;
+                    self.offline = false;
+                    self.flush_reads();
+                    self.error = None;
+                    self.silent_reauth_tried = false;
+                    if self.year.is_none() {
+                        self.year = self.courses.iter().filter_map(Course::year).max();
+                    }
+                    self.rebuild_visible_courses();
+                    if let Some(cid) = self.initial_course.take()
+                        && let Some(c) = self.courses.iter().find(|c| c.id == cid).cloned()
+                    {
+                        self.open_course(c);
+                    }
+                    self.fetches.listing = false;
+                    if !self.fetches.startup || !self.fetches.awaiting_cache {
+                        self.queue_refresh();
+                    }
+                }
+                AppMsg::CourseImage(id, path) => {
+                    self.images.insert(id, path.clone());
+                    self.ensure_course_image_loaded(path);
+                }
+                AppMsg::ContentLoaded(id, toc) => {
+                    self.content_cache.insert(id, Arc::clone(&toc));
+                    self.bump_data_rev();
+                    if self.course.as_ref().map(|c| c.id) == Some(id) {
+                        self.toc = Some(Arc::clone(&toc));
+                        self.rebuild_rows();
+                        self.ensure_content_preview_for_selected();
+                        if let Some(pid) = self.initial_page.take()
+                            && let Some(t) =
+                                toc.modules.iter().find_map(|m| m.find_topic(pid)).cloned()
+                        {
+                            self.read_page(Arc::new(t));
+                        }
+                    }
+                }
+                AppMsg::NewsLoaded(id, news) => {
+                    for item in &news {
+                        if !self.state.seen_announcements.contains(&item.id) {
+                            self.new_announcements.insert(item.id);
+                        }
+                    }
+                    self.news_cache.insert(id, news);
+                    self.bump_data_rev();
+                }
+                AppMsg::ActivityLoaded(id, items) => {
+                    if self.course.as_ref().map(|c| c.id) == Some(id) {
+                        for post in &items {
+                            if let Some(p) = &post.author_image {
+                                self.ensure_avatar_loaded(p.clone());
+                            }
+                        }
+                    }
+                    self.activity_cache.insert(id, items);
+                    self.bump_data_rev();
+                }
+                AppMsg::GradesLoaded(id, grades) => {
+                    self.observe_grades(id, &grades);
+                    self.grades_cache.insert(id, grades);
+                    self.bump_data_rev();
+                }
+                AppMsg::DeadlinesLoaded(id, deadlines) => {
+                    self.deadlines_cache.insert(id, deadlines);
+                    self.bump_data_rev();
+                }
+                AppMsg::AuthFinished { silent, result } => {
+                    self.auth_in_progress = false;
+                    self.status_message = None;
+                    match result {
+                        Ok(auth::LoginOutcome::SignedIn) => {
+                            self.cookie_modal = false;
+                            self.cookie_modal_error = None;
+                            self.error = None;
+                            self.onboarding_signed_in = true;
+                            if self.onboarding_open && self.onboarding_step == 1 {
+                                self.onboarding_step = 2;
+                            }
+                            self.push_toast("Signed in to LearningZone");
+                            self.refresh();
+                        }
+                        Ok(auth::LoginOutcome::InvalidCredentials) => {
+                            let msg = "Saved DMU credentials were rejected. Update them in Settings or sign in via browser.".to_owned();
+                            self.error = Some(msg.clone());
+                            self.cookie_modal = true;
+                            self.cookie_modal_error = Some(msg);
+                        }
+                        Ok(auth::LoginOutcome::MfaRequired) => {
+                            if silent {
+                                self.start_browser_login(false);
+                                self.status_message =
+                                    Some("MFA approval needed — complete in browser…".into());
+                            } else {
+                                self.cookie_modal_error =
+                                    Some("MFA approval did not complete.".into());
+                            }
+                        }
+                        Ok(auth::LoginOutcome::NeedsInteractive(reason)) => {
+                            if silent {
+                                if self.has_saved_credentials {
+                                    self.start_browser_login(false);
+                                    self.status_message =
+                                        Some(format!("Auto sign-in needs browser ({reason})…"));
+                                } else {
+                                    self.error = Some(
+                                        "Your DMU session needs sign-in. Click Sign in to continue."
+                                            .into(),
+                                    );
+                                }
+                            } else {
+                                self.cookie_modal_error =
+                                    Some(format!("Browser sign-in did not complete ({reason})."));
+                            }
+                        }
+                        Err(e) => {
+                            if !silent {
+                                self.cookie_modal_error = Some(e.clone());
+                            }
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                AppMsg::ReaderPageLoaded { nav, key, result } => {
+                    if nav == self.navigation {
+                        match result {
+                            Ok(doc) => {
+                                if !key.is_empty()
+                                    && self.page_cache.len() >= 24
+                                    && let Some(evict) = self.page_cache.keys().next().cloned()
+                                {
+                                    self.page_cache.remove(&evict);
+                                }
+                                if let Some(r) = &self.reader
+                                    && !r.is_announcement
+                                {
+                                    self.record_file_read(r.topic.topic_id);
+                                }
+                                if !key.is_empty() {
+                                    self.page_cache.insert(key, Arc::clone(&doc));
+                                }
+                                let imgs: Vec<String> = doc
+                                    .blocks
+                                    .iter()
+                                    .filter_map(|b| match b {
+                                        reader::Block::Image { url, .. } => Some(url.clone()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if let Some(r) = &mut self.reader {
+                                    r.document = Some(doc);
+                                    r.loading = false;
+                                    r.error = None;
+                                }
+                                if !imgs.is_empty() {
+                                    self.fetch_reader_images(imgs);
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(r) = &mut self.reader {
+                                    r.loading = false;
+                                    r.error = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                AppMsg::ReaderImageLoaded { url, path } => {
+                    if self.page_images.len() >= 512
+                        && let Some(key) = self.page_images.keys().next().cloned()
+                    {
+                        self.page_images.remove(&key);
+                    }
+                    self.page_images.insert(url, path.clone());
+                    self.ensure_image_loaded(path);
+                }
+                AppMsg::DocPreviewProgress { nav, progress } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.progress = Some(progress);
+                    }
+                }
+                AppMsg::SourceReady { nav, source } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.source = Some(source);
+                    }
+                }
+                AppMsg::ZipReady { nav, listing } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.zip = Some(listing);
+                    }
+                }
+                AppMsg::DocPreviewReady {
+                    nav,
+                    local_path,
+                    document,
+                    office,
+                    total_pages,
+                    layouts,
+                    error,
+                } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        if !local_path.as_os_str().is_empty() {
+                            if prev.archive_parent.is_none() {
+                                let rev = cache::topic_revision(&prev.topic);
+                                self.downloads
+                                    .record(prev.topic.topic_id, local_path.clone(), rev);
+                            }
+                            if preview::archive::image_kind(&prev.kind) {
+                                prev.image = self
+                                    .image_cache
+                                    .as_ref()
+                                    .map(|cache| cache.file_scaled(&local_path, 1536., 2.));
+                            }
+                            if preview::media::supported(&prev.kind) {
+                                let player = if preview::media::audio(&prev.kind) {
+                                    rune::Player::audio(local_path.clone())
+                                } else {
+                                    rune::Player::file(local_path.clone())
+                                };
+                                if let Some(w) = self.waker.clone() {
+                                    player.set_waker(w)
+                                }
+                                player.set_muted(false);
+                                player.preload();
+                                prev.player = Some(player);
+                            }
+                            prev.local_path = Some(local_path);
+                        }
+                        prev.document = document;
+                        prev.office = office;
+                        prev.total_pages = total_pages;
+                        let init_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
+                        prev.in_flight_pages = (0..init_end).collect();
+                        prev.bottoms.get_mut().take();
+                        prev.page_layouts = layouts;
+                        prev.sync_ranges_from_scroll();
+                        if total_pages > 0 {
+                            prev.page_label.set(format!("1 / {total_pages}"));
+                        }
+                        prev.loading = false;
+                        prev.progress = None;
+                        if prev.document.is_none() || total_pages == 0 || error.is_some() {
+                            prev.loading_more = false;
+                            prev.in_flight_pages.clear();
+                        }
+                        prev.error = error;
+                        let id = prev.topic.topic_id;
+                        if prev.error.is_none() {
+                            self.record_file_read(id);
+                        }
+                        self.rebuild_rows();
+                    }
+                }
+                AppMsg::DocPreviewLayoutsReady { nav, layouts } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                        && layouts.len() == prev.total_pages
+                    {
+                        if prev.text_mode {
+                            prev.page_texts =
+                                (0..layouts.len()).map(|_| Default::default()).collect();
+                        }
+                        prev.bottoms.get_mut().take();
+                        prev.page_layouts = layouts;
+                    }
+                }
+                AppMsg::DocPreviewPage {
+                    nav,
+                    zoom_gen,
+                    page_ix,
+                    pixels,
+                    aspect,
+                } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                        && prev.zoom_gen == zoom_gen
+                    {
+                        if let Some(layout) = prev.page_layouts.get_mut(page_ix)
+                            && (layout.aspect - aspect).abs() > 0.01
+                        {
+                            layout.aspect = aspect;
+                            prev.bottoms.get_mut().take();
+                        }
+                        prev.page_images.insert(page_ix, pixels);
+                        prev.fresh_pages.insert(page_ix);
+                        prev.in_flight_pages.remove(&page_ix);
+                        prev.failed_attempts.remove(&page_ix);
+                        prev.failed_pages.remove(&page_ix);
+                        let image_bytes = |pixels: &Pixels| {
+                            let (w, h) = pixels.size();
+                            // Include the filtered mip chain (about 1/3 extra).
+                            w as usize * h as usize * 4 * 4 / 3
+                        };
+                        let mut cached_bytes: usize =
+                            prev.page_images.values().map(image_bytes).sum();
+                        while prev.page_images.len() > preview::MAX_CACHED_PREVIEW_PAGES
+                            || cached_bytes > preview::MAX_CACHED_PREVIEW_BYTES
+                        {
+                            let center = (prev.desired_range.0 + prev.desired_range.1) / 2;
+                            let Some(evict_ix) = prev
+                                .page_images
+                                .keys()
+                                .copied()
+                                .filter(|&k| {
+                                    !(prev.visible_range.0..prev.visible_range.1).contains(&k)
+                                })
+                                .max_by_key(|&k| k.abs_diff(center))
+                            else {
+                                break;
+                            };
+                            if let Some(pixels) = prev.page_images.remove(&evict_ix) {
+                                cached_bytes = cached_bytes.saturating_sub(image_bytes(&pixels));
+                            }
+                            prev.fresh_pages.remove(&evict_ix);
+                            // Don't rerender evicted lookahead on every poll.
+                            prev.deferred_pages.insert(evict_ix);
+                        }
+                        prev.loaded_pages = prev.page_images.len();
+                    }
+                }
+                AppMsg::DocPreviewBatchDone {
+                    nav,
+                    render_gen,
+                    requested_pages,
+                } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                        && prev.render_gen == render_gen
+                    {
+                        prev.loading_more = false;
+                        prev.in_flight_pages.clear();
+                        for ix in requested_pages {
+                            if !prev.fresh_pages.contains(&ix) && !prev.deferred_pages.contains(&ix)
+                            {
+                                let attempts = prev.failed_attempts.entry(ix).or_insert(0);
+                                *attempts = attempts.saturating_add(1);
+                                if *attempts >= 2 {
+                                    prev.failed_pages.insert(ix);
+                                }
+                            }
+                        }
+                        self.ensure_preview_pages();
+                    }
+                }
+                AppMsg::DocPreviewEnsurePages {
+                    nav,
+                    vis_start,
+                    vis_end,
+                    start,
+                    end,
+                } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.deferred_pages.clear();
+                        prev.visible_range = (
+                            vis_start.min(prev.total_pages),
+                            vis_end.min(prev.total_pages),
+                        );
+                        prev.desired_range =
+                            (start.min(prev.total_pages), end.min(prev.total_pages));
+                        self.ensure_preview_pages();
+                    }
+                }
+                AppMsg::ContentPreviewProgress { topic_id, progress } => {
+                    if self.content_preview_pending.contains(&topic_id) {
+                        self.content_preview_progress.insert(topic_id, progress);
+                    }
+                }
+                AppMsg::ContentPreviewCached {
+                    topic_id,
+                    rev,
+                    path,
+                } => {
+                    if path.is_file() {
+                        self.downloads.record(topic_id, path, rev);
+                        self.rebuild_rows();
+                    }
+                }
+                AppMsg::ContentPreviewReady { topic_id, preview } => {
+                    if !self.content_preview_pending.remove(&topic_id) {
+                        continue;
+                    }
+                    if self.inspector_read == Some(topic_id) {
+                        self.inspector_read = None;
+                        if !matches!(preview, ContentPreview::Error(_)) {
+                            self.record_file_read(topic_id);
+                        }
+                    }
+                    self.content_preview_progress.remove(&topic_id);
+                    self.content_previews.insert(topic_id, preview);
+                }
+                AppMsg::InspectorVisibilityChanged => {
+                    self.ensure_content_preview_for_selected();
+                }
+                AppMsg::ContentPreviewMorePages {
+                    topic_id,
+                    generation,
+                    first,
+                    pages,
+                } => {
+                    if generation == self.content_preview_gen.load(Ordering::Relaxed)
+                        && let Some(ContentPreview::Pages {
+                            pages: existing,
+                            loading_more,
+                            first: offset,
+                            ..
+                        }) = self.content_previews.get_mut(&topic_id)
+                    {
+                        *existing = pages;
+                        *offset = first;
+                        *loading_more = false;
+                        tx.scroll_into_view(format!("inline-pdf/{topic_id}/{first}"));
+                    }
+                }
+                AppMsg::AssessmentLoadProgress { nav, progress } => {
+                    if nav == self.navigation {
+                        self.assessment_load_progress = Some(progress);
+                    }
+                }
+                AppMsg::AssignmentLoaded {
+                    nav,
+                    instructions,
+                    result,
+                } => {
+                    if let Ok(detail) = &result {
+                        self.update_assignment_status(
+                            detail.course_id,
+                            detail.id,
+                            detail.submitted,
+                            detail.score.clone(),
+                        );
+                    }
+                    if nav == self.navigation
+                        && let Some(a) = &mut self.assignment
+                    {
+                        a.loading = false;
+                        match result {
+                            Ok(detail) => {
+                                a.instructions_doc = instructions;
+                                a.detail = Some(detail);
+                            }
+                            Err(e) => a.error = Some(e),
+                        }
+                    }
+                }
+                AppMsg::AssignmentSubmitted {
+                    nav,
+                    course_id,
+                    folder_id,
+                    result,
+                } => {
+                    // The upload belongs to the assignment, even if the user navigated away.
+                    let active = nav == self.navigation
+                        && self
+                            .assignment
+                            .as_ref()
+                            .is_some_and(|a| a.course_id == course_id && a.folder_id == folder_id);
+                    if active && let Some(a) = &mut self.assignment {
+                        a.submitting = false;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.update_assignment_status(course_id, folder_id, true, None);
+                            if let Some(a) = &mut self.assignment
+                                && a.course_id == course_id
+                                && a.folder_id == folder_id
+                            {
+                                if let Some(detail) = &mut a.detail {
+                                    detail.submitted = true;
+                                }
+                                if active {
+                                    a.success = Some(
+                                        "Assignment submitted! Refreshing submission history…"
+                                            .into(),
+                                    );
+                                    a.selected_files.clear();
+                                    a.show_submission_form = false;
+                                    self.assignment_comment_edit.clear();
+                                }
+                            }
+                            self.push_toast("Assignment submitted!");
+                        }
+                        Err(e) => {
+                            if active && let Some(a) = &mut self.assignment {
+                                a.error = Some(e);
+                            } else {
+                                self.push_toast(format!("Assignment submission failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                AppMsg::AssignmentSubmissionRefreshed {
+                    course_id,
+                    folder_id,
+                    result,
+                } => {
+                    match result {
+                        Ok(mut detail) => {
+                            // A successful POST confirms submission even if the history endpoint
+                            // has not caught up yet.
+                            detail.submitted = true;
+                            self.update_assignment_status(
+                                course_id,
+                                folder_id,
+                                true,
+                                detail.score.clone(),
+                            );
+                            if let Some(a) = &mut self.assignment
+                                && a.course_id == course_id
+                                && a.folder_id == folder_id
+                            {
+                                a.detail = Some(detail);
+                                a.success = Some("Assignment submitted successfully!".into());
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(a) = &mut self.assignment
+                                && a.course_id == course_id
+                                && a.folder_id == folder_id
+                            {
+                                a.success = Some(format!(
+                                    "Assignment submitted, but submission history could not be refreshed: {e}"
+                                ));
+                            }
+                            self.push_toast(
+                                "Assignment submitted; could not refresh submission history.",
+                            );
+                        }
+                    }
+                }
+                AppMsg::QuizSummaryLoaded { nav, result } => {
+                    if nav == self.navigation
+                        && let Some(qs) = &mut self.quiz
+                    {
+                        qs.loading = false;
+                        match result {
+                            Ok(summary) => qs.summary = Some(summary),
+                            Err(e) => qs.error = Some(e),
+                        }
+                    }
+                }
+                AppMsg::QuizPageLoaded { nav, result } => {
+                    if nav == self.navigation
+                        && let Some(qs) = &mut self.quiz
+                    {
+                        qs.loading = false;
+                        match result {
+                            Ok(data) => {
+                                let imgs: Vec<String> = data
+                                    .questions
+                                    .iter()
+                                    .filter_map(|q| q.prompt_doc.as_ref())
+                                    .flat_map(|d| d.blocks.iter())
+                                    .filter_map(|b| match b {
+                                        reader::Block::Image { url, .. } => Some(url.clone()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                if qs.started_at.is_none() {
+                                    qs.started_at = Some(Instant::now());
+                                }
+                                qs.focused_question = 0;
+                                self.quiz_picker = None;
+                                self.quiz_text_edit = data
+                                    .questions
+                                    .iter()
+                                    .map(|q| {
+                                        q.inputs.iter().map(|f| TextEdit::new(&f.value)).collect()
+                                    })
+                                    .collect();
+                                qs.page_data = Some(data);
+                                qs.error = None;
+                                if !imgs.is_empty() {
+                                    self.fetch_reader_images(imgs);
+                                }
+                            }
+                            Err(e) => qs.error = Some(e),
+                        }
+                    }
+                }
+                AppMsg::QuizSaved {
+                    nav,
+                    revision,
+                    result,
+                } => {
+                    if nav == self.navigation
+                        && revision == self.quiz_save_revision
+                        && let Some(qs) = &mut self.quiz
+                    {
+                        qs.saving = false;
+                        match result {
+                            Ok(()) => {
+                                if let Some(data) = &mut qs.page_data {
+                                    for q in &mut data.questions {
+                                        if q.is_answered() {
+                                            q.saved = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => self.push_toast(format!("Auto-save error: {e}")),
+                        }
+                    }
+                }
+                AppMsg::QuizSubmitted { nav, result } => {
+                    if nav == self.navigation
+                        && let Some(qs) = &mut self.quiz
+                    {
+                        qs.submitting = false;
+                        qs.confirm_submit = false;
+                        match result {
+                            Ok(()) => {
+                                qs.submitted = true;
+                                self.push_toast("Quiz submitted!");
+                            }
+                            Err(e) => {
+                                qs.error = Some(e.clone());
+                                self.push_toast(format!("Submit failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                AppMsg::CourseQuizzesLoaded { course_id, items } => {
+                    self.course_quizzes_loading.remove(&course_id);
+                    self.course_quizzes.insert(course_id, items);
+                }
+                AppMsg::QuizAttemptResultLoaded { nav, result } => {
+                    if nav == self.navigation
+                        && let Some(qs) = &mut self.quiz
+                    {
+                        qs.loading = false;
+                        match result {
+                            Ok(res) => {
+                                let imgs: Vec<String> = res
+                                    .questions
+                                    .iter()
+                                    .filter_map(|q| q.prompt_doc.as_ref())
+                                    .flat_map(|d| d.blocks.iter())
+                                    .filter_map(|b| match b {
+                                        reader::Block::Image { url, .. } => Some(url.clone()),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                qs.attempt_result = Some(res);
+                                qs.error = None;
+                                if !imgs.is_empty() {
+                                    self.fetch_reader_images(imgs);
+                                }
+                            }
+                            Err(e) => qs.error = Some(e),
+                        }
+                    }
+                }
+                AppMsg::ReadsSynced(done, failed) => {
+                    self.read_sending = false;
+                    for item in done {
+                        self.state.pending_reads.remove(&item);
+                    }
+                    self.state.save();
+                    if failed {
+                        self.push_toast("Read status queued. RustZone will retry on refresh.");
+                    } else {
+                        self.flush_reads()
+                    }
+                }
+                AppMsg::TopicDownloaded {
+                    transfer_id,
+                    topic_id,
+                    title,
+                    revision,
+                    open,
+                    reveal,
+                    result,
+                } => {
+                    self.transfers.finish(transfer_id);
+                    self.downloading.remove(&topic_id);
+                    match result {
+                        Ok(path) => {
+                            self.downloads.record(topic_id, path.clone(), revision);
+                            if !reveal {
+                                self.record_file_read(topic_id);
+                            }
+                            self.rebuild_rows();
+                            if reveal {
+                                let _ = platform::show_in_folder(&path);
+                                self.push_toast(format!("Showing {title}"));
+                            } else if open {
+                                let _ = platform::open_target(&path);
+                                self.push_toast(format!("Opened {title}"));
+                            } else {
+                                self.push_toast(format!("Downloaded {title}"));
+                            }
+                        }
+                        Err(e) => self.push_toast(format!("Download failed: {e}")),
+                    }
+                }
+                AppMsg::FileCacheCleared(result, stats) => {
+                    self.clearing_file_cache = false;
+                    self.cache_stats = stats;
+                    self.downloads
+                        .entries
+                        .retain(|_, entry| entry.path.is_file());
+                    self.downloads.save();
+                    self.rebuild_rows();
+                    match result {
+                        Ok(bytes) => self.push_toast(format!(
+                            "Cleared {} of cached files and previews",
+                            cache::format_bytes(bytes)
+                        )),
+                        Err(e) => self.push_toast(format!("Could not clear cache: {e}")),
+                    }
+                }
+                AppMsg::BatchDownloadDone { saved, failed } => {
+                    let count = saved.len();
+                    for (id, path, revision) in saved {
+                        if path.is_file() {
+                            self.downloads.record_unsaved(id, path, revision);
+                        }
+                    }
+                    self.downloads.save();
+                    self.rebuild_rows();
+                    if failed == 0 {
+                        self.push_toast(format!("Downloaded {count} files"));
+                    } else {
+                        self.push_toast(format!("Downloaded {count} files ({failed} failed)"));
+                    }
+                }
+                AppMsg::SyncProgress {
+                    course_id,
+                    completed,
+                    total,
+                    topic_id,
+                } => {
+                    if let Some((tid, path, rev)) = topic_id {
+                        self.downloads.record_unsaved(tid, path, rev);
+                    }
+                    if let Some(sync) = &mut self.course_sync
+                        && sync.course_id == course_id
+                    {
+                        sync.completed = completed;
+                        sync.total = total;
+                    }
+                }
+                AppMsg::SyncDone {
+                    course_id: _,
+                    completed,
+                    cancelled,
+                } => {
+                    self.downloads.save();
+                    self.course_sync = None;
+                    self.rebuild_rows();
+                    self.push_toast(if cancelled {
+                        format!("Sync cancelled after {completed} files")
+                    } else {
+                        format!("Offline sync complete ({completed} files)")
+                    });
+                }
+                AppMsg::UpdateChecked { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(updater::UpdateCheckResult::Available(info)) => {
+                            let ver = info.version.clone();
+                            self.update_status = Some(format!("RustZone v{ver} is available"));
+                            self.update_available = Some(info);
+                            if manual {
+                                self.update_dismissed = false;
+                                self.push_toast(format!("RustZone v{ver} is available"));
+                            }
+                        }
+                        Ok(updater::UpdateCheckResult::UpToDate) => {
+                            self.update_available = None;
+                            if manual {
+                                self.update_status = Some(format!(
+                                    "You're up to date (v{})",
+                                    updater::CURRENT_VERSION
+                                ));
+                                self.push_toast(format!(
+                                    "RustZone v{} is up to date",
+                                    updater::CURRENT_VERSION
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_status = Some(format!("Update check failed: {e}"));
+                                self.push_toast("Could not check for updates");
+                            }
+                        }
+                    }
+                }
+                AppMsg::UpdateProgress(progress) => {
+                    let detail = match progress.total {
+                        Some(t) if progress.downloaded > 0 => format!(
+                            " ({} / {})",
+                            cache::format_bytes(progress.downloaded),
+                            cache::format_bytes(t)
+                        ),
+                        _ if progress.downloaded > 0 => {
+                            format!(" ({})", cache::format_bytes(progress.downloaded))
+                        }
+                        _ => String::new(),
+                    };
+                    self.update_status = Some(format!("{}{}", progress.stage, detail));
+                    self.update_progress = Some(progress);
+                }
+                AppMsg::UpdateInstallFinished(result) => {
+                    self.update_installing = false;
+                    self.update_progress = None;
+                    self.status_message = None;
+                    match result {
+                        Ok(updater::InstallOutcome::Restarting(msg)) => {
+                            self.update_status = Some(msg.clone());
+                            self.push_toast(msg);
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(350));
+                                std::process::exit(0);
+                            });
+                        }
+                        Ok(updater::InstallOutcome::ManualAction(msg)) => {
+                            self.update_status = Some(msg.clone());
+                            self.push_toast(msg);
+                        }
+                        Err(e) => {
+                            self.update_status = Some(format!("Update failed: {e}"));
+                            self.push_toast(format!("Update failed: {e}"));
+                        }
+                    }
+                }
+                AppMsg::SettingsInfoLoaded {
+                    themes,
+                    fonts,
+                    cache_stats,
+                    has_saved_credentials,
+                } => {
+                    self.available_themes = themes;
+                    if let Some(f) = fonts {
+                        self.available_fonts = f;
+                    }
+                    self.cache_stats = cache_stats;
+                    self.has_saved_credentials = has_saved_credentials;
+                }
+                AppMsg::PullRefresh => {
+                    if !self.loading && !self.auth_in_progress {
+                        self.refresh();
+                    }
+                }
+                AppMsg::AssignmentFileCached { url, path } => {
+                    self.downloads
+                        .record(cache::assignment_file_id(&url), path, String::new());
+                }
+                AppMsg::TransferProgress {
+                    id,
+                    downloaded,
+                    total,
+                } => {
+                    self.transfers.update(id, downloaded, total);
+                }
+                AppMsg::TransferFinished { id, message } => {
+                    if self.transfers.finish(id) {
+                        self.push_toast(message);
+                    }
+                }
+                AppMsg::Toast(msg) => self.push_toast(msg),
+                AppMsg::SilentReauthCheckResult {
+                    saved_credentials,
+                    can_reauth,
+                    original_error,
+                } => {
+                    self.checking_reauth = false;
+                    self.has_saved_credentials = saved_credentials;
+                    if can_reauth && !self.auth_in_progress {
+                        self.error = None;
+                        self.start_browser_login(true);
+                    } else {
+                        self.error = Some(original_error);
+                    }
+                }
+                AppMsg::Error(e) => {
+                    self.fetches.listing = false;
+                    self.loading = false;
+                    self.offline = true;
+                    if looks_like_auth_error(&e)
+                        && !self.silent_reauth_tried
+                        && !self.auth_in_progress
+                    {
+                        self.silent_reauth_tried = true;
+                        if self.has_saved_credentials {
+                            self.error = None;
+                            self.start_browser_login(true);
+                        } else {
+                            // Check saved WebView/browser profile off the UI thread so Android
+                            // CookieManager.getInstance() never cold-loads Chromium on the main thread.
+                            self.checking_reauth = true;
+                            let orig = e;
+                            self.spawn_bg(move |tx, waker| {
+                                let saved_credentials = auth::has_saved_credentials();
+                                let can_reauth = saved_credentials || auth::has_saved_profile();
+                                let _ = tx.send_blocking(AppMsg::SilentReauthCheckResult {
+                                    saved_credentials,
+                                    can_reauth,
+                                    original_error: orig,
+                                });
+                                if let Some(w) = waker {
+                                    w();
+                                }
+                            });
+                        }
+                    } else {
+                        self.error = Some(e);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.resume_pending_preview();
+        }
+        changed
+    }
+}

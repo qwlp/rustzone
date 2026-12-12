@@ -90,6 +90,21 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
 /// Reveals a local file in the system file manager (selecting it when supported),
 /// falling back to opening its parent directory.
 pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = path.to_owned();
+        std::thread::Builder::new().spawn(move || {
+            if let Err(e) = reveal_path(&path) {
+                eprintln!("Could not reveal file: {e}");
+            }
+        })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    reveal_path(path)
+}
+
+fn reveal_path(path: &Path) -> std::io::Result<()> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
     #[cfg(target_os = "android")]
@@ -174,22 +189,18 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        let status = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "set the clipboard to POSIX file (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-            ])
-            .arg(&abs)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        anyhow::ensure!(status.success(), "osascript exited with {status}");
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+        use objc2_foundation::NSString;
+        let uri =
+            url::Url::from_file_path(&abs).map_err(|_| anyhow::anyhow!("Invalid file path"))?;
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        anyhow::ensure!(
+            pasteboard.setString_forType(&NSString::from_str(uri.as_str()), unsafe {
+                NSPasteboardTypeFileURL
+            }),
+            "Could not copy file URL"
+        );
         Ok(())
     }
 
@@ -207,11 +218,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
         use windows_sys::Win32::UI::Shell::DROPFILES;
 
         let clean = strip_verbatim_prefix(&abs);
-        let wide: Vec<u16> = clean
-            .as_os_str()
-            .encode_wide()
-            .chain([0, 0])
-            .collect();
+        let wide: Vec<u16> = clean.as_os_str().encode_wide().chain([0, 0]).collect();
         let header_size = std::mem::size_of::<DROPFILES>();
         let total_bytes = header_size + wide.len() * std::mem::size_of::<u16>();
 
@@ -301,6 +308,7 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
             out.push(p);
         }
     }
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut out = Vec::new();
 
     #[cfg(target_os = "android")]
@@ -311,25 +319,13 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(output) = Command::new("osascript")
-            .args([
-                "-e",
-                "try",
-                "-e",
-                "POSIX path of (the clipboard as «class furl»)",
-                "-e",
-                "end try",
-            ])
-            .output()
-            && output.status.success()
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+        if let Some(value) =
+            NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeFileURL })
+            && let Ok(uri) = url::Url::parse(&value.to_string())
+            && let Ok(path) = uri.to_file_path()
         {
-            let txt = String::from_utf8_lossy(&output.stdout);
-            for line in txt.lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    push_path(&mut out, PathBuf::from(t));
-                }
-            }
+            push_path(&mut out, path);
         }
         return out;
     }
@@ -375,23 +371,30 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
         not(target_os = "windows")
     ))]
     {
-        let candidates: &[(&str, &[&str])] = &[
-            ("wl-paste", &["--no-newline", "--type", "text/uri-list"]),
-            (
-                "wl-paste",
-                &["--no-newline", "--type", "x-special/gnome-copied-files"],
-            ),
-            (
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Ok(types) = Command::new("wl-paste").arg("--list-types").output()
+            && types.status.success()
+        {
+            let types = String::from_utf8_lossy(&types.stdout);
+            let args: &[&str] = if types.lines().any(|t| t == "text/uri-list") {
+                &["--no-newline", "--type", "text/uri-list"]
+            } else if types.lines().any(|t| t == "x-special/gnome-copied-files") {
+                &["--no-newline", "--type", "x-special/gnome-copied-files"]
+            } else {
+                &["--no-newline"]
+            };
+            candidates.push(("wl-paste", args));
+        } else if std::env::var_os("DISPLAY").is_some() {
+            candidates.push((
                 "xclip",
                 &["-o", "-selection", "clipboard", "-t", "text/uri-list"],
-            ),
-            ("wl-paste", &["--no-newline"]),
-            ("xclip", &["-o", "-selection", "clipboard"]),
-        ];
-
+            ));
+            candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+        }
         for (cmd, args) in candidates {
             let Ok(output) = Command::new(cmd)
-                .args(*args)
+                .args(args)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .output()
@@ -404,11 +407,7 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
             let text = String::from_utf8_lossy(&output.stdout);
             for raw_line in text.lines() {
                 let line = raw_line.trim();
-                if line.is_empty()
-                    || line.starts_with('#')
-                    || line == "copy"
-                    || line == "cut"
-                {
+                if line.is_empty() || line.starts_with('#') || line == "copy" || line == "cut" {
                     continue;
                 }
                 if line.starts_with("file://") {
@@ -442,57 +441,70 @@ pub fn send_desktop_notification(title: &str, body: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title \"RustZone\" subtitle (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                title,
-                body,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        use objc2_foundation::{NSBundle, NSString};
+        use objc2_user_notifications::{
+            UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+            UNUserNotificationCenter,
+        };
+        // UserNotifications requires a bundle identifier. Unbundled CLI
+        // builds have no notification identity.
+        if NSBundle::mainBundle().bundleIdentifier().is_none() {
+            return;
+        }
+        let title = title.to_owned();
+        let body = body.to_owned();
+        let on_access = block2::RcBlock::new(
+            move |allowed: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
+                if !allowed.as_bool() {
+                    return;
+                }
+                let content = UNMutableNotificationContent::new();
+                content.setTitle(&NSString::from_str(&title));
+                content.setBody(&NSString::from_str(&body));
+                let id =
+                    NSString::from_str(&format!("rustzone-{:?}", std::time::SystemTime::now()));
+                let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                    &id, &content, None,
+                );
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .addNotificationRequest_withCompletionHandler(&request, None);
+            },
+        );
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert,
+                &on_access,
+            );
     }
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        // Pass title/body via env vars so arbitrary notification text can never inject script code.
-        let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$esc = { param($s) [System.Security.SecurityElement]::Escape($s) }
-$t = & $esc $env:RUSTZONE_NOTIF_TITLE
-$b = & $esc $env:RUSTZONE_NOTIF_BODY
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('RustZone').Show($toast)
-"#;
-        let _ = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ])
-            .env("RUSTZONE_NOTIF_TITLE", title)
-            .env("RUSTZONE_NOTIF_BODY", body)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        // Run in a dedicated WinRT apartment to keep COM initialization off the UI thread.
+        let (title, body) = (title.to_owned(), body.to_owned());
+        std::thread::spawn(move || {
+            use windows::{
+                Data::Xml::Dom::XmlDocument,
+                UI::Notifications::{ToastNotification, ToastNotificationManager},
+                Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+                core::HSTRING,
+            };
+            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                return;
+            }
+            let _ = (|| -> windows::core::Result<()> {
+                let xml = XmlDocument::new()?;
+                xml.LoadXml(&HSTRING::from("<toast><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>"))?;
+                let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
+                nodes.Item(0)?.SetInnerText(&HSTRING::from(title))?;
+                nodes.Item(1)?.SetInnerText(&HSTRING::from(body))?;
+                let toast = ToastNotification::CreateToastNotification(&xml)?;
+                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustZone"))?
+                    .Show(&toast)
+            })();
+            unsafe {
+                RoUninitialize();
+            }
+        });
     }
 
     #[cfg(all(

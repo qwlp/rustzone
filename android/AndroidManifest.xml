@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.qwlp.rustzone"
-    android:versionCode="714"
-    android:versionName="0.7.14">
+    android:versionCode="802"
+    android:versionName="0.8.2">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -13,6 +13,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
+        android:extractNativeLibs="false"
         android:label="RustZone"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"

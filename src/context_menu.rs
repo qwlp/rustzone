@@ -709,6 +709,7 @@ mod tests {
             error: None,
             success: None,
             selected_files: Vec::new(),
+            expanded_rubrics: Default::default(),
             show_submission_form: false,
         });
         let mut rt = rune::Runtime::new(

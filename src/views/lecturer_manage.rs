@@ -197,6 +197,36 @@ impl RustZone {
                     true,
                     |s| &mut s.lecturer.manage.body,
                 ));
+            {
+                root = root.child(input_field(
+                    "lecturer/manage/start",
+                    "Available from (UTC)",
+                    &m.start,
+                    "2026-12-01T09:00:00Z",
+                    false,
+                    |s| &mut s.lecturer.manage.start,
+                ));
+            }
+            {
+                root = root.child(input_field(
+                    "lecturer/manage/end",
+                    "Available until (UTC)",
+                    &m.end,
+                    "2026-12-01T09:00:00Z",
+                    false,
+                    |s| &mut s.lecturer.manage.end,
+                ));
+            }
+            if matches!(kind, Kind::Assignment | Kind::Quiz) {
+                root = root.child(input_field(
+                    "lecturer/manage/grade_item",
+                    "Gradebook item ID",
+                    &m.grade_item,
+                    "Unlinked",
+                    false,
+                    |s| &mut s.lecturer.manage.grade_item,
+                ));
+            }
             if kind != Kind::Announcement {
                 root = root.child(input_field(
                     "lecturer/manage/due",
@@ -220,6 +250,15 @@ impl RustZone {
                 .on_press(|s: &mut RustZone| s.lecturer.manage.hidden = !s.lecturer.manage.hidden),
             );
             if kind == Kind::Assignment {
+                let name = item.title.clone();
+                root = root.child(button_icon("lecturer/manage/brief", "paperclip", "Attach brief in Brightspace")
+                    .on_press(move |s: &mut RustZone| {
+                        if s.lecturer.manage.dirty() {
+                            s.lecturer.manage.error = Some("Save or discard your changes first.".into());
+                        } else {
+                            s.brief_window(id, &name);
+                        }
+                    }));
                 root = root.child(
                     button_icon(
                         "lecturer/manage/mark",
@@ -238,6 +277,66 @@ impl RustZone {
                     }),
                 );
             }
+            if matches!(kind, Kind::Module | Kind::Lesson) {
+                root = root.child(
+                    row()
+                        .gap(8.)
+                        .flex_wrap()
+                        .child(
+                            button_icon("manage/first", "sort", "Move to start")
+                                .on_press(|s: &mut RustZone| s.move_content(true)),
+                        )
+                        .child(
+                            button_icon("manage/last", "sort", "Move to end")
+                                .on_press(|s: &mut RustZone| s.move_content(false)),
+                        ),
+                );
+                if kind == Kind::Lesson
+                    && m.selected
+                        .as_ref()
+                        .is_some_and(|item| item.raw["TopicType"] == 1)
+                {
+                    if let Some(path) = &m.replacement {
+                        root = root
+                            .child(
+                                caption(format!(
+                                    "Replace the lesson file with {}?",
+                                    path.display()
+                                ))
+                                .wrap(),
+                            )
+                            .child(
+                                row()
+                                    .gap(8.)
+                                    .flex_wrap()
+                                    .child(
+                                        button_icon_accent(
+                                            "manage/replace-confirm",
+                                            "upload",
+                                            "Replace file",
+                                        )
+                                        .on_press(|s: &mut RustZone| s.replace_lesson()),
+                                    )
+                                    .child(
+                                        button_icon("manage/replace-cancel", "close", "Cancel")
+                                            .on_press(|s: &mut RustZone| {
+                                                s.lecturer.manage.replacement = None
+                                            }),
+                                    ),
+                            );
+                    } else {
+                        root = root.child(
+                            row().child(
+                                button_icon("manage/replace", "upload", "Choose replacement file")
+                                    .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
+                                        s.choose_replacement(tx)
+                                    }),
+                            ),
+                        );
+                    }
+                }
+            }
+            root = root.child(self.conditions_view());
             if m.confirm_delete {
                 root = root
                     .child(
@@ -328,6 +427,16 @@ impl RustZone {
         let Some(entry) = selected else {
             if m.entries.is_empty() {
                 root = root.child(caption("No submissions yet"));
+            }
+            if !m.entries.is_empty() {
+                root = root.child(
+                    button_icon(
+                        "marking/download-all",
+                        "download",
+                        "Download all submissions",
+                    )
+                    .on_press(|s: &mut RustZone| s.download_all_submissions()),
+                );
             }
             for (index, entry) in m.entries.iter().enumerate() {
                 let published = entry.feedback["IsGraded"].as_bool() == Some(true);
@@ -431,7 +540,11 @@ impl RustZone {
                     .items_center()
                     .gap(8.0)
                     .child(icon("award", 17.0, rgb(p.accent)))
-                    .child(caption("Score")),
+                    .child(caption(if entry.feedback["GradedSymbol"].is_string() {
+                        "Grade symbol"
+                    } else {
+                        "Score"
+                    })),
             )
             .child(
                 row()
@@ -561,6 +674,38 @@ impl RustZone {
                 .border(1.0, divider_color())
                 .child(content)
         };
+        let mut criteria = col().w_full().gap(10.);
+        if !m.criteria.is_empty() {
+            criteria = criteria
+                .child(caption("Rubric overrides · Review the overall score before saving").wrap());
+            for (i, c) in m.criteria.iter().enumerate() {
+                criteria = criteria
+                    .child(caption(&c.label))
+                    .child(
+                        text_input(&c.score, font_ui(14., 500.))
+                            .key(format!("criterion/{i}/score"))
+                            .label("Criterion score")
+                            .single_line()
+                            .w_full()
+                            .color(rgb(p.foreground))
+                            .placeholder("Criterion score", rgb(p.muted))
+                            .on_edit(move |s: &mut RustZone| {
+                                &mut s.lecturer.manage.criteria[i].score
+                            }),
+                    )
+                    .child(
+                        text_input(&c.comment, font_ui(14., 400.))
+                            .key(format!("criterion/{i}/comment"))
+                            .label("Criterion feedback")
+                            .w_full()
+                            .color(rgb(p.foreground))
+                            .placeholder("Criterion feedback", rgb(p.muted))
+                            .on_edit(move |s: &mut RustZone| {
+                                &mut s.lecturer.manage.criteria[i].comment
+                            }),
+                    );
+            }
+        }
         let workspace = col();
         root.child(
             workspace
@@ -571,7 +716,12 @@ impl RustZone {
                 .child(
                     card(
                         "lecturer/marking/grading-card",
-                        col().w_full().gap(14.0).child(grading).child(attachments),
+                        col()
+                            .w_full()
+                            .gap(14.0)
+                            .child(grading)
+                            .child(criteria)
+                            .child(attachments),
                     )
                     .min_w(0.0),
                 ),
