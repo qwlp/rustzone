@@ -9,8 +9,9 @@ fn checked_path(path: &Path) -> Result<()> {
             && !path.as_os_str().is_empty()
             && path
                 .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-            && !path.to_string_lossy().contains(['\\', ':']),
+                // Windows inserts backslashes between components of enclosed ZIP paths.
+                .all(|part| matches!(part, std::path::Component::Normal(name)
+                    if !name.to_string_lossy().contains(['\\', ':']))),
         "Unsafe archive path"
     );
     Ok(())
@@ -119,7 +120,8 @@ fn archive_names_stay_inside_destination() {
     for name in ["/etc/a", "../x", "course/../../x", "C:\\a", "file:stream"] {
         assert!(checked_path(Path::new(name)).is_err())
     }
-    assert!(checked_path(Path::new("lab/src/main.c")).is_ok())
+    assert!(checked_path(&Path::new("lab").join("src").join("main.c")).is_ok());
+    assert!(checked_path(&Path::new("lab").join("..").join("main.c")).is_err());
 }
 
 pub struct Listing {

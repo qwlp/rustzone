@@ -109,11 +109,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
-SIGN_OPTIONS=()
+SIGN_OPTIONS=(--force --deep)
 if [[ "$SIGN_ID" != "-" ]]; then
-  SIGN_OPTIONS=(--options runtime --timestamp)
+  SIGN_OPTIONS+=(--options runtime --timestamp)
 fi
-codesign --force --deep "${SIGN_OPTIONS[@]}" --sign "$SIGN_ID" "$APP"
+codesign "${SIGN_OPTIONS[@]}" --sign "$SIGN_ID" "$APP"
 if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
   ditto -c -k --keepParent "$APP" "$TMP_DIR/RustZone.zip"
   xcrun notarytool submit "$TMP_DIR/RustZone.zip" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
