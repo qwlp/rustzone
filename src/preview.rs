@@ -11,6 +11,14 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+#[cfg(not(target_os = "android"))]
+fn open_pdf(path: &Path) -> Result<MuDocument> {
+    // MuPDF accepts native path bytes on Unix and requires UTF-8 on Windows.
+    #[cfg(windows)]
+    let path = path.to_str().context("PDF path is not valid Unicode")?;
+    Ok(MuDocument::open(path)?)
+}
+
 static CONVERSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 static PDF_IMAGE_CACHE: OnceLock<ImageCache> = OnceLock::new();
 
@@ -358,7 +366,7 @@ impl PageDocument {
         match self {
             Self::Pdf(path) => {
                 init_pdf_worker()?;
-                Ok(MuDocument::open(path.as_path())?.page_count()?.max(0) as usize)
+                Ok(open_pdf(path.as_path())?.page_count()?.max(0) as usize)
             }
             Self::Slides(slides) => Ok(slides.len()),
         }
@@ -525,8 +533,7 @@ fn init_pdf_worker() -> Result<()> {
 #[cfg(not(target_os = "android"))]
 pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
     init_pdf_worker()?;
-    let doc =
-        MuDocument::open(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+    let doc = open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
     let total = doc
         .page_count()
         .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
@@ -567,8 +574,7 @@ fn inspect_pdf_layouts(
 ) -> Result<(usize, Vec<PdfPageLayout>)> {
     const MAX_EAGER_TEXT_PAGES: usize = 100;
     init_pdf_worker()?;
-    let doc =
-        MuDocument::open(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+    let doc = open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
     let total = doc
         .page_count()
         .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
@@ -695,8 +701,8 @@ pub fn stream_pdf_page_indices(
     OPEN.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|(path, _)| path != pdf_path) {
-            let doc = MuDocument::open(pdf_path)
-                .map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+            let doc =
+                open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
             *slot = Some((pdf_path.to_owned(), doc));
         }
         let (_, doc) = slot.as_ref().unwrap();
@@ -846,7 +852,7 @@ mod tests {
             std::env::temp_dir().join(format!("rustzone-dpi-test-{}.pdf", std::process::id()));
         fs::write(&path, pdf).unwrap();
         init_pdf_worker().unwrap();
-        let doc = MuDocument::open(path.as_path()).unwrap();
+        let doc = open_pdf(path.as_path()).unwrap();
         let (small, _) = render_page_to_gpu_image(&doc, 0, 638.0).unwrap();
         let (normal, _) = render_page_to_gpu_image(&doc, 0, 1200.0).unwrap();
         let (hidpi, _) = render_page_to_gpu_image(&doc, 0, 3600.0).unwrap();
