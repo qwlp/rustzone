@@ -609,6 +609,8 @@ pub fn progress_card(
     {
         card = card.child(
             text(d)
+                .key(format!("{k}/detail"))
+                .wrap()
                 .font(font_ui(if compact { 11.0 } else { 11.5 }, 400.0))
                 .color(rgb(p.muted)),
         );
@@ -698,6 +700,25 @@ mod assessment_circle_tests {
     fn view(state: &(f32, Option<crate::LoadProgress>), cx: &mut rune::Cx<(f32, Option<crate::LoadProgress>)>) -> El {
         cx.zoom(state.0);
         assessment_loading_state("test/loading", "Loading assessment…", state.1.as_ref())
+    }
+
+    #[test]
+    fn download_progress_fits_phone_widths() {
+        for width in [320.0, 360.0, 390.0, 430.0] {
+            for compact in [false, true] {
+                let mut rt = rune::Runtime::new(compact, |compact, _| {
+                    progress_card("download", "Downloading PPTX…",
+                        Some("35.0 MB / 80.2 MB   1.9 MB/s   0:24\u{a0}left"), Some(0.28), *compact)
+                }, (width, 640.0), rune::Env::new(true, 1.0));
+                rt.frame(0.0);
+                let rect = |key: &str| rt.elements().iter()
+                    .find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+                let [x, y, w, h] = rect("download/card");
+                let [dx, dy, dw, dh] = rect("download/detail");
+                assert!(dh > 0.0 && x >= 0.0 && x + w <= width);
+                assert!(dx >= x && dx + dw <= x + w && dy + dh <= y + h);
+            }
+        }
     }
 
     #[test]

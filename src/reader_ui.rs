@@ -158,7 +158,6 @@ impl RustZone {
                 title: topic.title.clone(),
                 kind: topic.kind(),
             });
-            self.state.mark_topic_completed(topic.topic_id);
             self.state.save();
             self.new_topics.remove(&topic.topic_id);
         }
@@ -181,6 +180,7 @@ impl RustZone {
             copied_block: None,
         });
         if has_doc {
+            self.record_file_read(topic.topic_id);
             return;
         }
         let Some(client) = self.client.clone() else {

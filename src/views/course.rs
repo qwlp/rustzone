@@ -1173,7 +1173,7 @@ impl RustZone {
             col().grow(1.0).min_w(0.0).gap(14.0)
         };
         if posts.is_empty() {
-            feed = feed.child(if self.loading {
+            feed = feed.child(if self.loading || self.fetches.contains((course_id, crate::fetch::Resource::Activity)) {
                 col()
                     .w_full()
                     .py(56.0)

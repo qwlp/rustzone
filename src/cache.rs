@@ -578,11 +578,14 @@ pub fn cache_stats() -> CacheStats {
     }
 }
 
-pub fn clear_preview_cache() -> Result<u64> {
-    let previews_dir = cache_dir().join("previews");
-    let (bytes, _) = dir_size(&previews_dir);
-    if previews_dir.is_dir() {
-        fs::remove_dir_all(&previews_dir)?;
+pub fn clear_file_cache(root: &Path) -> Result<u64> {
+    let mut bytes = 0;
+    for name in ["previews", "resources"] {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            bytes += dir_size(&dir).0;
+            fs::remove_dir_all(dir)?;
+        }
     }
     Ok(bytes)
 }
@@ -978,6 +981,25 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_removes_cached_originals_and_previews_only() {
+        let root = unique_temp_path(&std::env::temp_dir().join("rustzone-cache-test"));
+        fs::create_dir(&root).unwrap();
+        for dir in ["resources", "previews", "downloads", "meta"] {
+            fs::create_dir(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("file"), b"abc").unwrap();
+        }
+        let mut manifest = DownloadManifest::default();
+        manifest.record_unsaved(1, root.join("resources/file"), String::new());
+        manifest.record_unsaved(2, root.join("downloads/file"), String::new());
+        assert_eq!(clear_file_cache(&root).unwrap(), 6);
+        assert!(manifest.get_existing(1, "").is_none());
+        assert!(manifest.get_existing(2, "").is_some());
+        assert!(root.join("meta/file").is_file());
+        assert_eq!(clear_file_cache(&root).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn assignment_cache_paths_match_the_download_layout_and_isolate_equal_filenames() {

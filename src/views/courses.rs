@@ -120,7 +120,7 @@ impl RustZone {
         let id = course.id;
         let pinned = self.state.is_course_pinned(id);
         let toc = self.content_cache.get(&id);
-        let (done, total) = toc.map_or((0, 0), |t| t.completion());
+        let (done, total) = toc.map_or((0, 0), |t| t.completion(&self.state.completed_topics));
         let avg = self.course_avg_grade(id);
         let unread_news = self.news_cache.get(&id).map_or(0, |ns| {
             ns.iter()
@@ -487,7 +487,7 @@ impl RustZone {
         let (done, total) = self
             .content_cache
             .get(&id)
-            .map_or((0, 0), |t| t.completion());
+            .map_or((0, 0), |t| t.completion(&self.state.completed_topics));
         let course_open = course.clone();
 
         motion::interactive(

@@ -36,7 +36,7 @@ impl RustZone {
         let zoom_pct = (prev.zoom_target * 100.0).round() as i32;
 
         let mut zoom_tools = row().items_center().gap(6.0);
-        if prev.pdf_path.is_some() {
+        if prev.document.is_some() {
             let zoom_capsule = row()
                 .items_center()
                 .px(3.0)
@@ -171,7 +171,7 @@ impl RustZone {
         let toolbar = if is_mobile {
             let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
             let mut right_tools = row().items_center().gap(6.0).shrink_by(0.0);
-            if prev.pdf_path.is_some() && (prev.zoom - 1.0).abs() > 0.02 {
+            if prev.document.is_some() && (prev.zoom - 1.0).abs() > 0.02 {
                 right_tools = right_tools.child(motion::interactive(
                     el().key("preview/zoom-reset")
                         .h(36.0)
@@ -194,7 +194,7 @@ impl RustZone {
                 ));
             }
             let mut actions_inner = row().items_center().gap(2.0);
-            if prev.pdf_path.is_some() {
+            if prev.document.is_some() {
                 actions_inner = actions_inner.child(
                     icon_button(
                         "preview/text-mode",
@@ -471,7 +471,7 @@ impl RustZone {
             let drag_bottoms = page_bottoms.clone();
             if !is_mobile && !drag_bottoms.is_empty() {
                 pages_col = pages_col.cursor(Cursor::Text).on_drag(
-                    move |s: &mut RustZone, drag: &mut Drag, _tx: &mut Tx| {
+                    move |s: &mut RustZone, drag: &mut Drag, tx: &mut Tx| {
                         let Some(prev) = &mut s.doc_preview else {
                             return;
                         };
@@ -584,20 +584,26 @@ impl RustZone {
                                 if drag.clicks == 1 && moved < 3.0 {
                                     prev.selection = None;
                                     prev.drag_anchor = None;
-                                    // If user clicked a hyperlink on the PDF page, open it
                                     if drag.x >= page_x0
                                         && drag.x <= page_x0 + page_w
                                         && drag.y >= 0.0
                                         && drag.y <= max_y
                                         && let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y)
-                                        && let Some(uri) = prev
+                                        && let Some(link) = prev
                                             .page_layouts
                                             .get(page_ix)
                                             .and_then(|l| l.hit_link(nx, ny))
-                                            .map(|l| l.uri.clone())
-                                        && !uri.is_empty()
                                     {
-                                        let _ = platform::open_target(&uri);
+                                        if let Some(dest) = link.dest_page.filter(|&d| d < total) {
+                                            let top = if dest == 0 {
+                                                0.0
+                                            } else {
+                                                drag_bottoms[dest - 1]
+                                            };
+                                            tx.scroll_to("scroll/preview", 0.0, top);
+                                        } else if !link.uri.is_empty() {
+                                            let _ = platform::open_target(&link.uri);
+                                        }
                                     }
                                     return;
                                 }

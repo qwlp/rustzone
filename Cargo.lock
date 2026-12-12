@@ -1468,16 +1468,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-pdf"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905#82ae5969349f2f70175011e01983eea32e4ae905"
-dependencies = [
- "krilla",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "craft-pptx"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905#82ae5969349f2f70175011e01983eea32e4ae905"
@@ -1805,23 +1795,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "deckcraft-pdf"
-version = "0.20.0"
-source = "git+https://github.com/storytold/deckcraft?rev=8413f81acd098a969d60ea4eae54dcb2f6dff2bd#8413f81acd098a969d60ea4eae54dcb2f6dff2bd"
-dependencies = [
- "craft-pdf 0.1.0 (git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905)",
- "deckcraft-fonts",
- "deckcraft-model",
- "deckcraft-render",
- "deckcraft-text",
- "krilla",
- "kurbo 0.13.1",
- "log",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3202,9 +3175,7 @@ dependencies = [
  "indexmap",
  "pdf-writer",
  "png 0.18.1",
- "rayon",
  "rustc-hash 2.1.4",
- "rustybuzz",
  "siphasher",
  "skrifa 0.42.1",
  "smallvec",
@@ -5187,24 +5158,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "rustybuzz"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3c7c96f8a08ee34eff8857b11b49b07d71d1c3f4e88f8a88d4c9e9f90b1702"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "core_maths",
- "log",
- "smallvec",
- "ttf-parser",
- "unicode-bidi-mirroring",
- "unicode-ccc",
- "unicode-properties",
- "unicode-script",
-]
-
-[[package]]
 name = "rustzone"
 version = "0.8.1"
 dependencies = [
@@ -5212,12 +5165,14 @@ dependencies = [
  "async-channel",
  "calamine",
  "deckcraft-fonts",
- "deckcraft-pdf",
+ "deckcraft-model",
  "deckcraft-ppt",
  "deckcraft-pptx",
+ "deckcraft-render",
  "html5ever",
  "image",
  "jni 0.21.1",
+ "kurbo 0.13.1",
  "markup5ever_rcdom",
  "mupdf",
  "rune",
@@ -6138,9 +6093,6 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
-dependencies = [
- "core_maths",
-]
 
 [[package]]
 name = "typed-path"
@@ -6178,12 +6130,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dfa6e8c60bb66d49db113e0125ee8711b7647b5579dc7f5f19c42357ed039fe"
 
 [[package]]
-name = "unicode-ccc"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
-
-[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6209,12 +6155,6 @@ checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
-
-[[package]]
-name = "unicode-properties"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-script"
@@ -7308,7 +7248,7 @@ source = "git+https://github.com/storytold/wordcraft?rev=199162f96a915198f3415ee
 dependencies = [
  "chrono",
  "craft-metafile 0.1.0 (git+https://github.com/storytold/craft-libs?rev=7097741460d683b4ddf1ba78026e7759f2d5ee21)",
- "craft-pdf 0.1.0 (git+https://github.com/storytold/craft-libs?rev=7097741460d683b4ddf1ba78026e7759f2d5ee21)",
+ "craft-pdf",
  "image",
  "js-sys",
  "kurbo 0.13.1",

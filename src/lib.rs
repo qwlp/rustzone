@@ -13,6 +13,7 @@ mod cli;
 mod context_menu;
 mod lecturer;
 mod feedback_files;
+mod fetch;
 mod lecturer_api;
 mod lecturer_files;
 #[cfg(debug_assertions)]
@@ -153,6 +154,55 @@ pub struct LoadProgress {
     pub fraction: Option<f32>,
 }
 
+#[derive(Default)]
+struct DownloadMeter {
+    sample: Option<(Instant, u64)>,
+    speed: f64,
+}
+
+impl DownloadMeter {
+    fn detail(&mut self, done: u64, total: Option<u64>) -> Option<String> {
+        let now = Instant::now();
+        let (last, bytes) = *self.sample.get_or_insert((now, done));
+        let elapsed = now.duration_since(last).as_secs_f64();
+        if elapsed >= 0.5 {
+            let rate = done.saturating_sub(bytes) as f64 / elapsed;
+            self.speed = if self.speed == 0.0 {
+                rate
+            } else {
+                0.7 * self.speed + 0.3 * rate
+            };
+            self.sample = Some((now, done));
+        }
+        let mut text = cache::format_bytes(done);
+        if let Some(size) = total {
+            text.push_str(&format!(" / {}", cache::format_bytes(size)));
+        }
+        if self.speed >= 1.0 && total != Some(done) {
+            text.push_str(&format!("   {}/s", cache::format_bytes(self.speed as u64)));
+            if let Some(size) = total {
+                let seconds = (size.saturating_sub(done) as f64 / self.speed).ceil() as u64;
+                text.push_str(&format!("   {}:{:02}\u{a0}left", seconds / 60, seconds % 60));
+            }
+        }
+        Some(text)
+    }
+}
+
+#[test]
+fn download_meter_estimates_only_remaining_transfer_time() {
+    let mut meter = DownloadMeter {
+        sample: None,
+        speed: 1024.0,
+    };
+    assert_eq!(
+        meter.detail(1024, Some(64 * 1024)).as_deref(),
+        Some("1 KB / 64 KB   1 KB/s   1:03\u{a0}left")
+    );
+    assert_eq!(meter.detail(1024, None).as_deref(), Some("1 KB   1 KB/s"));
+    assert_eq!(meter.detail(1024, Some(1024)).as_deref(), Some("1 KB / 1 KB"));
+}
+
 fn assessment_progress_reporter(
     nav: u64,
     tx: async_channel::Sender<AppMsg>,
@@ -175,8 +225,8 @@ fn assessment_progress_reporter(
 
 pub enum ContentPreview {
     Text(String),
-    Pdf {
-        pdf_path: PathBuf,
+    Pages {
+        source: preview::PageSource,
         pages: Vec<(Pixels, f32)>,
         aspects: Vec<f32>,
         total: usize,
@@ -224,9 +274,9 @@ impl PdfSelection {
     }
 }
 
-struct PdfRenderJob {
+struct PageRenderJob {
     nav: u64,
-    pdf_path: PathBuf,
+    document: preview::PageDocument,
     pages: Vec<usize>,
     target_w: f32,
     zoom_gen: u64,
@@ -234,13 +284,13 @@ struct PdfRenderJob {
     active_gen: Arc<AtomicU64>,
 }
 
-struct PdfRenderWorker {
-    slot: Arc<(Mutex<Option<PdfRenderJob>>, std::sync::Condvar)>,
+struct PageRenderWorker {
+    slot: Arc<(Mutex<Option<PageRenderJob>>, std::sync::Condvar)>,
 }
 
-impl PdfRenderWorker {
+impl PageRenderWorker {
     fn new(tx: async_channel::Sender<AppMsg>, waker: Option<Waker>) -> Self {
-        let slot: Arc<(Mutex<Option<PdfRenderJob>>, std::sync::Condvar)> =
+        let slot: Arc<(Mutex<Option<PageRenderJob>>, std::sync::Condvar)> =
             Arc::new((Mutex::new(None), std::sync::Condvar::new()));
         let worker_slot = Arc::clone(&slot);
         std::thread::spawn(move || {
@@ -266,8 +316,7 @@ impl PdfRenderWorker {
                 let render_gen = job.render_gen;
                 let zoom_gen = job.zoom_gen;
                 let nav = job.nav;
-                let _ = preview::stream_pdf_page_indices(
-                    &job.pdf_path,
+                let _ = job.document.stream(
                     &job.pages,
                     job.target_w,
                     || active_gen.load(Ordering::Relaxed) == render_gen,
@@ -297,7 +346,7 @@ impl PdfRenderWorker {
         Self { slot }
     }
 
-    fn submit(&self, job: PdfRenderJob) {
+    fn submit(&self, job: PageRenderJob) {
         let (lock, cvar) = &*self.slot;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(job);
@@ -315,7 +364,7 @@ pub struct DocPreview {
     pub topic: Arc<Topic>,
     pub kind: String,
     pub local_path: Option<PathBuf>,
-    pub pdf_path: Option<PathBuf>,
+    pub document: Option<preview::PageDocument>,
     pub office: Option<office::NativeOfficeDoc>,
     pub active_sheet: usize,
     pub text_mode: bool,
@@ -411,6 +460,7 @@ pub struct CachedCourseHydration {
 pub enum AppMsg {
     StartupCached(Vec<Course>),
     StartupHydrated(CachedCourseHydration),
+    FetchFinished(u64, fetch::Resource, bool),
     CoursesLoaded(Client, Vec<Course>),
     LecturerManaged {
         course_id: u64,
@@ -420,14 +470,6 @@ pub enum AppMsg {
     LecturerPublished {
         course_id: u64,
         result: Result<lecturer_api::Published, String>,
-    },
-    CourseDataSynced {
-        course_id: u64,
-        image: Option<PathBuf>,
-        toc: Option<Arc<Toc>>,
-        news: Option<Vec<NewsItem>>,
-        deadlines: Option<Vec<Deadline>>,
-        grades: Option<Vec<GradeValue>>,
     },
     CourseImage(u64, PathBuf),
     ContentLoaded(u64, Arc<Toc>),
@@ -459,7 +501,7 @@ pub enum AppMsg {
     DocPreviewReady {
         nav: u64,
         local_path: PathBuf,
-        pdf_path: Option<PathBuf>,
+        document: Option<preview::PageDocument>,
         office: Option<office::NativeOfficeDoc>,
         total_pages: usize,
         layouts: Vec<preview::PdfPageLayout>,
@@ -552,6 +594,7 @@ pub enum AppMsg {
         nav: u64,
         result: Result<quiz::QuizAttemptResult, String>,
     },
+    ReadSyncFailed(u64, u64),
     TopicDownloaded {
         transfer_id: u64,
         topic_id: u64,
@@ -561,8 +604,9 @@ pub enum AppMsg {
         reveal: bool,
         result: Result<PathBuf, String>,
     },
+    FileCacheCleared(Result<u64, String>, cache::CacheStats),
     BatchDownloadDone {
-        count: usize,
+        saved: Vec<(u64, PathBuf, String)>,
         failed: usize,
     },
     SyncProgress {
@@ -651,12 +695,13 @@ pub struct RustZone {
 
     pub reader: Option<reader_ui::Reader>,
     pub doc_preview: Option<DocPreview>,
-    pdf_worker: Option<PdfRenderWorker>,
+    page_worker: Option<PageRenderWorker>,
     pub assessment_load_progress: Option<LoadProgress>,
     pub assignment: Option<AssignmentView>,
     pub quiz: Option<views::quiz::QuizSession>,
     pub quiz_text_edit: TextEdit,
     pub course_quizzes: HashMap<u64, Vec<quiz::QuizListItem>>,
+    fetches: fetch::Queue,
     pub course_quizzes_loading: HashSet<u64>,
     pub reader_history: Vec<Arc<Topic>>,
     pub reader_forward: Vec<Arc<Topic>>,
@@ -667,7 +712,8 @@ pub struct RustZone {
     pub rows: Vec<ResourceRow>,
     pub expanded: HashSet<u64>,
     pub downloading: HashSet<u64>,
-    pub cached_topics: HashSet<u64>,
+    read_requests: HashSet<(u64, u64)>,
+    inspector_read: Option<u64>,
     pub selected_index: usize,
     pub state: cache::AppState,
     pub downloads: cache::DownloadManifest,
@@ -701,6 +747,7 @@ pub struct RustZone {
     pub onboarding_signed_in: bool,
     pub help_open: bool,
     pub cache_stats: cache::CacheStats,
+    clearing_file_cache: bool,
     pub deadline_filter: DeadlineFilter,
     pub news_unread_only: bool,
     pub grades_year: Option<u32>,
@@ -804,12 +851,13 @@ impl RustZone {
             cal_selected_day: None,
             reader: None,
             doc_preview: None,
-            pdf_worker: None,
+            page_worker: None,
             assessment_load_progress: None,
             assignment: None,
             quiz: None,
             quiz_text_edit: TextEdit::default(),
             course_quizzes: HashMap::new(),
+            fetches: fetch::Queue::default(),
             course_quizzes_loading: HashSet::new(),
             reader_history: Vec::new(),
             reader_forward: Vec::new(),
@@ -819,7 +867,8 @@ impl RustZone {
             rows: Vec::new(),
             expanded: HashSet::new(),
             downloading: HashSet::new(),
-            cached_topics: HashSet::new(),
+            read_requests: HashSet::new(),
+            inspector_read: None,
             selected_index: 0,
             state,
             downloads,
@@ -851,6 +900,7 @@ impl RustZone {
             onboarding_signed_in: has_cookie,
             help_open: false,
             cache_stats: cache::CacheStats::default(),
+            clearing_file_cache: false,
             deadline_filter: DeadlineFilter::All,
             news_unread_only: false,
             grades_year: None,
@@ -1125,6 +1175,10 @@ impl RustZone {
             self.push_toast("Lecturer UI preview — live requests are disabled");
             return;
         }
+        if self.fetches.listing || self.fetches.refreshing {
+            return;
+        }
+        self.fetches.listing = true;
         self.loading = true;
         self.error = None;
         let cookie_file = self.cookie_file.clone();
@@ -1139,60 +1193,7 @@ impl RustZone {
                 Ok(client) => match client.courses() {
                     Ok(courses) => {
                         cache::save_courses(&courses);
-                        let c_clone = client.clone();
-                        let list = courses.clone();
                         send(AppMsg::CoursesLoaded(client, courses));
-                        // Fetch any uncached course thumbnails first so cards populate immediately
-                        // without waiting behind per-course TOC/news/deadlines/grades requests.
-                        for course in &list {
-                            if !course.image_url.is_empty()
-                                && let Ok(path) = c_clone.image(course)
-                            {
-                                send(AppMsg::CourseImage(course.id, path));
-                            }
-                        }
-                        for course in list {
-                            let id = course.id;
-                            let image = None;
-                            let toc = c_clone.toc(id).ok().map(|t| {
-                                cache::save_toc(id, &t);
-                                Arc::new(t)
-                            });
-                            let news = c_clone.news(id).ok().inspect(|n| {
-                                cache::save_news(id, n);
-                            });
-                            let deadlines = {
-                                let d = c_clone.deadlines(id);
-                                if !d.is_empty() {
-                                    cache::save_deadlines(id, &d);
-                                    Some(d)
-                                } else {
-                                    None
-                                }
-                            };
-                            let grades = if course.year().is_some() {
-                                c_clone.grades(id).ok().inspect(|g| {
-                                    cache::save_grades(id, g);
-                                })
-                            } else {
-                                None
-                            };
-                            if image.is_some()
-                                || toc.is_some()
-                                || news.is_some()
-                                || deadlines.is_some()
-                                || grades.is_some()
-                            {
-                                send(AppMsg::CourseDataSynced {
-                                    course_id: id,
-                                    image,
-                                    toc,
-                                    news,
-                                    deadlines,
-                                    grades,
-                                });
-                            }
-                        }
                     }
                     Err(e) => send(AppMsg::Error(e.to_string())),
                 },
@@ -1494,9 +1495,9 @@ impl RustZone {
             let id = course.id;
             match tab {
                 CourseTab::Teaching(_) => {}
-                CourseTab::Activity => self.fetch_course_activity(id),
+                CourseTab::Activity => self.request_resources(id, &[fetch::Resource::Activity]),
                 CourseTab::Quizzes => self.fetch_course_quizzes(id),
-                CourseTab::Grades => self.fetch_course_grades(id),
+                CourseTab::Grades => self.request_resources(id, &[fetch::Resource::Grades]),
                 CourseTab::Files => self.rebuild_rows(),
                 CourseTab::Content => self.ensure_content_preview_for_selected(),
             }
@@ -1516,54 +1517,6 @@ impl RustZone {
             let _ = tx.send_blocking(AppMsg::CourseQuizzesLoaded { course_id, items });
             if let Some(w) = &waker {
                 w();
-            }
-        });
-    }
-
-    fn fetch_course_activity(&mut self, course_id: u64) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.spawn_bg(move |tx, waker| {
-            if let Ok(items) = client.activity_feed(course_id) {
-                cache::save_activity_feed(course_id, &items);
-                let _ = tx.send_blocking(AppMsg::ActivityLoaded(course_id, items));
-                if let Some(w) = &waker {
-                    w();
-                }
-            }
-        });
-    }
-
-    fn fetch_course_grades(&mut self, course_id: u64) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.spawn_bg(move |tx, waker| {
-            if let Ok(grades) = client.grades(course_id) {
-                cache::save_grades(course_id, &grades);
-                let _ = tx.send_blocking(AppMsg::GradesLoaded(course_id, grades));
-                if let Some(w) = &waker {
-                    w();
-                }
-            }
-        });
-    }
-
-    pub fn fetch_all_grades(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let ids: Vec<u64> = self.courses.iter().map(|c| c.id).collect();
-        self.spawn_bg(move |tx, waker| {
-            for id in ids {
-                if let Ok(grades) = client.grades(id) {
-                    cache::save_grades(id, &grades);
-                    let _ = tx.send_blocking(AppMsg::GradesLoaded(id, grades));
-                    if let Some(w) = &waker {
-                        w();
-                    }
-                }
             }
         });
     }
@@ -1612,18 +1565,23 @@ impl RustZone {
         }
     }
 
-    pub fn clear_preview_cache(&mut self) {
-        match cache::clear_preview_cache() {
-            Ok(bytes) => {
-                self.cache_stats = cache::cache_stats();
-                self.content_previews.clear();
-                self.push_toast(format!(
-                    "Cleared {} of preview cache",
-                    cache::format_bytes(bytes)
-                ));
-            }
-            Err(e) => self.push_toast(format!("Could not clear cache: {e}")),
+    pub fn clear_file_cache(&mut self) {
+        if self.clearing_file_cache {
+            return;
         }
+        self.clearing_file_cache = true;
+        self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
+        self.content_previews.clear();
+        self.content_preview_pending.clear();
+        self.content_preview_progress.clear();
+        self.inspector_read = None;
+        self.spawn_bg(|tx, waker| {
+            let result = cache::clear_file_cache(&cache::cache_dir()).map_err(|e| e.to_string());
+            let _ = tx.send_blocking(AppMsg::FileCacheCleared(result, cache::cache_stats()));
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     pub fn open_course(&mut self, course: Course) {
@@ -1655,28 +1613,8 @@ impl RustZone {
         self.rebuild_rows();
         self.ensure_content_preview_for_selected();
 
-        if let Some(client) = self.client.clone() {
-            self.spawn_bg(move |tx, waker| {
-                let send = |m: AppMsg| {
-                    let _ = tx.send_blocking(m);
-                    if let Some(w) = &waker {
-                        w();
-                    }
-                };
-                if let Ok(toc) = client.toc(id) {
-                    cache::save_toc(id, &toc);
-                    send(AppMsg::ContentLoaded(id, Arc::new(toc)));
-                }
-                if let Ok(news) = client.news(id) {
-                    cache::save_news(id, &news);
-                    send(AppMsg::NewsLoaded(id, news));
-                }
-                if let Ok(act) = client.activity_feed(id) {
-                    cache::save_activity_feed(id, &act);
-                    send(AppMsg::ActivityLoaded(id, act));
-                }
-            });
-        }
+        use fetch::Resource::{Activity, Content, News};
+        self.request_resources(id, &[Activity, News, Content]);
     }
 
     pub fn jump_to_topic(&mut self, course_id: u64, topic_id: u64) {
@@ -1846,6 +1784,7 @@ impl RustZone {
                 }
             })
         });
+        self.fetches.prioritize(&list);
         self.visible_courses_cache = list;
         self.bump_data_rev();
         let visible_img_paths: Vec<PathBuf> = self
@@ -1904,11 +1843,7 @@ impl RustZone {
                 continue;
             }
             let rev = cache::topic_revision(&topic);
-            let is_cached = self.cached_topics.contains(&topic.topic_id)
-                || self.downloads.get_existing(topic.topic_id, &rev).is_some();
-            if is_cached {
-                self.cached_topics.insert(topic.topic_id);
-            }
+            let is_cached = self.downloads.get_existing(topic.topic_id, &rev).is_some();
             self.rows.push(ResourceRow {
                 title: topic.title.clone(),
                 folder,
@@ -1960,7 +1895,7 @@ impl RustZone {
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
         }
-        if let Some(worker) = &self.pdf_worker {
+        if let Some(worker) = &self.page_worker {
             worker.cancel();
         }
         if let Some(course) = &self.course {
@@ -1971,7 +1906,6 @@ impl RustZone {
                 title: topic.title.clone(),
                 kind: kind.clone(),
             });
-            self.state.mark_topic_completed(topic.topic_id);
         }
         let (viewport_w, display_scale) = *self
             .preview_display
@@ -1983,7 +1917,7 @@ impl RustZone {
             topic: Arc::clone(&topic),
             kind: kind.clone(),
             local_path: None,
-            pdf_path: None,
+            document: None,
             office: None,
             active_sheet: 0,
             text_mode: false,
@@ -2053,20 +1987,13 @@ impl RustZone {
                 None => match client {
                     Some(c) if topic.url.starts_with("/d2l/api/le/") => {
                         let k = kind.clone();
+                        let mut meter = crate::DownloadMeter::default();
                         c.download_assignment_file_with_progress(
                             &topic.title,
                             &topic.url,
                             false,
                             |dl, total| {
-                                let detail = match total {
-                                    Some(t) => Some(format!(
-                                        "{} / {}",
-                                        cache::format_bytes(dl),
-                                        cache::format_bytes(t)
-                                    )),
-                                    None if dl > 0 => Some(cache::format_bytes(dl)),
-                                    None => None,
-                                };
+                                let detail = meter.detail(dl, total);
                                 let frac = total
                                     .filter(|&t| t > 0)
                                     .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
@@ -2076,16 +2003,9 @@ impl RustZone {
                     }
                     Some(c) => {
                         let k = kind.clone();
+                        let mut meter = crate::DownloadMeter::default();
                         c.download_with_progress(&topic, |dl, total| {
-                            let detail = match total {
-                                Some(t) => Some(format!(
-                                    "{} / {}",
-                                    cache::format_bytes(dl),
-                                    cache::format_bytes(t)
-                                )),
-                                None if dl > 0 => Some(cache::format_bytes(dl)),
-                                None => None,
-                            };
+                            let detail = meter.detail(dl, total);
                             let frac = total
                                 .filter(|&t| t > 0)
                                 .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
@@ -2101,7 +2021,7 @@ impl RustZone {
                     send(AppMsg::DocPreviewReady {
                         nav,
                         local_path: PathBuf::new(),
-                        pdf_path: None,
+                        document: None,
                         office: None,
                         total_pages: 0,
                         layouts: Vec::new(),
@@ -2118,7 +2038,7 @@ impl RustZone {
                         send(AppMsg::DocPreviewReady {
                             nav,
                             local_path,
-                            pdf_path: None,
+                            document: None,
                             office: Some(doc),
                             total_pages: 0,
                             layouts: Vec::new(),
@@ -2129,7 +2049,7 @@ impl RustZone {
                         send(AppMsg::DocPreviewReady {
                             nav,
                             local_path,
-                            pdf_path: None,
+                            document: None,
                             office: None,
                             total_pages: 0,
                             layouts: Vec::new(),
@@ -2142,45 +2062,42 @@ impl RustZone {
 
             if kind != "PDF" {
                 send_prog(
-                    format!("Converting {} to PDF…", kind),
+                    format!("Preparing {kind}…"),
                     Some("Preparing document layout".into()),
                     Some(0.76),
                 );
             } else {
                 send_prog("Preparing PDF…".into(), None, Some(0.78));
             }
-            let pdf_path = match preview::ensure_pdf_path(
-                &local_path,
-                topic.topic_id,
-                &rev,
-                &kind,
-                cache_limit,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    send(AppMsg::DocPreviewReady {
-                        nav,
-                        local_path,
-                        pdf_path: None,
-                        office: None,
-                        total_pages: 0,
-                        layouts: Vec::new(),
-                        error: Some(e.to_string()),
-                    });
-                    return;
-                }
-            };
+            let document =
+                match preview::prepare_pages(&local_path, topic.topic_id, &rev, &kind, cache_limit)
+                    .and_then(|source| source.open())
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send(AppMsg::DocPreviewReady {
+                            nav,
+                            local_path,
+                            document: None,
+                            office: None,
+                            total_pages: 0,
+                            layouts: Vec::new(),
+                            error: Some(e.to_string()),
+                        });
+                        return;
+                    }
+                };
 
             send_prog("Inspecting pages…".into(), None, Some(0.90));
             // Fast aspect-only pass first so the document opens immediately without blocking on
             // full text/link extraction across all pages.
-            let (total_pages, aspects) = match preview::inspect_pdf_aspects(&pdf_path) {
+            let (total_pages, aspects) = match document.aspects() {
                 Ok(res) => res,
                 Err(e) => {
                     send(AppMsg::DocPreviewReady {
                         nav,
                         local_path,
-                        pdf_path: Some(pdf_path),
+                        document: Some(document),
                         office: None,
                         total_pages: 0,
                         layouts: Vec::new(),
@@ -2201,7 +2118,7 @@ impl RustZone {
             send(AppMsg::DocPreviewReady {
                 nav,
                 local_path,
-                pdf_path: Some(pdf_path.clone()),
+                document: Some(document.clone()),
                 office: None,
                 total_pages,
                 layouts,
@@ -2211,8 +2128,7 @@ impl RustZone {
             let initial_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
             let initial_pages: Vec<usize> = (0..initial_end).collect();
             let initial_w = initial_raster_width;
-            let _ = preview::stream_pdf_page_indices(
-                &pdf_path,
+            let _ = document.stream(
                 &initial_pages,
                 initial_w,
                 || active_render_gen.load(Ordering::Relaxed) == 1,
@@ -2238,12 +2154,12 @@ impl RustZone {
                 });
             }
 
-            // On desktop, extract words and clickable links in the background AFTER initial pages
-            // are already visible on screen.
-            #[cfg(not(target_os = "android"))]
-            if total_pages > 0
-                && active_render_gen.load(Ordering::Relaxed) != 0
-                && let Ok((_, full_layouts)) = preview::inspect_pdf_layouts(&pdf_path)
+            // Text mode needs the whole document, including slides outside the viewport.
+            let active = || active_render_gen.load(Ordering::Relaxed) != 0;
+            if active()
+                && (!cfg!(target_os = "android")
+                    || matches!(document, preview::PageDocument::Slides(_)))
+                && let Ok(full_layouts) = document.layouts(active)
             {
                 send(AppMsg::DocPreviewLayoutsReady {
                     nav,
@@ -2261,7 +2177,7 @@ impl RustZone {
         if prev.total_pages == 0 {
             return;
         }
-        let Some(pdf_path) = prev.pdf_path.clone() else {
+        let Some(document) = prev.document.clone() else {
             return;
         };
         let (viewport_w, display_scale) = *self
@@ -2328,11 +2244,11 @@ impl RustZone {
         let tx = self.tx_msg.clone();
         let waker = self.waker.clone();
         let worker = self
-            .pdf_worker
-            .get_or_insert_with(|| PdfRenderWorker::new(tx, waker));
-        worker.submit(PdfRenderJob {
+            .page_worker
+            .get_or_insert_with(|| PageRenderWorker::new(tx, waker));
+        worker.submit(PageRenderJob {
             nav,
-            pdf_path,
+            document,
             pages: missing,
             target_w,
             zoom_gen,
@@ -2543,7 +2459,7 @@ impl RustZone {
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
         }
-        if let Some(worker) = &self.pdf_worker {
+        if let Some(worker) = &self.page_worker {
             worker.cancel();
         }
         self.doc_preview = None;
@@ -3312,14 +3228,39 @@ impl RustZone {
         });
     }
 
+    fn record_file_read(&mut self, id: u64) {
+        // Resolve the original topic even if navigation changed during a transfer.
+        let Some((&course, topic)) = self.content_cache.iter().find_map(|(cid, toc)| {
+            toc.modules.iter().find_map(|m| m.find_topic(id)).map(|t| (cid, t))
+        }) else { return };
+        if !topic.file() || topic.is_locked || topic.is_hidden || topic.is_completed() {
+            return;
+        }
+        self.state.mark_topic_completed(id);
+        self.new_topics.remove(&id);
+        let Some(client) = self.client.clone() else { return };
+        if !self.read_requests.insert((course, id)) {
+            return;
+        }
+        self.spawn_bg(move |tx, waker| {
+            if client.mark_file_read(course, id).is_err() {
+                let _ = tx.send_blocking(AppMsg::ReadSyncFailed(course, id));
+                if let Some(w) = waker { w(); }
+            }
+        });
+    }
+
     pub fn resource(&mut self, topic: Arc<Topic>, open: bool, reveal: bool) {
         let rev = cache::topic_revision(&topic);
         if let Some(path) = self.downloads.get_existing(topic.topic_id, &rev) {
             if reveal {
                 let _ = platform::show_in_folder(&path);
             } else if open {
-                let _ = platform::open_target(&path);
+                if platform::open_target(&path).is_ok() {
+                    self.record_file_read(topic.topic_id);
+                }
             } else {
+                self.record_file_read(topic.topic_id);
                 self.push_toast(format!("Already downloaded: {}", topic.title));
             }
             return;
@@ -3371,15 +3312,15 @@ impl RustZone {
         }
         self.push_toast(format!("Downloading {} files…", topics.len()));
         self.spawn_bg(move |tx, waker| {
-            let mut count = 0;
+            let mut saved = Vec::new();
             let mut failed = 0;
             for t in topics {
                 match client.download(&t) {
-                    Ok(_) => count += 1,
+                    Ok(path) => saved.push((t.topic_id, path, cache::topic_revision(&t))),
                     Err(_) => failed += 1,
                 }
             }
-            let _ = tx.send_blocking(AppMsg::BatchDownloadDone { count, failed });
+            let _ = tx.send_blocking(AppMsg::BatchDownloadDone { saved, failed });
             if let Some(w) = &waker {
                 w();
             }
@@ -3490,7 +3431,7 @@ impl RustZone {
         // A resize or monitor-density change can require sharper pages without
         // changing the scroll window or PDF zoom. The view wakes us with new metrics.
         if self.doc_preview.as_ref().is_some_and(|prev| {
-            prev.pdf_path.is_some()
+            prev.document.is_some()
                 && !prev.text_mode
                 && (prev.zoom_target - prev.zoom).abs() <= 0.0008
                 && prev.zoom_reraster_at.is_none()
@@ -3611,6 +3552,10 @@ impl RustZone {
                 AppMsg::LecturerPublished { course_id, result } => {
                     self.finish_lecturer_publish(course_id, result);
                 }
+                AppMsg::FetchFinished(id, kind, success) => {
+                    self.fetches.finish((id, kind), success);
+                    self.run_fetches();
+                }
                 AppMsg::CoursesLoaded(client, courses) => {
                     if matches!(self.course_tab, CourseTab::Teaching(_))
                         && !self
@@ -3635,50 +3580,8 @@ impl RustZone {
                     {
                         self.open_course(c);
                     }
-                }
-                AppMsg::CourseDataSynced {
-                    course_id: id,
-                    image,
-                    toc,
-                    news,
-                    deadlines,
-                    grades,
-                } => {
-                    if let Some(path) = image {
-                        self.images.insert(id, path.clone());
-                        if self.visible_courses_cache.iter().any(|c| c.id == id) {
-                            self.ensure_course_image_loaded(path);
-                        }
-                    }
-                    if let Some(toc) = toc {
-                        self.content_cache.insert(id, Arc::clone(&toc));
-                        if self.course.as_ref().map(|c| c.id) == Some(id) {
-                            self.toc = Some(Arc::clone(&toc));
-                            self.rebuild_rows();
-                            self.ensure_content_preview_for_selected();
-                            if let Some(pid) = self.initial_page.take()
-                                && let Some(t) =
-                                    toc.modules.iter().find_map(|m| m.find_topic(pid)).cloned()
-                            {
-                                self.read_page(Arc::new(t));
-                            }
-                        }
-                    }
-                    if let Some(news) = news {
-                        for item in &news {
-                            if !self.state.seen_announcements.contains(&item.id) {
-                                self.new_announcements.insert(item.id);
-                            }
-                        }
-                        self.news_cache.insert(id, news);
-                    }
-                    if let Some(deadlines) = deadlines {
-                        self.deadlines_cache.insert(id, deadlines);
-                    }
-                    if let Some(grades) = grades {
-                        self.grades_cache.insert(id, grades);
-                    }
-                    self.bump_data_rev();
+                    self.fetches.listing = false;
+                    self.queue_refresh();
                 }
                 AppMsg::CourseImage(id, path) => {
                     self.images.insert(id, path.clone());
@@ -3791,6 +3694,9 @@ impl RustZone {
                                 {
                                     self.page_cache.remove(&evict);
                                 }
+                                if let Some(r) = &self.reader && !r.is_announcement {
+                                    self.record_file_read(r.topic.topic_id);
+                                }
                                 self.page_cache.insert(key, Arc::clone(&doc));
                                 let imgs: Vec<String> = doc
                                     .blocks
@@ -3832,7 +3738,7 @@ impl RustZone {
                 AppMsg::DocPreviewReady {
                     nav,
                     local_path,
-                    pdf_path,
+                    document,
                     office,
                     total_pages,
                     layouts,
@@ -3845,10 +3751,9 @@ impl RustZone {
                             let rev = cache::topic_revision(&prev.topic);
                             self.downloads
                                 .record(prev.topic.topic_id, local_path.clone(), rev);
-                            self.cached_topics.insert(prev.topic.topic_id);
                             prev.local_path = Some(local_path);
                         }
-                        prev.pdf_path = pdf_path;
+                        prev.document = document;
                         prev.office = office;
                         prev.total_pages = total_pages;
                         let init_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
@@ -3864,11 +3769,16 @@ impl RustZone {
                         }
                         prev.loading = false;
                         prev.progress = None;
-                        if prev.pdf_path.is_none() || total_pages == 0 || error.is_some() {
+                        if prev.document.is_none() || total_pages == 0 || error.is_some() {
                             prev.loading_more = false;
                             prev.in_flight_pages.clear();
                         }
                         prev.error = error;
+                        let id = prev.topic.topic_id;
+                        if prev.error.is_none() {
+                            self.record_file_read(id);
+                        }
+                        self.rebuild_rows();
                     }
                 }
                 AppMsg::DocPreviewLayoutsReady { nav, layouts } => {
@@ -3979,18 +3889,30 @@ impl RustZone {
                     }
                 }
                 AppMsg::ContentPreviewProgress { topic_id, progress } => {
-                    self.content_preview_progress.insert(topic_id, progress);
+                    if self.content_preview_pending.contains(&topic_id) {
+                        self.content_preview_progress.insert(topic_id, progress);
+                    }
                 }
                 AppMsg::ContentPreviewCached {
                     topic_id,
                     rev,
                     path,
                 } => {
-                    self.downloads.record(topic_id, path, rev);
-                    self.cached_topics.insert(topic_id);
+                    if path.is_file() {
+                        self.downloads.record(topic_id, path, rev);
+                        self.rebuild_rows();
+                    }
                 }
                 AppMsg::ContentPreviewReady { topic_id, preview } => {
-                    self.content_preview_pending.remove(&topic_id);
+                    if !self.content_preview_pending.remove(&topic_id) {
+                        continue;
+                    }
+                    if self.inspector_read == Some(topic_id) {
+                        self.inspector_read = None;
+                        if !matches!(preview, ContentPreview::Error(_)) {
+                            self.record_file_read(topic_id);
+                        }
+                    }
                     self.content_preview_progress.remove(&topic_id);
                     if self.content_previews.len() >= 6
                         && let Some(evict) = self
@@ -4011,7 +3933,7 @@ impl RustZone {
                     pages,
                     done,
                 } => {
-                    if let Some(ContentPreview::Pdf {
+                    if let Some(ContentPreview::Pages {
                         pages: existing,
                         loading_more,
                         ..
@@ -4256,6 +4178,10 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::ReadSyncFailed(course, id) => {
+                    self.read_requests.remove(&(course, id));
+                    self.push_toast("Read status saved locally. LearningZone sync failed.");
+                }
                 AppMsg::TopicDownloaded {
                     transfer_id,
                     topic_id,
@@ -4270,7 +4196,9 @@ impl RustZone {
                     match result {
                         Ok(path) => {
                             self.downloads.record(topic_id, path.clone(), revision);
-                            self.cached_topics.insert(topic_id);
+                            if !reveal {
+                                self.record_file_read(topic_id);
+                            }
                             self.rebuild_rows();
                             if reveal {
                                 let _ = platform::show_in_folder(&path);
@@ -4285,7 +4213,28 @@ impl RustZone {
                         Err(e) => self.push_toast(format!("Download failed: {e}")),
                     }
                 }
-                AppMsg::BatchDownloadDone { count, failed } => {
+                AppMsg::FileCacheCleared(result, stats) => {
+                    self.clearing_file_cache = false;
+                    self.cache_stats = stats;
+                    self.downloads.entries.retain(|_, entry| entry.path.is_file());
+                    self.downloads.save();
+                    self.rebuild_rows();
+                    match result {
+                        Ok(bytes) => self.push_toast(format!(
+                            "Cleared {} of cached files and previews",
+                            cache::format_bytes(bytes)
+                        )),
+                        Err(e) => self.push_toast(format!("Could not clear cache: {e}")),
+                    }
+                }
+                AppMsg::BatchDownloadDone { saved, failed } => {
+                    let count = saved.len();
+                    for (id, path, revision) in saved {
+                        if path.is_file() {
+                            self.downloads.record_unsaved(id, path, revision);
+                        }
+                    }
+                    self.downloads.save();
                     self.rebuild_rows();
                     if failed == 0 {
                         self.push_toast(format!("Downloaded {count} files"));
@@ -4301,7 +4250,6 @@ impl RustZone {
                 } => {
                     if let Some((tid, path, rev)) = topic_id {
                         self.downloads.record_unsaved(tid, path, rev);
-                        self.cached_topics.insert(tid);
                     }
                     if let Some(sync) = &mut self.course_sync
                         && sync.course_id == course_id
@@ -4442,6 +4390,7 @@ impl RustZone {
                     }
                 }
                 AppMsg::Error(e) => {
+                    self.fetches.listing = false;
                     self.loading = false;
                     self.offline = true;
                     if looks_like_auth_error(&e)
@@ -5176,25 +5125,35 @@ impl RustZone {
             )
         };
 
-        let is_refreshing = self.loading
+        let fetch = self.visible_fetch();
+        let is_refreshing = fetch.is_some()
+            || self.loading
             || self.auth_in_progress
             || self.reader.as_ref().is_some_and(|r| r.loading)
             || self.doc_preview.as_ref().is_some_and(|p| p.loading)
             || self.assignment.as_ref().is_some_and(|a| a.loading)
             || self.quiz.as_ref().is_some_and(|q| q.loading);
-        let mut refresh_icon = icon(
-            "refresh",
-            16.0,
-            rgb(if is_refreshing {
-                p.accent
-            } else {
-                p.foreground
-            }),
-        )
-        .key("header/refresh-icon");
-        if is_refreshing {
-            refresh_icon = refresh_icon.looping(LoopSpec::rotation(0.9));
-        }
+        let mut refresh_hint = "Refresh (R)".to_owned();
+        let refresh_icon = if is_refreshing {
+            let mut spinner = icon("loader", 14.0, rgb(p.accent))
+                .key("header/fetch")
+                .looping(LoopSpec::rotation(1.0))
+                .role("progressbar");
+            if let Some(progress) = fetch {
+                refresh_hint = progress.label;
+                if let Some(course) = progress.detail {
+                    refresh_hint.push(' ');
+                    refresh_hint.push_str(&course);
+                }
+                if let Some(fraction) = progress.fraction {
+                    refresh_hint.push_str(&format!(" · {:.0}%", fraction * 100.0));
+                    spinner = spinner.range_value(fraction as f64, 0.0, 1.0);
+                }
+            }
+            spinner.label(&refresh_hint)
+        } else {
+            icon("refresh", 16.0, rgb(p.foreground)).key("header/refresh-icon")
+        };
 
         let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
             + (((p.background >> 8) & 0xff) as f32 * 0.587)
@@ -5252,7 +5211,7 @@ impl RustZone {
             }
             glass_group
                 .child(
-                    icon_control("header/refresh", "Refresh (R)", refresh_icon)
+                    icon_control("header/refresh", &refresh_hint, refresh_icon)
                         .on_press(|s: &mut RustZone| s.refresh()),
                 )
                 .child(
@@ -5284,7 +5243,7 @@ impl RustZone {
                 ));
             }
             r.child(
-                icon_control("header/refresh", "Refresh (R)", refresh_icon)
+                icon_control("header/refresh", &refresh_hint, refresh_icon)
                     .on_press(|s: &mut RustZone| s.refresh()),
             )
             .child(
@@ -5767,7 +5726,7 @@ impl RustZone {
         // The PDF canvas owns document zoom; gestures elsewhere in its view must
         // not resize the surrounding application chrome.
         let in_pdf = self.doc_preview.as_ref().is_some_and(|preview| {
-            preview.kind.eq_ignore_ascii_case("pdf") || preview.pdf_path.is_some()
+            preview.kind.eq_ignore_ascii_case("pdf") || preview.document.is_some()
         });
         if in_pdf || !factor.is_finite() || factor <= 0.0 {
             tx.live_only();
@@ -6370,6 +6329,7 @@ fn view(s: &RustZone, cx: &mut Cx<RustZone>) -> El {
 }
 
 fn build_app_spec() -> AppSpec<RustZone> {
+    deckcraft_fonts::FontDb::global().scan_in_background();
     AppSpec::<RustZone> {
         title: "RustZone",
         size: (1240.0, 820.0),
@@ -6641,6 +6601,25 @@ mod assignment_submission_tests {
             (800.0, 600.0),
             rune::Env::new(true, 1.0),
         )
+    }
+
+    #[test]
+    fn refresh_progress_stays_inside_header() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.assignment = None;
+            s.view = View::Courses;
+            s.loading = false;
+            s.fetches.listing = true;
+        });
+        rt.frame(0.0);
+        let spinner = rt.elements().iter()
+            .find(|e| e.key.as_deref() == Some("header/fetch")).unwrap().rect;
+        assert!(spinner[2] <= 16.0 && spinner[3] <= 16.0);
+        assert!(rt.find("fetch/status").is_none());
+        rt.update(|s, _| s.fetches.listing = false);
+        rt.frame(1.0);
+        assert!(rt.find("header/fetch").is_none());
     }
 
     #[test]

@@ -11,7 +11,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-static DECKCRAFT_FONTS_INIT: OnceLock<()> = OnceLock::new();
 static CONVERSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 static PDF_IMAGE_CACHE: OnceLock<ImageCache> = OnceLock::new();
 
@@ -308,24 +307,96 @@ pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
         .join(format!("{topic_id}-{safe_rev}"))
 }
 
-fn ensure_deckcraft_fonts() {
-    DECKCRAFT_FONTS_INIT.get_or_init(|| {
-        let _ = deckcraft_fonts::FontDb::global().load_system_fonts();
-    });
+mod slides;
+
+/// Inline cards retain only the source, so cached cards don't pin large decks.
+#[derive(Clone)]
+pub enum PageSource {
+    Pdf(PathBuf),
+    Pptx(PathBuf),
+    Ppt(PathBuf),
+}
+
+#[derive(Clone)]
+pub enum PageDocument {
+    Pdf(PathBuf),
+    Slides(Arc<slides::Slides>),
+}
+
+impl PageSource {
+    pub fn open(&self) -> Result<PageDocument> {
+        let deck = match self {
+            Self::Pdf(path) => return Ok(PageDocument::Pdf(path.clone())),
+            Self::Pptx(path) => deckcraft_pptx::import(&fs::read(path)?)
+                .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?,
+            Self::Ppt(path) => deckcraft_ppt::import(&fs::read(path)?)
+                .map_err(|e| anyhow::anyhow!("Could not read PPT presentation: {e}"))?,
+        };
+        Ok(PageDocument::Slides(Arc::new(slides::Slides::new(deck)?)))
+    }
+}
+
+impl PageDocument {
+    pub fn aspects(&self) -> Result<(usize, Vec<f32>)> {
+        match self {
+            Self::Pdf(path) => inspect_pdf_aspects(path),
+            Self::Slides(s) => Ok((s.len(), vec![s.aspect; s.len()])),
+        }
+    }
+
+    // Text mode needs every page. Only the full reader requests this after first paint.
+    pub fn layouts(&self, active: impl Fn() -> bool) -> Result<Vec<PdfPageLayout>> {
+        match self {
+            Self::Pdf(path) => inspect_pdf_layouts(path).map(|(_, layouts)| layouts),
+            Self::Slides(s) => (0..s.len())
+                .map(|i| {
+                    anyhow::ensure!(active(), "Preview closed");
+                    Ok(s.layout(i))
+                })
+                .collect(),
+        }
+    }
+
+    pub fn stream(
+        &self,
+        indices: &[usize],
+        width: f32,
+        active: impl Fn() -> bool,
+        mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
+    ) -> Result<()> {
+        match self {
+            Self::Pdf(path) => stream_pdf_page_indices(path, indices, width, active, on_page),
+            Self::Slides(s) => {
+                for &i in indices {
+                    if !active() {
+                        break;
+                    }
+                    if i < s.len() && !on_page(i, s.render(i, width)?, s.aspect) {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 fn convert_document_to_pdf_bytes(bytes: &[u8], kind: &str) -> Result<Vec<u8>> {
+    let options = wordcraft_pdf::PdfOptions {
+        tagged: false,
+        ..Default::default()
+    };
     match kind {
         "DOCX" => {
             let doc = wordcraft_docx::read(bytes)
                 .map_err(|e| anyhow::anyhow!("Could not read DOCX document: {e}"))?;
-            wordcraft_pdf::export(&doc, &wordcraft_pdf::PdfOptions::default())
+            wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export DOCX to PDF: {e}"))
         }
         "DOC" => {
             let doc = wordcraft_docbin::read(bytes)
                 .map_err(|e| anyhow::anyhow!("Could not read legacy DOC document: {e}"))?;
-            wordcraft_pdf::export(&doc, &wordcraft_pdf::PdfOptions::default())
+            wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export DOC to PDF: {e}"))
         }
         "ODT" | "RTF" => {
@@ -333,40 +404,27 @@ fn convert_document_to_pdf_bytes(bytes: &[u8], kind: &str) -> Result<Vec<u8>> {
             let doc = wordcraft_formats::import(&ext, bytes)
                 .context(format!("Unsupported document format: {kind}"))?
                 .map_err(|e| anyhow::anyhow!("Could not read {kind} document: {e}"))?;
-            wordcraft_pdf::export(&doc, &wordcraft_pdf::PdfOptions::default())
+            wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export {kind} to PDF: {e}"))
         }
-        "PPTX" => {
-            ensure_deckcraft_fonts();
-            let pres = deckcraft_pptx::import(bytes)
-                .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?;
-            deckcraft_pdf::export(&pres, &deckcraft_pdf::PdfOptions::default())
-                .map_err(|e| anyhow::anyhow!("Could not export PPTX to PDF: {e}"))
+        _ => {
+            bail!("Inline preview is not supported for {kind} files. Use Open externally instead.")
         }
-        "PPT" => {
-            ensure_deckcraft_fonts();
-            let pres = deckcraft_ppt::import(bytes)
-                .map_err(|e| anyhow::anyhow!("Could not read legacy PPT presentation: {e}"))?;
-            deckcraft_pdf::export(&pres, &deckcraft_pdf::PdfOptions::default())
-                .map_err(|e| anyhow::anyhow!("Could not export PPT to PDF: {e}"))
-        }
-        _ => bail!(
-            "Inline preview is not supported for {kind} files. Use Open externally instead."
-        ),
     }
 }
 
-/// Ensures we have a local PDF file for the given source (returning `source` directly for PDFs,
-/// or converting Word/PowerPoint in-process via WordCraft/DeckCraft and caching `converted.pdf`).
-pub fn ensure_pdf_path(
+pub fn prepare_pages(
     source: &Path,
     topic_id: u64,
     revision: &str,
     kind: &str,
     cache_limit_mb: u64,
-) -> Result<PathBuf> {
-    if kind == "PDF" {
-        return Ok(source.to_path_buf());
+) -> Result<PageSource> {
+    match kind {
+        "PDF" => return Ok(PageSource::Pdf(source.into())),
+        "PPTX" => return Ok(PageSource::Pptx(source.into())),
+        "PPT" => return Ok(PageSource::Ppt(source.into())),
+        _ => {}
     }
     let previews_root = cache::cache_dir().join("previews");
     crate::api::private_dir(&previews_root)?;
@@ -378,7 +436,7 @@ pub fn ensure_pdf_path(
         let touch = target_dir.join(".lru");
         let _ = fs::write(&touch, b"");
         let _ = fs::remove_file(&touch);
-        return Ok(converted_pdf);
+        return Ok(PageSource::Pdf(converted_pdf));
     }
 
     // Deduplicate concurrent conversions of the same document (e.g. inline preview + full preview).
@@ -393,7 +451,7 @@ pub fn ensure_pdf_path(
     };
     let _conv_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
     if converted_pdf.is_file() {
-        return Ok(converted_pdf);
+        return Ok(PageSource::Pdf(converted_pdf));
     }
 
     let pdf_bytes = {
@@ -413,7 +471,7 @@ pub fn ensure_pdf_path(
     if cache_limit_mb > 0 {
         let _ = cache::enforce_preview_cache_limit(cache_limit_mb * 1024 * 1024);
     }
-    Ok(converted_pdf)
+    Ok(PageSource::Pdf(converted_pdf))
 }
 
 /// Fast aspect-ratio-only inspection for inline thumbnails/previews (skips word/link extraction).
@@ -559,19 +617,6 @@ pub fn render_page_to_gpu_image(
     Ok((pdf_pixels(width, height, rgba), (height as f32 / width as f32).clamp(0.35, 2.5)))
 }
 
-/// Opens a PDF with MuPDF and streams rendered GPU `Pixels` pages in memory.
-#[cfg(not(target_os = "android"))]
-pub fn stream_pdf_pages(
-    pdf_path: &Path,
-    from_page: usize,
-    to_page: usize,
-    target_width_px: f32,
-    on_page: impl FnMut(usize, Pixels, f32) -> bool,
-) -> Result<()> {
-    let indices: Vec<usize> = (from_page..to_page).collect();
-    stream_pdf_page_indices(pdf_path, &indices, target_width_px, || true, on_page)
-}
-
 /// Opens a PDF with MuPDF and streams rendered GPU `Pixels` for the requested page indices.
 /// Checks `should_continue()` BEFORE rendering each page so cancelled batches do zero wasted work.
 #[cfg(not(target_os = "android"))]
@@ -622,19 +667,6 @@ pub fn inspect_pdf_layouts(pdf_path: &Path) -> Result<(usize, Vec<PdfPageLayout>
         })
         .collect();
     Ok((total, layouts))
-}
-
-/// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.
-#[cfg(target_os = "android")]
-pub fn stream_pdf_pages(
-    pdf_path: &Path,
-    from_page: usize,
-    to_page: usize,
-    target_width_px: f32,
-    on_page: impl FnMut(usize, Pixels, f32) -> bool,
-) -> Result<()> {
-    let indices: Vec<usize> = (from_page..to_page).collect();
-    stream_pdf_page_indices(pdf_path, &indices, target_width_px, || true, on_page)
 }
 
 /// Android implementation backed by `android.graphics.pdf.PdfRenderer` via JNI.

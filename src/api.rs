@@ -12,7 +12,23 @@ use std::{
 };
 use url::Url;
 
+mod transfer;
+
 pub const BASE: &str = "https://learningzone.dmu.ac.uk";
+
+fn set_read_flag(progress: &mut serde_json::Value, user: u64, topic: u64) -> Result<bool> {
+    ensure!(
+        progress["UserId"] == user
+            && progress["ObjectId"] == topic
+            && progress["IsRead"].is_boolean(),
+        "Unexpected LearningZone progress record"
+    );
+    if progress["IsRead"] == true {
+        return Ok(false);
+    }
+    progress["IsRead"] = true.into();
+    Ok(true)
+}
 
 static DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
@@ -173,11 +189,15 @@ impl Module {
             sub.collect_topic_ids(out);
         }
     }
-    pub fn completion(&self) -> (usize, usize) {
-        let mut done = self.topics.iter().filter(|t| t.is_completed()).count();
+    pub fn completion(&self, local: &std::collections::HashSet<u64>) -> (usize, usize) {
+        let mut done = self
+            .topics
+            .iter()
+            .filter(|t| t.is_completed() || local.contains(&t.topic_id))
+            .count();
         let mut total = self.topics.len();
         for sub in &self.modules {
-            let (d, t) = sub.completion();
+            let (d, t) = sub.completion(local);
             done += d;
             total += t;
         }
@@ -192,11 +212,11 @@ impl Toc {
         }
         ids
     }
-    pub fn completion(&self) -> (usize, usize) {
+    pub fn completion(&self, local: &std::collections::HashSet<u64>) -> (usize, usize) {
         let mut done = 0;
         let mut total = 0;
         for m in &self.modules {
-            let (d, t) = m.completion();
+            let (d, t) = m.completion(local);
             done += d;
             total += t;
         }
@@ -1039,6 +1059,7 @@ impl Client {
         private_dir(&cache)?;
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(45)))
+            .max_idle_connections_per_host(10)
             .max_redirects(0)
             .http_status_as_error(false)
             .build()
@@ -1073,6 +1094,16 @@ impl Client {
     }
 
     fn response(&self, path: &str) -> Result<ureq::http::Response<ureq::Body>> {
+        self.request(path, false, None)
+            .map(|(response, _)| response)
+    }
+
+    fn request(
+        &self,
+        path: &str,
+        download: bool,
+        range: Option<(&str, &str)>,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
         let mut url = Url::parse(BASE)?.join(path)?;
         for _ in 0..6 {
             ensure!(
@@ -1084,14 +1115,28 @@ impl Client {
             let mut last_err = None;
             let mut response = None;
             for attempt in 0..3u32 {
-                match self
+                let mut request = self
                     .agent
                     .get(url.as_str())
                     .header("Cookie", &self.cookie)
                     .header("User-Agent", "RustZone/0.2 (student desktop client)")
-                    .header("Referer", &format!("{BASE}/d2l/home"))
-                    .call()
-                {
+                    .header("Referer", &format!("{BASE}/d2l/home"));
+                if download {
+                    request = request
+                        .header("Accept-Encoding", "identity")
+                        .config()
+                        .timeout_global(None)
+                        .timeout_resolve(Some(Duration::from_secs(45)))
+                        .timeout_per_write(Some(Duration::from_secs(45)))
+                        .timeout_recv_response(Some(Duration::from_secs(45)))
+                        .timeout_connect(Some(Duration::from_secs(45)))
+                        .timeout_per_read(Some(Duration::from_secs(45)))
+                        .build();
+                }
+                if let Some((bytes, tag)) = range {
+                    request = request.header("Range", bytes).header("If-Range", tag);
+                }
+                match request.call() {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
@@ -1120,7 +1165,7 @@ impl Client {
                 }
             };
             match response.status().as_u16() {
-                200..=299 => return Ok(response),
+                200..=299 => return Ok((response, url)),
                 301..=399 => {
                     let location = response
                         .headers()
@@ -1281,6 +1326,20 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner())
             .oauth_token = Some((token.access_token.clone(), std::time::Instant::now()));
         Ok(token.access_token)
+    }
+
+    // Read-modify-write only the signed-in learner's read flag. Completion,
+    // exemptions, visit counters and time spent belong to LearningZone.
+    pub fn mark_file_read(&self, course: u64, topic: u64) -> Result<()> {
+        let user = self.whoami_user_id().context("Missing learner ID")?;
+        let path = format!("/d2l/api/le/unstable/{course}/content/userprogress/");
+        let mut progress: serde_json::Value = self.json(&format!("{path}{topic}?userId={user}"))?;
+        if !set_read_flag(&mut progress, user, topic)? {
+            return Ok(());
+        }
+        let updated = self.author_json(course, "POST", &path, progress)?;
+        ensure!(updated["IsRead"] == true, "Read status was not confirmed");
+        Ok(())
     }
 
     fn whoami_user_id(&self) -> Option<u64> {
@@ -2064,7 +2123,19 @@ impl Client {
                 format!("Could not create download directory {}", parent.display())
             })?;
         }
-        let mut response = self.response(url.as_str())?;
+        let started = std::time::Instant::now();
+        let (mut response, resolved) = self.request(url.as_str(), true, None)?;
+        if transfer::diagnostics() {
+            eprintln!(
+                "Download headers in {:?}, redirected={}",
+                started.elapsed(),
+                resolved != url
+            );
+        }
+        ensure!(
+            response.status() == 200,
+            "Expected a complete file response"
+        );
         let is_html = response
             .headers()
             .get("content-type")
@@ -2080,6 +2151,10 @@ impl Client {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&n| n > 0);
+        ensure!(
+            total_bytes.unwrap_or_default() <= transfer::LIMIT,
+            "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
+        );
         on_progress(0, total_bytes);
         let temp = crate::cache::unique_temp_path(target);
         let result = (|| -> Result<()> {
@@ -2088,27 +2163,17 @@ impl Client {
             let mut file = open_with_mode(&mut opts, mode)
                 .open(&temp)
                 .with_context(|| format!("Could not create temporary file {}", temp.display()))?;
-            let mut reader = response.body_mut().as_reader().take(512 * 1024 * 1024 + 1);
-            let mut buf = [0u8; 32 * 1024];
-            let mut downloaded: u64 = 0;
-            let mut last_emit = std::time::Instant::now();
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                file.write_all(&buf[..n])?;
-                downloaded += n as u64;
-                ensure!(
-                    downloaded <= 512 * 1024 * 1024,
-                    "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
-                );
-                if last_emit.elapsed() >= std::time::Duration::from_millis(45) {
-                    on_progress(downloaded, total_bytes);
-                    last_emit = std::time::Instant::now();
-                }
-            }
-            on_progress(downloaded, total_bytes.or(Some(downloaded)));
+            transfer::save(
+                &mut response,
+                total_bytes,
+                &mut file,
+                &temp,
+                |bytes, tag| {
+                    self.request(resolved.as_str(), true, Some((bytes, tag)))
+                        .map(|(part, _)| part)
+                },
+                on_progress,
+            )?;
             file.sync_all()?;
             drop(file);
             crate::cache::rename_replacing(&temp, target)
@@ -2491,6 +2556,36 @@ pub(crate) fn parse_folders_list_status_html(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_update_preserves_completion_and_checks_the_learner_and_topic() {
+        let mut data = serde_json::json!({
+            "UserId": 12, "ObjectId": 34, "IsRead": false, "Completed": false,
+            "TotalTime": 10, "NumVisits": 2, "IsExempt": false, "CompletedDate": null
+        });
+        let mut expected = data.clone();
+        expected["IsRead"] = true.into();
+        assert!(set_read_flag(&mut data, 99, 34).is_err());
+        assert!(set_read_flag(&mut data, 12, 99).is_err());
+        assert!(set_read_flag(&mut data, 12, 34).unwrap());
+        assert_eq!(data, expected);
+        assert!(!set_read_flag(&mut data, 12, 34).unwrap());
+    }
+
+    #[test]
+    fn progress_counts_local_and_remote_reads_once_across_modules() {
+        let toc: Toc = serde_json::from_value(serde_json::json!({
+            "Modules": [{"ModuleId": 1, "Title": "Week", "Topics": [
+                {"TopicId": 1, "Title": "A", "Unread": false},
+                {"TopicId": 2, "Title": "B", "Unread": true}
+            ], "Modules": [{"ModuleId": 2, "Title": "More", "Topics": [
+                {"TopicId": 3, "Title": "C"}
+            ]}]}]
+        }))
+        .unwrap();
+        assert_eq!(toc.completion(&Default::default()), (1, 3));
+        assert_eq!(toc.completion(&[1, 2, 3, 4].into()), (3, 3));
+    }
 
     #[test]
     fn lecturer_detection_reads_enrollment_access_metadata() {

@@ -69,6 +69,9 @@ impl RustZone {
     }
 
     pub fn ensure_content_preview_for_selected(&mut self) {
+        if self.clearing_file_cache {
+            return;
+        }
         let Some(toc) = self.toc.clone() else {
             return;
         };
@@ -138,16 +141,9 @@ impl RustZone {
                         return;
                     };
                     let k = kind.clone();
+                    let mut meter = crate::DownloadMeter::default();
                     match c.download_with_progress(&topic, |dl, total| {
-                        let detail = match total {
-                            Some(t) => Some(format!(
-                                "{} / {}",
-                                cache::format_bytes(dl),
-                                cache::format_bytes(t)
-                            )),
-                            None if dl > 0 => Some(cache::format_bytes(dl)),
-                            None => None,
-                        };
+                        let detail = meter.detail(dl, total);
                         let frac = total
                             .filter(|&t| t > 0)
                             .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
@@ -181,59 +177,55 @@ impl RustZone {
             } else {
                 if kind != "PDF" {
                     send_prog(
-                        format!("Converting {} to PDF…", kind),
+                        format!("Preparing {kind}…"),
                         Some("Preparing document layout".into()),
                         Some(0.75),
                     );
                 } else {
                     send_prog("Preparing PDF…".into(), None, Some(0.75));
                 }
-                match preview::ensure_pdf_path(&local_path, tid, &rev, &kind, cache_limit) {
-                    Ok(pdf_path) => match preview::inspect_pdf_aspects(&pdf_path) {
-                        Ok((total, aspects)) => {
-                            let mut pages = Vec::new();
-                            let initial_end = total.min(3);
-                            send_prog(
-                                format!("Rendering first {} pages…", initial_end.max(1)),
-                                Some(format!("0 / {initial_end} pages")),
-                                Some(0.80),
-                            );
-                            // Render at exact 2x display width (344 * 2 = 688) for crisp HiDPI text
-                            // without 3:1 bilinear stroke drop-out.
-                            let _ = preview::stream_pdf_pages(
-                                &pdf_path,
-                                0,
-                                initial_end,
-                                688.0,
-                                |ix, px, _aspect| {
-                                    if gen_counter.load(Ordering::Relaxed) != my_gen {
-                                        return false;
-                                    }
-                                    let aspect = aspects.get(ix).copied().unwrap_or(1.414);
-                                    pages.push((px, aspect));
-                                    let done_n = pages.len();
-                                    let frac =
-                                        0.80 + 0.18 * (done_n as f32 / initial_end.max(1) as f32);
-                                    send_prog(
-                                        "Rendering preview…".to_owned(),
-                                        Some(format!("{done_n} / {initial_end} pages")),
-                                        Some(frac),
-                                    );
-                                    true
-                                },
-                            );
-                            ContentPreview::Pdf {
-                                pdf_path,
-                                pages,
-                                aspects,
-                                total,
-                                loading_more: false,
+                let load = || -> anyhow::Result<ContentPreview> {
+                    let source =
+                        preview::prepare_pages(&local_path, tid, &rev, &kind, cache_limit)?;
+                    let doc = source.open()?;
+                    let (total, aspects) = doc.aspects()?;
+                    let mut pages = Vec::new();
+                    let initial_end = total.min(3);
+                    send_prog(
+                        format!("Rendering first {} pages…", initial_end.max(1)),
+                        Some(format!("0 / {initial_end} pages")),
+                        Some(0.80),
+                    );
+                    // Twice the 344px card width for HiDPI displays.
+                    let active = || gen_counter.load(Ordering::Relaxed) == my_gen;
+                    doc.stream(
+                        &(0..initial_end).collect::<Vec<_>>(),
+                        688.0,
+                        active,
+                        |ix, px, aspect| {
+                            if !active() {
+                                return false;
                             }
-                        }
-                        Err(e) => ContentPreview::Error(e.to_string()),
-                    },
-                    Err(e) => ContentPreview::Error(e.to_string()),
-                }
+                            pages.push((px, aspects.get(ix).copied().unwrap_or(aspect)));
+                            let done_n = pages.len();
+                            let frac = 0.80 + 0.18 * (done_n as f32 / initial_end.max(1) as f32);
+                            send_prog(
+                                "Rendering preview…".to_owned(),
+                                Some(format!("{done_n} / {initial_end} pages")),
+                                Some(frac),
+                            );
+                            true
+                        },
+                    )?;
+                    Ok(ContentPreview::Pages {
+                        source,
+                        pages,
+                        aspects,
+                        total,
+                        loading_more: false,
+                    })
+                };
+                load().unwrap_or_else(|e| ContentPreview::Error(e.to_string()))
             };
             send(AppMsg::ContentPreviewReady {
                 topic_id: tid,
@@ -243,8 +235,8 @@ impl RustZone {
     }
 
     pub fn load_more_content_preview_pages(&mut self, topic_id: u64) {
-        let Some(ContentPreview::Pdf {
-            pdf_path,
+        let Some(ContentPreview::Pages {
+            source,
             pages,
             aspects,
             total,
@@ -259,20 +251,27 @@ impl RustZone {
         *loading_more = true;
         let start = pages.len();
         let end = (start + 4).min(*total);
-        let pdf_path = pdf_path.clone();
+        let source = source.clone();
         let aspects = aspects.clone();
         let gen_counter = Arc::clone(&self.content_preview_gen);
         let my_gen = gen_counter.load(Ordering::Relaxed);
         self.spawn_bg(move |tx, waker| {
             let mut batch = Vec::with_capacity(end.saturating_sub(start));
-            let _ = preview::stream_pdf_pages(&pdf_path, start, end, 688.0, |ix, px, _aspect| {
-                if gen_counter.load(Ordering::Relaxed) != my_gen {
-                    return false;
-                }
-                let aspect = aspects.get(ix).copied().unwrap_or(1.414);
-                batch.push((px, aspect));
-                true
-            });
+            if let Ok(doc) = source.open() {
+                let _ = doc.stream(
+                    &(start..end).collect::<Vec<_>>(),
+                    688.0,
+                    || gen_counter.load(Ordering::Relaxed) == my_gen,
+                    |ix, px, _aspect| {
+                        if gen_counter.load(Ordering::Relaxed) != my_gen {
+                            return false;
+                        }
+                        let aspect = aspects.get(ix).copied().unwrap_or(1.414);
+                        batch.push((px, aspect));
+                        true
+                    },
+                );
+            }
             let _ = tx.send_blocking(AppMsg::ContentPreviewMorePages {
                 topic_id,
                 pages: batch,
@@ -610,6 +609,12 @@ impl RustZone {
                                     } else {
                                         s.content_selected = ix;
                                         s.ensure_content_preview_for_selected();
+                                        s.inspector_read = None;
+                                        if s.content_preview_pending.contains(&tid) {
+                                            s.inspector_read = Some(tid);
+                                        } else if s.content_previews.get(&tid).is_some_and(|p| !matches!(p, ContentPreview::Error(_))) {
+                                            s.record_file_read(tid);
+                                        }
                                     }
                                 })
                                 .child(
@@ -728,7 +733,7 @@ impl RustZone {
         match entry {
             Entry::Module(m) => {
                 let mid = m.module_id;
-                let (done, total) = m.completion();
+                let (done, total) = m.completion(&self.state.completed_topics);
                 pane = pane.child(
                     col()
                         .w_full()
@@ -906,7 +911,7 @@ impl RustZone {
                 let mut scroll_load_threshold: Option<f32> = None;
                 if let Some(prev) = self.content_previews.get(&tid) {
                     match prev {
-                        ContentPreview::Pdf {
+                        ContentPreview::Pages {
                             pages,
                             total,
                             loading_more,

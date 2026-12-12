@@ -1013,18 +1013,22 @@ impl RustZone {
                                         col()
                                             .gap(2.0)
                                             .child(
-                                                text("Preview Cache")
+                                                text("Cached files & previews")
                                                     .font(font_ui(13.0, 600.0))
                                                     .color(rgb(p.foreground)),
                                             )
                                             .child(caption(cache::format_bytes(
-                                                self.cache_stats.previews_bytes,
+                                                self.cache_stats.previews_bytes + self.cache_stats.resources_bytes,
                                             ))),
                                     ),
                             )
                             .child(
-                                button_icon("settings/clear-cache", "trash", "Clear")
-                                    .on_press(|s: &mut RustZone| s.clear_preview_cache()),
+                                button_icon(
+                                    "settings/clear-cache",
+                                    "trash",
+                                    if self.clearing_file_cache { "Clearing…" } else { "Clear" },
+                                )
+                                    .on_press(|s: &mut RustZone| s.clear_file_cache()),
                             ),
                     )
                     .child(
